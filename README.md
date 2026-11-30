@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://github.com/Enzoo404/gravitybox">
-    <img src="assets/master-1024.png" alt="GravityBox Logo" width="80" height="80" />
+    <img src="assets/master-1024.png" alt="GravityBox Logo" width="64" height="64" />
   </a>
 
   <h1>GravityBox — Google Antigravity 2.0 Companion</h1>
@@ -17,6 +17,7 @@
 
   <p>
     <a href="https://github.com/Enzoo404/gravitybox/releases/latest"><img src="https://img.shields.io/github/v/release/Enzoo404/gravitybox?style=flat-square&color=2563EB" alt="Latest Release"></a>
+    <a href="https://github.com/Enzoo404/gravitybox/releases"><img src="https://img.shields.io/github/downloads/Enzoo404/gravitybox/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads"></a>
     <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
     <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon">
@@ -34,8 +35,6 @@
     <a href="#architecture--build">Build</a>
   </p>
 </div>
-
-<br />
 
 <div align="center">
   <picture>
@@ -247,16 +246,9 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 | **macOS 14+ (Intel `x86_64`)** | Same native Swift 6 / AppKit stack | **Local Source Build**: Build and package natively via `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 helper · SID-verified Named Pipe · Credential Manager | **Community Preview**: Prebuilt `-setup.exe` & portable `.zip` attached to [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) upon community verification (see [`CHANGELOG.md`](./CHANGELOG.md)) |
 
-- **Install**: Requires the official stable **Antigravity** app.
-  - **macOS (Apple Silicon)**: Install via Homebrew Cask (or download `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) and drag to **Applications**), then clear Gatekeeper once (ad-hoc signed):
-    ```bash
-    brew install --cask enzoo404/tap/gravitybox
-    xattr -cr /Applications/GravityBox.app
-    ```
-  - **Windows x64 (Preview)**: Run the `.sha256`-verified PowerShell installer (or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires the system WebView2 runtime):
-    ```powershell
-    irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
-    ```
+- **Install**: Requires the official stable **Antigravity** app (see [Quick Install](#quick-install) for one-line CLI commands).
+  - **macOS (Apple Silicon)**: Install via Homebrew Cask, or download `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest), drag to **Applications**, and run `xattr -cr /Applications/GravityBox.app` once to clear Gatekeeper (ad-hoc signed).
+  - **Windows x64 (Preview)**: Install via the `.sha256`-verified PowerShell script, or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) (requires system WebView2). Open-source builds are unsigned—if Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**.
 - **Connect**: Open **GravityBox** and click **Open Antigravity** (or enable **Settings → Auto-Open Antigravity on Launch**). If Antigravity `2.33.0+` was launched externally without a debug port, click **Safe Relaunch to Connect** for a graceful restart.
 - **Upgrade & Uninstall**: Upgrades keep your local data (`~/Library/Application Support/GravityBox` on macOS; `%APPDATA%\GravityBox` on Windows). To uninstall, quit and remove GravityBox—official Antigravity files are never touched.
 
@@ -371,12 +363,6 @@ Open-source builds are ad-hoc signed / unsigned rather than commercially notariz
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md), [`SECURITY.md`](./SECURITY.md), and [`CHANGELOG.md`](./CHANGELOG.md). Feedback is welcome via [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues).
 
 **Acknowledgements**: Contributors `@Agonie0v0`, `@lvyandev`, and everyone in [`CHANGELOG.md`](./CHANGELOG.md) · Community support from [LINUX DO](https://linux.do/).
-
-<div align="center">
-  <a href="https://star-history.com/#Enzoo404/gravitybox&Date">
-    <img src="https://api.star-history.com/svg?repos=Enzoo404/gravitybox&type=Date" alt="Star History Chart" width="680" />
-  </a>
-</div>
 
 <p align="center">
   <sub>Released under the <a href="./LICENSE">MIT License</a> · Third-party notices in <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · Not affiliated with or endorsed by Google, Apple, or Microsoft.</sub>
