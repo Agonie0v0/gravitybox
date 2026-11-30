@@ -334,7 +334,7 @@ describeContractGroup("发行完整性 · release-1.1.1-contracts", { concurrenc
     assert.match(rendered, /version "1\.3\.0"/);
     assert.match(rendered, new RegExp(`sha256 "${hash}"`));
     assert.match(rendered, /depends_on arch: :arm64/);
-    assert.match(rendered, /depends_on macos: ">= :sonoma"/);
+    assert.match(rendered, /depends_on macos: :sonoma/);
     assert.match(rendered, /quit:\s+"local\.gravitybox\.app"/);
     assert.match(rendered, /launchctl:\s+"local\.gravitybox\.lifecycle"/);
     assert.match(rendered, /~\/Library\/Application Support\/GravityBox/);
