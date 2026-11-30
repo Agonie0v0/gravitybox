@@ -214,7 +214,7 @@ export function AboutPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 11, flexShrink: 0 }}>
               <div
                 className="gb-icon-badge"
-                style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
+                style={{ background: 'rgba(13, 148, 136, 0.12)', border: '0.5px solid rgba(13, 148, 136, 0.25)', color: '#0d9488' }}
               >
                 <Folder size={14} />
               </div>
