@@ -1356,6 +1356,8 @@ export const HUD_STYLES_CSS = `
   margin: 0;
   padding: 0;
   border: 0 solid var(--background, transparent);
+  border-bottom-color: var(--secondary-foreground, var(--muted-foreground, transparent));
+  border-left-color: var(--muted-foreground, transparent);
   overflow: hidden;
   visibility: hidden;
   pointer-events: none;

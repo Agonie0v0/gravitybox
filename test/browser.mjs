@@ -98,6 +98,13 @@ async function browserCommand(method, params) {
 try {
   await mkdir(profile);
   const chromeBin = process.env.CHROME_BIN || process.env.CHROME_PATH || process.env.PUPPETEER_EXECUTABLE_PATH || (existsSync(TEST_CHROME_PATH) ? TEST_CHROME_PATH : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  if (!existsSync(chromeBin)) {
+    throw new Error(
+      `未找到可用的测试浏览器：${chromeBin}\n` +
+      '请先运行 `node tools/setup-test-browser.mjs` 下载固定版本无头测试浏览器，' +
+      '或安装 Google Chrome（/Applications/Google Chrome.app），也可通过 CHROME_BIN 指定兼容浏览器路径。'
+    );
+  }
   // These fixtures exercise DOM behavior with software rendering, not GPU behavior.
   chrome = spawn(chromeBin, ['--headless=new', '--disable-gpu', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', `${origin}/fixture`], { stdio: ['ignore', 'ignore', 'pipe'] });
   chrome.stderr.on('data', chunk => { chromeErrors = (chromeErrors + chunk.toString()).slice(-16000); });
@@ -1641,6 +1648,74 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
     assert.equal(dualBrowserCheck.stageCount, 1, 'Option A 底部列表仅保留非活跃模型');
     assert.match(dualBrowserCheck.stageTexts[0], /Carbon\s*规划.*90\.2% · 462K \/ 512K/);
 
+    // 6a. 单模型常规态（未启用 Orchestrator 且无多模型历史）：上下文卡片自动收窄至 296px，与对话统计/Token 卡片保持一致宽度且零溢出
+    await main.evaluate(`(() => {
+      const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+      const inst = mgr ? [...mgr.instances.values()][0] : null;
+      if (!inst) return;
+      mgr.dispatchMetrics({
+        conversationId: inst.getCurrentConvId(),
+        sessionRevision: inst.getSessionRevision(),
+        metricsSequence: Math.max(Date.now() + 9_500_000, (inst.lastMetricsSequence || 0) + 1),
+        updatedAt: Date.now(),
+        availability: 'ready',
+        isStreaming: false,
+        session: { turns: 2, steps: 8, compactionCount: 0, modelDurationSeconds: 6, toolDurationSeconds: 2, averageTtftSeconds: 1.0, outputTps: 72, outputTpsFormatted: '72 tok/s', currentTurnDurationSeconds: 4, currentTurnDurationCompactZh: '本轮 4s' },
+        tokens: { totalTokens: 115000, totalTokensCompact: '115K tok', cacheHitRate: 0.91, cacheHitRateFormatted: '91%' },
+        context: {
+          hasUsageData: true,
+          modelId: 'gemini-4-neon-high',
+          modelDisplayName: 'Gemini 4 Neon (High)',
+          modelShortLabel: 'Neon',
+          modelCompactLabel: 'N',
+          isMultiModel: false,
+          isOrchestrator: false,
+          usedTokens: 115000,
+          usedTokensCompact: '115K',
+          peakContextTokens: 115000,
+          capacityTokens: 512000,
+          capacityTokensCompact: '512K',
+          isFallbackCapacity: false,
+          usedRatio: 115000 / 512000,
+          usedRatioFormatted: '22.4%',
+          breakdown: { cachedContextTokens: 105000, cachedContextRatio: 20.5, uncachedContextTokens: 9320, uncachedContextRatio: 1.8, latestOutputTokens: 1350 },
+          modelStages: []
+        }
+      });
+      const sr = document.querySelector('#__gravitybox_hud_host__').shadowRoot;
+      const popCtx = sr.querySelector('#hud-popover-context');
+      if (popCtx.hasAttribute('hidden')) {
+        sr.querySelector('.capsule-context').click();
+      }
+    })()`, ctx.executionContextId);
+    await until(async () => await main.evaluate(`(() => {
+      const sr = document.querySelector('#__gravitybox_hud_host__')?.shadowRoot;
+      const pop = sr?.querySelector('#hud-popover-context');
+      if (!pop || pop.hasAttribute('hidden')) return false;
+      return Math.round(pop.getBoundingClientRect().width) === 296;
+    })()`), 8000, 'single-model context popover compacts to 296px');
+    const singleModelCtxLayout = await main.evaluate(`(() => {
+      const sr = document.querySelector('#__gravitybox_hud_host__').shadowRoot;
+      const popCtx = sr.querySelector('#hud-popover-context');
+      const popInner = popCtx.querySelector('.hud-popover-inner');
+      const prefixRect = sr.querySelector('#pop-ctx-prefix').getBoundingClientRect();
+      const capRect = sr.querySelector('#pop-ctx-capacity').getBoundingClientRect();
+      return {
+        popWidth: Math.round(popCtx.getBoundingClientRect().width),
+        layoutAttr: popCtx.getAttribute('data-layout-width'),
+        innerOverflowX: popInner.scrollWidth > popInner.clientWidth + 1,
+        headerSingleLine: Math.abs(prefixRect.top - capRect.top) < 6 && capRect.left >= prefixRect.right - 0.5,
+        modelRowVisible: !sr.querySelector('#row-ctx-model').hasAttribute('hidden'),
+        modelVal: sr.querySelector('#val-ctx-model').textContent.trim(),
+      };
+    })()`);
+    assert.equal(singleModelCtxLayout.popWidth, 296, '未启用 Orchestrator 的单模型上下文弹窗应收窄为 296px');
+    assert.equal(singleModelCtxLayout.layoutAttr, 'compact');
+    assert.equal(singleModelCtxLayout.innerOverflowX, false, '296px 单模型上下文弹窗不得横向溢出');
+    assert.equal(singleModelCtxLayout.headerSingleLine, true, '296px 单模型上下文弹窗顶部应单行对齐无重叠');
+    assert.equal(singleModelCtxLayout.modelRowVisible, true);
+    assert.equal(singleModelCtxLayout.modelVal, 'Gemini 4 Neon (High)');
+
     // 6b. 344px 上下文卡片真实布局校验：验证顶部单行防折行（标题与容量徽章同一行）、微胶囊角色标、统一“曾用模型上下文”单列表与长模型名下压缩徽章防裁切
     const checkLongStageLayout = async ({ activeDisplayName, activeShortLabel, activeCompactLabel = 'H', activeRole = 'executor', nonActiveDisplayName }) => {
       await main.evaluate(`(() => {
@@ -2667,6 +2742,20 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.equal(staleLightBgGuard.dataTheme, 'light');
       assert.equal(staleLightBgGuard.dataThemeSync, null);
       assert.ok(Math.round(staleLightBgGuard.popBg.r) === 255 && Math.round(staleLightBgGuard.popBg.g) === 255 && Math.round(staleLightBgGuard.popBg.b) === 255);
+
+      // 6c. 现代 hsl(...) 定义的低对比度 --muted-foreground 也必须被探针解析并触发对比度守卫回退
+      const mutedContrastGuard = await runCase(`
+        document.documentElement.classList.add('dark');
+        document.body.classList.remove('theme-light');
+        document.body.classList.add('theme-dark');
+        const rs = document.documentElement.style;
+        rs.setProperty('--onyx-raised', '#16171B');
+        rs.setProperty('--foreground', '#F4F4F6');
+        rs.setProperty('--secondary-foreground', '#B4B8C4');
+        rs.setProperty('--muted-foreground', 'hsl(225 10% 14%)');
+      `);
+      assert.equal(mutedContrastGuard.dataTheme, 'dark');
+      assert.equal(mutedContrastGuard.dataThemeSync, null, '低对比度 hsl --muted-foreground 必须触发回退');
 
       // 7. 清除所有宿主变量后自动退回默认浅色
       const cleared = await runCase(`

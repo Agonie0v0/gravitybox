@@ -861,4 +861,76 @@ describe('词典与指纹纯数据热同步 · dictionary-feed', { concurrency: 
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test('内置词典升版退让时清理磁盘过时缓存与残留 ETag，并支持失败冷却重置', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-retire-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(join(stateDir, 'remote-feed'), { recursive: true });
+
+    const builtinEntries = makeSampleEntries(100);
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+
+    // 模拟旧版热同步落盘的过期缓存与旧 ETag 状态（低于当前内置版本）
+    await writeFile(
+      join(stateDir, 'remote-feed', 'dictionary-cache.json'),
+      JSON.stringify({
+        schema: 1,
+        syncedAt: '2026-10-01T00:00:00Z',
+        sourceUrl: 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/dict/base.json',
+        manifestLatestVersion: '2.20.0',
+        manifestSha256: 'a'.repeat(64),
+        baseSha256: 'b'.repeat(64),
+        cachedForBuiltinSha256: 'c'.repeat(64),
+        cachedForBuiltinVersion: '2.20.0',
+        bundles: {},
+        entries: builtinEntries,
+      })
+    );
+    await writeFile(
+      join(stateDir, 'remote-feed', 'dictionary-sync-state.json'),
+      JSON.stringify({
+        active: true,
+        lastSyncAt: Date.now() - 1000,
+        lastCheckAt: Date.now() - 500,
+        lastSyncSuccess: false,
+        lastCheckSuccess: false,
+        lastSyncedManifestVersion: '2.20.0',
+        lastSyncedManifestEtag: '"stale-manifest-etag"',
+        lastSyncedBaseEtag: '"stale-base-etag"',
+      })
+    );
+
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        onApplied: async () => {},
+      });
+      const hydrated = await mgr.hydrateOnStartup(false);
+      assert.equal(hydrated.entries, null);
+      assert.equal(mgr.getStatus().active, false);
+      await assert.rejects(
+        () => readFile(join(stateDir, 'remote-feed', 'dictionary-cache.json'), 'utf8'),
+        '退让回内置词典时必须清理磁盘上失效的远端缓存文件'
+      );
+      const persisted = JSON.parse(
+        await readFile(join(stateDir, 'remote-feed', 'dictionary-sync-state.json'), 'utf8')
+      );
+      assert.equal(persisted.active, false);
+      assert.equal(persisted.lastSyncedManifestEtag, '');
+      assert.equal(persisted.lastSyncedBaseEtag, '');
+
+      // 失败冷却重置校验：未启用自动同步时仍保持 isAutoSyncDue=false；启用后可立即到期
+      assert.equal(mgr.isAutoSyncDue(), false);
+      assert.equal(mgr.resetFailureCooldown(), true);
+      assert.equal(mgr.isAutoSyncDue(), false, '未启用自动同步时不得触发后台同步');
+      await mgr.setAutoSyncEnabled(true);
+      assert.equal(mgr.isAutoSyncDue(), true, '重置失败冷却并启用自动同步后应立即可调度');
+    } finally {
+      clearRemoteBundleFingerprints();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

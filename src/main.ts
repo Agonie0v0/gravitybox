@@ -2295,6 +2295,9 @@ async function run() {
               ...(parsed.manualUrl !== undefined ? { manualUrl: parsed.manualUrl } : {}),
             });
             const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
+            if (dictionaryFeed.resetFailureCooldown() && dictionaryFeed.isAutoSyncEnabled()) {
+              maybeScheduleAutoDictionarySync('proxy_updated');
+            }
             reply({
               ok: true,
               proxy: {
@@ -2575,7 +2578,7 @@ async function run() {
   periodicPricingSyncTimer = setInterval(() => maybeScheduleAutoPricingSync('timer'), 3_600_000);
   periodicPricingSyncTimer.unref();
   let autoDictionarySyncInFlight: Promise<void> | null = null;
-  let maybeScheduleAutoDictionarySync: (reason: 'startup' | 'timer' | 'enabled') => void = () => {};
+  let maybeScheduleAutoDictionarySync: (reason: 'startup' | 'timer' | 'enabled' | 'proxy_updated') => void = () => {};
   maybeScheduleAutoDictionarySync = () => {
     if (stopping || fixture || !dictionaryFeed.isAutoSyncEnabled()) return;
     if (process.env.GRAVITYBOX_DISABLE_AUTO_DICTIONARY_NETWORK === '1') return;

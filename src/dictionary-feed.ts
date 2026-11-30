@@ -686,15 +686,31 @@ export class DictionaryFeedManager {
       if (validCache.sourceUrl) this.lastSyncedSourceUrl = validCache.sourceUrl;
     } else {
       clearRemoteBundleFingerprints();
+      const hadActiveState = savedState?.active === true;
+      let removedStaleCache = false;
+      try {
+        await unlink(this.cachePath);
+        removedStaleCache = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          // Best-effort cleanup of stale remote cache on startup
+        }
+      }
       this.active = false;
       this.lastSyncedBundles = Object.create(null);
-      if (
+      const builtinSuperseded = Boolean(
         this.lastSyncedManifestVersion &&
-        baseline.latestVersion &&
-        compareSemverString(this.lastSyncedManifestVersion, baseline.latestVersion) <= 0
-      ) {
+          baseline.latestVersion &&
+          compareSemverString(this.lastSyncedManifestVersion, baseline.latestVersion) <= 0
+      );
+      if (builtinSuperseded || hadActiveState || removedStaleCache) {
         this.lastSyncedManifestVersion = baseline.latestVersion;
+        this.lastSyncedManifestSha256 = '';
+        this.lastSyncedManifestEtag = '';
+        this.lastSyncedBaseSha256 = baseline.sha256;
+        this.lastSyncedBaseEtag = '';
         this.lastSyncedEntryCount = baseline.entryCount;
+        await this.persistSyncState();
       }
     }
 
@@ -726,6 +742,15 @@ export class DictionaryFeedManager {
   isAutoSyncDue(now = Date.now()): boolean {
     if (!this.autoSyncEnabled) return false;
     return this.nextAutoSyncAt === 0 || now >= this.nextAutoSyncAt;
+  }
+
+  /** Resets failure cooldown (e.g. after proxy settings change) without triggering any network request by itself. */
+  resetFailureCooldown(): boolean {
+    if (this.lastCheckAt > 0 && !this.lastCheckSuccess && this.nextAutoSyncAt > 0) {
+      this.nextAutoSyncAt = 0;
+      return true;
+    }
+    return false;
   }
 
   getStatus(): DictionarySyncStatus {

@@ -21,7 +21,8 @@ import {
 const POPOVER_WIDTHS = {
   session: 296,
   tokens: 296,
-  context: 344,
+  context: 296,
+  contextWide: 344,
 };
 
 function isRawNumber(value) {
@@ -548,6 +549,7 @@ export class HudInstance {
     this.lastCenteringSig = '';
     this.activePopoverId = null;
     this.pinnedPopoverId = null;
+    this.contextPopoverNeedsWideLayout = false;
     this.hoverEnterTimer = null;
     this.hoverLeaveTimer = null;
     this.turnClockTimer = null;
@@ -1256,10 +1258,23 @@ export class HudInstance {
 
     const rawSecFg = this.readRootCssVar('--secondary-foreground') || this.readRootCssVar('--muted-foreground');
     if (rawSecFg) {
-      const secRgba = parseCssColor(rawSecFg);
+      let secRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
+      if (!secRgba || secRgba.a <= 0) secRgba = parseCssColor(rawSecFg);
       if (secRgba && secRgba.a > 0) {
         const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
         if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
+          return false;
+        }
+      }
+    }
+
+    const rawMutedFg = this.readRootCssVar('--muted-foreground');
+    if (rawMutedFg) {
+      let mutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
+      if (!mutedRgba || mutedRgba.a <= 0) mutedRgba = parseCssColor(rawMutedFg);
+      if (mutedRgba && mutedRgba.a > 0) {
+        const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
+        if (computeContrastRatio(cardRgba, resolvedMuted) < 2.0) {
           return false;
         }
       }
@@ -1915,6 +1930,8 @@ export class HudInstance {
     if (modelShortEl) modelShortEl.textContent = '';
     const stagesWrapEl = this.getShadowEl('#hud-ctx-stages-wrap');
     if (stagesWrapEl) stagesWrapEl.setAttribute('hidden', '');
+    this.contextPopoverNeedsWideLayout = false;
+    this.getShadowEl('#hud-popover-context')?.setAttribute?.('data-layout-width', 'compact');
     const stagesListEl = this.getShadowEl('#hud-ctx-stages-list');
     if (stagesListEl) {
       stagesListEl.textContent = '';
@@ -3048,6 +3065,19 @@ export class HudInstance {
       }
     }
 
+    const nextContextWide = Boolean(
+      hasTelemetry && (showMultiModel || (hasActiveRole && Boolean(validShortLabel)))
+    );
+    const contextWidthChanged = this.contextPopoverNeedsWideLayout !== nextContextWide;
+    this.contextPopoverNeedsWideLayout = nextContextWide;
+    const popContextForWidth = q('#hud-popover-context');
+    if (popContextForWidth) {
+      popContextForWidth.setAttribute('data-layout-width', nextContextWide ? 'wide' : 'compact');
+    }
+    if (contextWidthChanged && this.activePopoverId === 'context') {
+      this.repositionActivePopover(true);
+    }
+
     // 7. 同步多语言无障碍标签 (aria-label) 与可核查精确整数摘要 (data-exact-summary)
     const toolbarEl = q('.hud-container');
     if (toolbarEl) {
@@ -3127,6 +3157,8 @@ export class HudInstance {
     }
 
     if (unavailable) {
+      this.contextPopoverNeedsWideLayout = false;
+      popContext?.setAttribute?.('data-layout-width', 'compact');
       const isLoad = metrics.availability === 'loading';
       const isNewConv = metrics.conversationId === 'default';
       const sessionEmptyLabel = isLoad
@@ -3686,6 +3718,13 @@ export class HudInstance {
     }
   }
 
+  resolvePopoverWidth(id) {
+    if (id === 'context') {
+      return this.contextPopoverNeedsWideLayout ? POPOVER_WIDTHS.contextWide : POPOVER_WIDTHS.context;
+    }
+    return POPOVER_WIDTHS[id] || 296;
+  }
+
   repositionActivePopover(force = false) {
     if (!this.shadow || !this.activePopoverId) return;
     const id = this.activePopoverId;
@@ -3694,7 +3733,7 @@ export class HudInstance {
     const arrow = this.getShadowEl(`#arrow-${id}`);
     if (!capsule || !popover) return;
 
-    const standardWidth = POPOVER_WIDTHS[id] || 296;
+    const standardWidth = this.resolvePopoverWidth(id);
     const calcFn =
       typeof computeUpwardPopoverPosition === 'function'
         ? computeUpwardPopoverPosition
@@ -3783,6 +3822,7 @@ export class HudInstance {
     this.lastCenteringSig = '';
     this.activePopoverId = null;
     this.pinnedPopoverId = null;
+    this.contextPopoverNeedsWideLayout = false;
   }
 }
 
