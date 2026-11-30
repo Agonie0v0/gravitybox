@@ -6,22 +6,18 @@
   <h1>GravityBox — Google Antigravity 2.0 Companion</h1>
 
   <p>
-    <strong>Zero-Patch Companion for Google Antigravity — In-IDE Telemetry HUD, 5h/Weekly Quotas, Cost Analytics, Safe Account Switcher &amp; No-TUN Proxy</strong><br />
-    Live TPS &amp; KV Cache · 5h/Weekly Quotas · API Cost &amp; Effort Analytics · Safe Account Switching · SSH Remote · 100% Local
+    <strong>In-IDE Telemetry HUD, Quotas, Cost Analytics &amp; Multi-Account Companion for Google Antigravity</strong><br />
+    100% Local · Zero Binary Patches · No-TUN Proxy · Safe Account Switching
   </p>
 
   <p>
-    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文</b></a><br />
-    <sub>Antigravity 2.0 零改包中文汉化 · 对话状态栏 HUD · 5h/每周配额与费用分析 · 多账号安全切号 · 免 TUN 代理</sub>
+    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文</b></a>
   </p>
 
   <p>
     <a href="https://github.com/Enzoo404/gravitybox/releases/latest"><img src="https://img.shields.io/github/v/release/Enzoo404/gravitybox?style=flat-square&color=2563EB" alt="Latest Release"></a>
     <a href="https://github.com/Enzoo404/gravitybox/releases"><img src="https://img.shields.io/github/downloads/Enzoo404/gravitybox/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads"></a>
-    <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
-    <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
-    <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon">
-    <img src="https://img.shields.io/badge/Windows-10%2F11%20%C2%B7%20x64%20Preview-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64 Preview">
+    <a href="#platforms--install"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
   </p>
 
@@ -276,6 +272,11 @@ flowchart LR
 
 <details>
 <summary>Building from source &amp; repository layout (macOS / Windows)</summary>
+
+<p>
+  <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
+  <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
+</p>
 
 Requires **Node.js `>=22.15.0 <23`**, **Xcode Command Line Tools** on macOS, or **Rust + MSVC + WebView2** (plus NSIS for `-setup.exe`) on Windows. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`PROJECT.md`](./PROJECT.md) for full developer docs.
 
