@@ -100,12 +100,9 @@ export class UsageStatsManager {
   private dataDirectoryNames: readonly DataDirectoryName[];
   private pricingCachePath: string;
   public lastDiscoveredDatabaseCount = 0;
-  private inFlight?: Promise<TokenUsageSummary>;
-  private inFlightForced = false;
-  private inFlightAccountKey = 'all';
-  private inFlightEnvironmentKey = 'all';
-  private inFlightCustomRangeKey = '';
-  private pendingForced?: Promise<TokenUsageSummary>;
+  private inFlightByKey = new Map<string, { promise: Promise<TokenUsageSummary>; forced: boolean }>();
+  private pendingForcedByKey = new Map<string, Promise<TokenUsageSummary>>();
+  private scanInFlight?: { promise: Promise<void>; forced: boolean };
   private pricingMutation?: Promise<unknown>;
   private pricingRevalueApplying?: Promise<void>;
   private ledgerSaveQueue: Promise<unknown> = Promise.resolve();
@@ -117,6 +114,8 @@ export class UsageStatsManager {
   private fileCache = new Map<string, FileCacheEntry>();
   private totalCachedEvents = 0;
   private lastScanMappingEpoch = getModelMappingEpoch();
+  private archivedLedgerFlushedStamp = '';
+  private rateLocksRevision = 0;
 
   private persistCachePath?: string;
   private persistLoaded = false;
@@ -152,6 +151,26 @@ export class UsageStatsManager {
     diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']>;
     liveFiles: string[];
     lastDiscoveredDatabaseCount: number;
+  } | null = null;
+  private lastSmallScanCache: {
+    scannedAtMs: number;
+    allEvents: GenerationEvent[];
+    liveEventsCount: number;
+    dbPaths: string[];
+    archivedDbCount: number;
+    lastDiscoveredDatabaseCount: number;
+    cachedDatabasesCount: number;
+    generationsScanned: number;
+    skippedLargeRecords: number;
+    failedDatabasesCount: number;
+    diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']>;
+    allCacheHits: boolean;
+    archivedStampParts: string[];
+    remoteSyncRevision: number;
+    mappingEpoch: number;
+    eventsDigest: string;
+    rateLocksRevision: number;
+    pricingRevision: string;
   } | null = null;
   private knownAccounts: Array<{ id: string; email: string; name?: string | null }> = [];
   private remoteSyncRevision = 0;
@@ -302,6 +321,15 @@ export class UsageStatsManager {
     this.customSummaryKeysOrder = [];
   }
 
+  private invalidateScanBaselines(options?: { resetArchivedFlush?: boolean }): void {
+    this.lastLargeLedgerScanAtMs = 0;
+    this.lastLargeLedgerScanMeta = null;
+    this.lastSmallScanCache = null;
+    if (options?.resetArchivedFlush) {
+      this.archivedLedgerFlushedStamp = '';
+    }
+  }
+
   private setSummaryCacheEntry(
     cacheKey: string,
     data: TokenUsageSummary,
@@ -342,10 +370,13 @@ export class UsageStatsManager {
 
   private async mutateHistoricalPricing<T>(operation: () => Promise<T>): Promise<T> {
     while (this.pricingMutation) await this.pricingMutation.catch(() => {});
-    const pendingRead = this.inFlight;
+    const pendingReads = [
+      ...Array.from(this.inFlightByKey.values(), entry => entry.promise),
+      ...(this.scanInFlight ? [this.scanInFlight.promise] : []),
+    ];
     const pendingLocks = this.rateLocksLoading;
     const work = (async () => {
-      if (pendingRead) await pendingRead.catch(() => {});
+      if (pendingReads.length > 0) await Promise.allSettled(pendingReads);
       if (pendingLocks) await pendingLocks.catch(() => {});
       const prevSave = this.ledgerSaveQueue;
       let releaseApply!: () => void;
@@ -374,8 +405,9 @@ export class UsageStatsManager {
       this.rateLocksLoaded = false;
       this.rateLocksFileFatal = false;
       this.rateLocks = Object.create(null);
+      this.rateLocksRevision++;
       this.pendingRemovedLockKeys.clear();
-      this.clearSummaryCache(); this.snapshots.clear();
+      this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
       return result;
     });
   }
@@ -383,8 +415,8 @@ export class UsageStatsManager {
   async restoreRevalueHistory(previewId: string, confirmed = false) {
     return this.mutateHistoricalPricing(async () => {
       const result = await this.ledger.revalue({ action: 'restore', previewId, confirmed, prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
-      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.pendingRemovedLockKeys.clear();
-      this.clearSummaryCache(); this.snapshots.clear();
+      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.rateLocksRevision++; this.pendingRemovedLockKeys.clear();
+      this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
       return result;
     });
   }
@@ -502,6 +534,7 @@ export class UsageStatsManager {
         const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, existing.price, cw);
         if (!this.rateLocks[event.event_key!] || this.rateLocks[event.event_key!]!.usd !== usd) {
           this.rateLocks[event.event_key!] = { usd, price: existing.price };
+          this.rateLocksRevision++;
           this.pendingRemovedLockKeys.delete(event.event_key!);
           this.rateLocksDirty = true;
         }
@@ -513,6 +546,7 @@ export class UsageStatsManager {
     const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
     if (event.event_key) {
       this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(price) };
+      this.rateLocksRevision++;
       this.pendingRemovedLockKeys.delete(event.event_key);
       this.rateLocksDirty = true;
     }
@@ -526,6 +560,7 @@ export class UsageStatsManager {
     this.cancelRead();
     this.dataDirectoryNames = nextNames;
     this.clearSummaryCache();
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
     this.discoveredStats.clear();
     const defaultGeminiDir = join(homedir(), '.gemini');
     const defaultStateDir = defaultGravityBoxStateDir();
@@ -549,9 +584,21 @@ export class UsageStatsManager {
       }
     }
     if (this.totalCachedEvents > 50_000) {
+      const canCompactToFingerprint = Boolean(this.largeLedger && !this.ledgerUnavailable && this.largeLedgerBaselinePresent);
       for (const [key, value] of this.fileCache) {
         if (this.totalCachedEvents <= 50_000) break;
-        if (key !== dbPath) {
+        if (key === dbPath || value.events.length === 0) continue;
+        const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
+        if (canCompactToFingerprint && resolvedSourceId && isFileCacheEntryReusable(value)) {
+          this.totalCachedEvents -= value.events.length;
+          this.fileCache.set(key, {
+            ...value,
+            events: [],
+            sourceId: resolvedSourceId,
+            ledgerFlushed: true,
+          });
+          this.fileCacheDirty = true;
+        } else {
           this.fileCache.delete(key);
           this.totalCachedEvents -= value.events.length;
         }
@@ -561,6 +608,29 @@ export class UsageStatsManager {
     this.totalCachedEvents += entry.events.length;
   }
 
+  /** In largeLedger mode, once events are durably persisted to SQLite, compact bulky event arrays into lightweight file fingerprints. */
+  private compactFileCacheForLargeLedger(): void {
+    if (!this.largeLedger || this.ledgerUnavailable || !this.largeLedgerBaselinePresent) return;
+    let compacted = false;
+    for (const [key, value] of this.fileCache.entries()) {
+      if (value.ledgerFlushed || value.events.length === 0) continue;
+      if (!isFileCacheEntryReusable(value)) continue;
+      const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
+      if (!resolvedSourceId) continue;
+      this.totalCachedEvents = Math.max(0, this.totalCachedEvents - value.events.length);
+      this.fileCache.set(key, {
+        ...value,
+        events: [],
+        sourceId: resolvedSourceId,
+        ledgerFlushed: true,
+      });
+      compacted = true;
+    }
+    if (compacted) {
+      this.fileCacheDirty = true;
+    }
+  }
+
   private async loadPersistentFileCache(): Promise<void> {
     if (this.persistLoaded || !this.persistCachePath) return;
     this.persistLoaded = true;
@@ -568,7 +638,12 @@ export class UsageStatsManager {
       const raw = JSON.parse(await readFile(this.persistCachePath, 'utf8'));
       if (raw && raw.version === 3 && typeof raw.entries === 'object' && raw.entries !== null) {
         for (const [k, v] of Object.entries(raw.entries as Record<string, any>)) {
-          if (v && typeof v.mtimeMs === 'number' && typeof v.size === 'number' && Array.isArray(v.events) && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !hasUnresolvedModelName(e.model)) && isFileCacheEntryReusable(v) && !this.fileCache.has(k)) {
+          if (!v || typeof v.mtimeMs !== 'number' || typeof v.size !== 'number' || !Array.isArray(v.events) || !isFileCacheEntryReusable(v) || this.fileCache.has(k)) {
+            continue;
+          }
+          const isValidFlushed = Boolean(v.ledgerFlushed === true && typeof v.sourceId === 'string' && v.sourceId.length > 0 && v.events.length === 0);
+          const isValidFull = !v.ledgerFlushed && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !hasUnresolvedModelName(e.model));
+          if (isValidFlushed || isValidFull) {
             this.setFileCacheEntry(k, {
               ...v,
               skippedLargeRecords: Number.isFinite(v.skippedLargeRecords) ? Number(v.skippedLargeRecords) : 0,
@@ -1122,6 +1197,7 @@ export class UsageStatsManager {
       if ((res.saved ?? 0) > 0 || incomingEvents.length > 0) {
         this.remoteSyncRevision++;
         this.clearSummaryCache();
+        this.lastSmallScanCache = null;
       }
       return { ...res, revision: this.remoteSyncRevision };
     });
@@ -1349,6 +1425,7 @@ export class UsageStatsManager {
         }
         if (removedFromMemory || res.deleted > 0) {
           this.clearSummaryCache();
+          this.invalidateScanBaselines();
           this.snapshots.clear();
         }
       } catch {
@@ -1434,8 +1511,7 @@ export class UsageStatsManager {
 
   public invalidateCache(): void {
     this.clearSummaryCache();
-    this.lastLargeLedgerScanAtMs = 0;
-    this.lastLargeLedgerScanMeta = null;
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
     this.discoveredStats.clear();
   }
 
@@ -1457,8 +1533,7 @@ export class UsageStatsManager {
     if (invalidated > 0) {
       this.fileCacheDirty = true;
       this.clearSummaryCache();
-      this.lastLargeLedgerScanAtMs = 0;
-      this.lastLargeLedgerScanMeta = null;
+      this.invalidateScanBaselines();
     }
     return invalidated;
   }
@@ -1900,6 +1975,7 @@ export class UsageStatsManager {
       loadUsageLedger: () => this.loadUsageLedger(),
       upsertLedger: (event) => this.upsertLedger(event),
       getLedgerEvent: (eventKey) => this.usageLedgerEvents.get(eventKey),
+      allowLedgerFlushedCacheHit: () => Boolean(this.largeLedger && !this.ledgerUnavailable && this.largeLedgerBaselinePresent),
     };
   }
 
@@ -2098,39 +2174,59 @@ export class UsageStatsManager {
     }
   }
 
+  private computeEventsDigest(events: readonly GenerationEvent[]): string {
+    const hash = createHash('sha256');
+    for (const ev of events) {
+      hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
+      hash.update(`locked-cost:${ev.event_key ? this.rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+    }
+    return hash.digest('hex');
+  }
+
   /**
-   * 收集并聚合全量 Token 统计与 API 账单报告（带 30 秒内存 TTL 缓存）
+   * 收集并聚合全量 Token 统计与 API 账单报告（带 30 秒内存 TTL 缓存与扫描基线解耦复用）
    */
   cancelRead() { this.scanAbort?.abort(new Error(bt('usage.err.read_cancelled'))); return !!this.scanAbort; }
   async getUsageSummary(forceRefresh = false, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
     while (this.pricingMutation) await this.pricingMutation.catch(() => {});
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
-    const customKey = customRange ? `${customRange.startDate}:${customRange.endDate}` : '';
-    if(this.inFlight) {
-      if(this.inFlightAccountKey===accKey && this.inFlightEnvironmentKey===envKey && this.inFlightCustomRangeKey===customKey && (!forceRefresh||this.inFlightForced)) return this.inFlight;
-      if(this.inFlightAccountKey!==accKey || this.inFlightEnvironmentKey!==envKey || this.inFlightCustomRangeKey!==customKey) {
-        return this.inFlight.catch(()=>{}).then(()=>this.getUsageSummary(forceRefresh, accountId, environmentId, customRange));
+    const cacheKey = this.getSummaryCacheKey(accKey, envKey, customRange);
+    const existing = this.inFlightByKey.get(cacheKey);
+    if (existing) {
+      if (!forceRefresh || existing.forced) return existing.promise;
+      let pending = this.pendingForcedByKey.get(cacheKey);
+      if (!pending) {
+        pending = existing.promise
+          .catch(() => {})
+          .then(() => this.getUsageSummary(true, accountId, environmentId, customRange))
+          .finally(() => {
+            if (this.pendingForcedByKey.get(cacheKey) === pending) {
+              this.pendingForcedByKey.delete(cacheKey);
+            }
+          });
+        this.pendingForcedByKey.set(cacheKey, pending);
       }
-      if(!this.pendingForced)this.pendingForced=this.inFlight.catch(()=>{}).then(()=>this.getUsageSummary(true, accountId, environmentId, customRange)).finally(()=>{this.pendingForced=undefined;});
-      return this.pendingForced;
+      return pending;
     }
-    const abort=this.scanAbort=new AbortController(), timer=setTimeout(()=>abort.abort(new Error(bt('usage.err.read_timeout_budget'))),30000);timer.unref();
-    this.inFlightForced=forceRefresh;
-    this.inFlightAccountKey=accKey;
-    this.inFlightEnvironmentKey=envKey;
-    this.inFlightCustomRangeKey=customKey;
-    const work=this.collectUsage(forceRefresh,abort.signal,accountId,environmentId,customRange);this.inFlight=work;
-    try{return await work;}finally{clearTimeout(timer);if(this.inFlight===work){this.inFlight=undefined;this.scanAbort=undefined;this.inFlightForced=false;this.inFlightAccountKey='all';this.inFlightEnvironmentKey='all';this.inFlightCustomRangeKey='';}}
+    const work = this.collectUsage(forceRefresh, accountId, environmentId, customRange);
+    const entry = { promise: work, forced: forceRefresh };
+    this.inFlightByKey.set(cacheKey, entry);
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightByKey.get(cacheKey) === entry) {
+        this.inFlightByKey.delete(cacheKey);
+      }
+    }
   }
-  private async collectUsage(forceRefresh: boolean, signal: AbortSignal, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
+  private async collectUsage(forceRefresh: boolean, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
     const currentMappingEpoch = getModelMappingEpoch();
     if (currentMappingEpoch !== this.lastScanMappingEpoch) {
       this.lastScanMappingEpoch = currentMappingEpoch;
       this.invalidateUnresolvedModelCache();
       this.clearSummaryCache();
-      this.lastLargeLedgerScanAtMs = 0;
-      this.lastLargeLedgerScanMeta = null;
+      this.invalidateScanBaselines();
     }
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
@@ -2158,21 +2254,51 @@ export class UsageStatsManager {
         }
       }
     }
-    const reuseRecentLargeScan = Boolean(
+
+    const canReuseLargeScan = (tsMs: number): boolean => Boolean(
       !forceRefresh &&
       this.largeLedger &&
       this.largeLedgerBaselinePresent &&
       !this.ledgerUnavailable &&
       this.lastLargeLedgerScanMeta &&
       this.lastLargeLedgerScanMeta.failedDatabasesCount === 0 &&
-      (nowMs - this.lastLargeLedgerScanAtMs) < 10_000
+      this.lastLargeLedgerScanMeta.skippedLargeRecords === 0 &&
+      (tsMs - this.lastLargeLedgerScanAtMs) < 30_000
+    );
+    const canReuseSmallScan = (tsMs: number): boolean => Boolean(
+      !forceRefresh &&
+      !this.largeLedger &&
+      !this.ledgerUnavailable &&
+      !this.usageLedgerDirty &&
+      this.lastSmallScanCache &&
+      this.lastSmallScanCache.failedDatabasesCount === 0 &&
+      this.lastSmallScanCache.skippedLargeRecords === 0 &&
+      this.lastSmallScanCache.remoteSyncRevision === this.remoteSyncRevision &&
+      this.lastSmallScanCache.mappingEpoch === currentMappingEpoch &&
+      this.periodKey === this.calendarKey() &&
+      (tsMs - this.lastSmallScanCache.scannedAtMs) < 30_000
     );
 
-    const allEvents: GenerationEvent[] = [];
+    // 若已有并发扫盘在进行，且当前并非需要覆盖的非强制强制冲突，等待该单飞扫盘结束再复用结果
+    while (this.scanInFlight && (!forceRefresh || this.scanInFlight.forced)) {
+      await this.scanInFlight.promise.catch(() => {});
+      if (canReuseLargeScan(Date.now()) || canReuseSmallScan(Date.now())) break;
+    }
+    if (this.scanInFlight && forceRefresh && !this.scanInFlight.forced) {
+      await this.scanInFlight.promise.catch(() => {});
+    }
+
+    const postWaitNowMs = Date.now();
+    const reuseRecentLargeScan = canReuseLargeScan(postWaitNowMs);
+    const reuseRecentSmallScan = !reuseRecentLargeScan && canReuseSmallScan(postWaitNowMs);
+
+    let allEvents: GenerationEvent[] = [];
     let dbPaths: string[] = [];
     let liveFileNames: string[] = [];
     let archivedDbCount = 0;
-    const archivedStampParts: string[] = [];
+    let archivedStampParts: string[] = [];
+    let archivedStamp = '';
+    let shouldFlushArchivedToLargeLedger = false;
     let generationsScanned = 0;
     let skippedLargeRecords = 0;
     let failedDatabasesCount = 0;
@@ -2180,6 +2306,9 @@ export class UsageStatsManager {
     let diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']> = [];
     let allCacheHits = false;
     let clearedMemoryDuringLargeScan = false;
+    let reusedSmallScan = false;
+    let liveEventsCount = 0;
+    let precomputedEventsDigest: string | undefined;
 
     if (reuseRecentLargeScan) {
       const meta = this.lastLargeLedgerScanMeta!;
@@ -2190,7 +2319,35 @@ export class UsageStatsManager {
       failedDatabasesCount = meta.failedDatabasesCount;
       diagnostics = meta.diagnostics;
       allCacheHits = true;
+    } else if (reuseRecentSmallScan) {
+      const snap = this.lastSmallScanCache!;
+      allEvents = snap.allEvents;
+      liveEventsCount = snap.liveEventsCount;
+      dbPaths = snap.dbPaths;
+      liveFileNames = snap.dbPaths.map(p => basename(p));
+      archivedDbCount = snap.archivedDbCount;
+      cachedDatabasesCount = snap.cachedDatabasesCount;
+      generationsScanned = snap.generationsScanned;
+      skippedLargeRecords = snap.skippedLargeRecords;
+      failedDatabasesCount = snap.failedDatabasesCount;
+      diagnostics = snap.diagnostics;
+      allCacheHits = snap.allCacheHits;
+      archivedStampParts = snap.archivedStampParts;
+      if (snap.rateLocksRevision === this.rateLocksRevision && snap.pricingRevision === this.getPricingRevision()) {
+        precomputedEventsDigest = snap.eventsDigest;
+      }
+      reusedSmallScan = true;
     } else {
+      const abort = new AbortController();
+      this.scanAbort = abort;
+      const timer = setTimeout(() => abort.abort(new Error(bt('usage.err.read_timeout_budget'))), 30000);
+      timer.unref();
+      let releaseScan!: () => void;
+      const scanGate = new Promise<void>(resolve => { releaseScan = resolve; });
+      const scanEntry = { promise: scanGate, forced: forceRefresh };
+      this.scanInFlight = scanEntry;
+      try {
+      const signal = abort.signal;
       dbPaths = await this.discoverDatabaseFiles();
       liveFileNames = dbPaths.map(p => basename(p));
       failedDatabasesCount = this.discoveryErrors.length;
@@ -2276,13 +2433,13 @@ export class UsageStatsManager {
       }
 
       await this.loadArchivedEvents();
+      await this.loadUsageLedger();
+      await this.purgePendingForkedClones();
+
       if (this.archivedByDb.size > 0) {
         const allowedDirs = new Set<string>(this.dataDirectoryNames);
         const liveDbKeys = new Set(dbPaths.map(p => this.normalizeArchivedDbKey(p).key));
-        const seenEventKeys = new Set<string>();
-        for (const ev of allEvents) {
-          if (ev.event_key) seenEventKeys.add(ev.event_key);
-        }
+        const activeArchEntries: Array<[string, { archivedAt: string; generationsScanned: number; skippedLargeRecords: number; events: GenerationEvent[] }]> = [];
         for (const [archKey, archEntry] of this.archivedByDb.entries()) {
           const slashIdx = archKey.indexOf('/');
           const dirName = slashIdx > 0 ? archKey.slice(0, slashIdx) : 'antigravity';
@@ -2291,12 +2448,30 @@ export class UsageStatsManager {
           generationsScanned += archEntry.generationsScanned;
           skippedLargeRecords += archEntry.skippedLargeRecords;
           archivedStampParts.push(`${archKey}:${archEntry.events.length}:${archEntry.archivedAt}`);
-          for (const ev of archEntry.events) {
-            if (ev.event_key) {
-              if (seenEventKeys.has(ev.event_key)) continue;
-              seenEventKeys.add(ev.event_key);
+          activeArchEntries.push([archKey, archEntry]);
+        }
+        archivedStamp = archivedStampParts.join(';');
+        const skipLargeArchivedPush = Boolean(
+          this.largeLedger &&
+          !this.ledgerUnavailable &&
+          this.largeLedgerBaselinePresent &&
+          archivedStamp.length > 0 &&
+          archivedStamp === this.archivedLedgerFlushedStamp
+        );
+        if (!skipLargeArchivedPush) {
+          shouldFlushArchivedToLargeLedger = Boolean(this.largeLedger && !this.ledgerUnavailable && archivedStamp.length > 0);
+          const seenEventKeys = new Set<string>();
+          for (const ev of allEvents) {
+            if (ev.event_key) seenEventKeys.add(ev.event_key);
+          }
+          for (const [, archEntry] of activeArchEntries) {
+            for (const ev of archEntry.events) {
+              if (ev.event_key) {
+                if (seenEventKeys.has(ev.event_key)) continue;
+                seenEventKeys.add(ev.event_key);
+              }
+              allEvents.push(ev);
             }
-            allEvents.push(ev);
           }
         }
         if (dbPaths.length === 0 && archivedDbCount > 0 && failedDatabasesCount === 0) {
@@ -2304,14 +2479,42 @@ export class UsageStatsManager {
         }
       }
 
-      await this.loadUsageLedger();
-      await this.purgePendingForkedClones();
+      // 大账本模式下在释放 scanInFlight 前完成增量入库与基线快照更新，使并发筛选请求立刻复用本次扫描结果
+      if (this.largeLedger && !this.ledgerUnavailable) {
+        for (const event of allEvents) this.upsertLedger(event);
+        await this.saveUsageLedger();
+        if (!this.ledgerUnavailable) {
+          this.largeLedgerBaselinePresent = true;
+          this.compactFileCacheForLargeLedger();
+          if (shouldFlushArchivedToLargeLedger && archivedStamp) {
+            this.archivedLedgerFlushedStamp = archivedStamp;
+          }
+          this.lastLargeLedgerScanAtMs = Date.now();
+          this.lastLargeLedgerScanMeta = {
+            dbPathsCount: dbPaths.length,
+            archivedDbCount,
+            generationsScanned,
+            skippedLargeRecords,
+            failedDatabasesCount,
+            diagnostics,
+            liveFiles: liveFileNames,
+            lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount || dbPaths.length,
+          };
+        }
+        void this.savePersistentFileCache();
+      }
+      } finally {
+        clearTimeout(timer);
+        if (this.scanAbort === abort) this.scanAbort = undefined;
+        if (this.scanInFlight === scanEntry) this.scanInFlight = undefined;
+        releaseScan();
+      }
     }
     if (this.autoRemotePricingSync && Date.now() >= this.nextAutoSyncAt) {
       void this.syncRemotePricing().catch(() => {});
     }
     const runLargeLedgerAggregate = async (): Promise<TokenUsageSummary | null> => {
-      if (!reuseRecentLargeScan) {
+      if (!reuseRecentLargeScan && !this.lastLargeLedgerScanMeta) {
         void this.savePersistentFileCache();
         for (const event of allEvents) this.upsertLedger(event);
         await this.saveUsageLedger();
@@ -2321,6 +2524,9 @@ export class UsageStatsManager {
             if (!ev.event_key || !existingKeys.has(ev.event_key)) allEvents.push(ev);
           }
           return null;
+        }
+        if (shouldFlushArchivedToLargeLedger && archivedStamp) {
+          this.archivedLedgerFlushedStamp = archivedStamp;
         }
         this.lastLargeLedgerScanAtMs = Date.now();
         this.lastLargeLedgerScanMeta = {
@@ -2333,6 +2539,13 @@ export class UsageStatsManager {
           liveFiles: liveFileNames,
           lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount || dbPaths.length,
         };
+      }
+      if (this.ledgerUnavailable) {
+        const existingKeys = new Set(allEvents.map(ev => ev.event_key).filter(Boolean));
+        for (const ev of this.pendingLedgerEvents.values()) {
+          if (!ev.event_key || !existingKeys.has(ev.event_key)) allEvents.push(ev);
+        }
+        return null;
       }
       const rawPricing = await this.getBillingPricingTable();
       if (this.rateLocksUnavailable && !this.pricingWarnings.some(w => /费率账本|rate ledger/i.test(w))) this.pricingWarnings.push(bt('usage.warn.rate_ledger_unreadable_no_reprice'));
@@ -2400,52 +2613,54 @@ export class UsageStatsManager {
       if (largeResult) return largeResult;
     }
 
-    const liveEventsCount = allEvents.length;
+    if (!reusedSmallScan) {
+      liveEventsCount = allEvents.length;
 
-    for (const event of allEvents) this.upsertLedger(event);
+      for (const event of allEvents) this.upsertLedger(event);
 
-    // 从追加型永久总账（UsageLedger）合并已离线/已归档或被官方清理的会话事件
-    const seenEventKeys = new Set<string>();
-    const seenDbLegacyKeys = new Set<string>();
-    const uniqueLiveEvents: GenerationEvent[] = [];
-    for (const ev of allEvents) {
-      if (ev.event_key) {
-        if (seenEventKeys.has(ev.event_key)) continue;
-        seenEventKeys.add(ev.event_key);
+      // 从追加型永久总账（UsageLedger）合并已离线/已归档或被官方清理的会话事件
+      const seenEventKeys = new Set<string>();
+      const seenDbLegacyKeys = new Set<string>();
+      const uniqueLiveEvents: GenerationEvent[] = [];
+      for (const ev of allEvents) {
+        if (ev.event_key) {
+          if (seenEventKeys.has(ev.event_key)) continue;
+          seenEventKeys.add(ev.event_key);
+        }
+        if (ev.legacy_event_key) {
+          const dbFile = 'db_file' in ev && typeof ev.db_file === 'string' ? ev.db_file : '';
+          const legacySig = `${dbFile}:${ev.legacy_event_key}`;
+          if (seenDbLegacyKeys.has(legacySig)) continue;
+          seenDbLegacyKeys.add(legacySig);
+        }
+        uniqueLiveEvents.push(ev);
       }
-      if (ev.legacy_event_key) {
-        const dbFile = 'db_file' in ev && typeof ev.db_file === 'string' ? ev.db_file : '';
-        const legacySig = `${dbFile}:${ev.legacy_event_key}`;
-        if (seenDbLegacyKeys.has(legacySig)) continue;
-        seenDbLegacyKeys.add(legacySig);
+      if (uniqueLiveEvents.length !== allEvents.length) {
+        allEvents.splice(0, allEvents.length, ...uniqueLiveEvents);
       }
-      uniqueLiveEvents.push(ev);
-    }
-    if (uniqueLiveEvents.length !== allEvents.length) {
-      allEvents.splice(0, allEvents.length, ...uniqueLiveEvents);
-    }
-    const currentLegacyKeys = new Set(allEvents.map(event => event.legacy_event_key).filter(Boolean));
-    for (const ledgerEv of this.usageLedgerEvents.values()) {
-      if (ledgerEv.legacy_event_key) currentLegacyKeys.add(ledgerEv.legacy_event_key);
-    }
-    const liveSourceFiles = new Set(dbPaths.map(path => basename(path)));
-    const representedFiles = new Set([...dbPaths.map(path => basename(path)), ...[...this.archivedByDb.keys()].map(path => basename(path))]);
-    const mergedLedgerDbs = new Set<string>();
-    for (const [evKey, ledgerEv] of this.usageLedgerEvents.entries()) {
-      if (currentLegacyKeys.has(evKey)) continue;
-      if (ledgerEv.legacy_event_key && seenDbLegacyKeys.has(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`)) continue;
-      if (!ledgerEv.source_id && ledgerEv.db_file && liveSourceFiles.has(ledgerEv.db_file)) {
-        this.storageWarnings.add(bt('usage.warn.ledger_missing_source_id'));
-        continue;
+      const currentLegacyKeys = new Set(allEvents.map(event => event.legacy_event_key).filter(Boolean));
+      for (const ledgerEv of this.usageLedgerEvents.values()) {
+        if (ledgerEv.legacy_event_key) currentLegacyKeys.add(ledgerEv.legacy_event_key);
       }
-      if (!seenEventKeys.has(evKey)) {
-        seenEventKeys.add(evKey);
-        if (ledgerEv.legacy_event_key) seenDbLegacyKeys.add(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`);
-        allEvents.push(ledgerEv);
-        if (ledgerEv.db_file && !representedFiles.has(ledgerEv.db_file)) mergedLedgerDbs.add(ledgerEv.db_file);
+      const liveSourceFiles = new Set(dbPaths.map(path => basename(path)));
+      const representedFiles = new Set([...dbPaths.map(path => basename(path)), ...[...this.archivedByDb.keys()].map(path => basename(path))]);
+      const mergedLedgerDbs = new Set<string>();
+      for (const [evKey, ledgerEv] of this.usageLedgerEvents.entries()) {
+        if (currentLegacyKeys.has(evKey)) continue;
+        if (ledgerEv.legacy_event_key && seenDbLegacyKeys.has(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`)) continue;
+        if (!ledgerEv.source_id && ledgerEv.db_file && liveSourceFiles.has(ledgerEv.db_file)) {
+          this.storageWarnings.add(bt('usage.warn.ledger_missing_source_id'));
+          continue;
+        }
+        if (!seenEventKeys.has(evKey)) {
+          seenEventKeys.add(evKey);
+          if (ledgerEv.legacy_event_key) seenDbLegacyKeys.add(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`);
+          allEvents.push(ledgerEv);
+          if (ledgerEv.db_file && !representedFiles.has(ledgerEv.db_file)) mergedLedgerDbs.add(ledgerEv.db_file);
+        }
       }
+      archivedDbCount += mergedLedgerDbs.size;
     }
-    archivedDbCount += mergedLedgerDbs.size;
 
     const existingAccCache = this.cachedSummariesByAccount.get(cacheKey);
     const calNowKey = this.calendarKey();
@@ -2465,9 +2680,11 @@ export class UsageStatsManager {
       };
     }
 
-    void this.savePersistentFileCache();
-    if (this.usageLedgerDirty) {
-      await this.saveUsageLedger();
+    if (!reusedSmallScan) {
+      void this.savePersistentFileCache();
+      if (this.usageLedgerDirty) {
+        await this.saveUsageLedger();
+      }
     }
     const rawPricing = await this.getBillingPricingTable();
     await this.loadRateLocks();
@@ -2612,7 +2829,9 @@ export class UsageStatsManager {
       item.request_count = (item.request_count ?? 0) + 1;
     }
 
-    allEvents.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? ''));
+    if (!reusedSmallScan) {
+      allEvents.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? ''));
+    }
 
     // 账号下钻过滤
     let effectiveEvents = allEvents;
@@ -2628,6 +2847,7 @@ export class UsageStatsManager {
       });
     }
 
+    const rateLocksRevBeforeReport = this.rateLocksRevision;
     const summary = buildUsageSummaryReport({
       allEvents,
       effectiveEvents,
@@ -2650,7 +2870,9 @@ export class UsageStatsManager {
       lockedCost: (ev, price) => this.lockedCost(ev, price),
       dbPathsCount: dbPaths.length,
       archivedDbCount,
-      lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount,
+      lastDiscoveredDatabaseCount: reusedSmallScan
+        ? (this.lastSmallScanCache?.lastDiscoveredDatabaseCount ?? this.lastDiscoveredDatabaseCount)
+        : this.lastDiscoveredDatabaseCount,
       cachedDatabasesCount,
       liveEventsCount,
       generationsScanned,
@@ -2662,6 +2884,7 @@ export class UsageStatsManager {
       storageWarnings: this.storageWarnings,
       pricingWarnings: this.pricingWarnings,
       ...(customRange ? { customRange } : {}),
+      ...(precomputedEventsDigest && this.rateLocksRevision === rateLocksRevBeforeReport ? { precomputedEventsDigest } : {}),
     });
 
 
@@ -2677,6 +2900,44 @@ export class UsageStatsManager {
       this.rateLocksDirty = false;
     }
     this.periodKey=calKey;
+    if (
+      !incompleteLargeFallback &&
+      !this.largeLedger &&
+      !this.ledgerUnavailable &&
+      failedDatabasesCount === 0 &&
+      skippedLargeRecords === 0
+    ) {
+      if (
+        !reusedSmallScan ||
+        !this.lastSmallScanCache ||
+        this.lastSmallScanCache.rateLocksRevision !== this.rateLocksRevision ||
+        this.lastSmallScanCache.pricingRevision !== this.getPricingRevision()
+      ) {
+        const freshDigest = this.computeEventsDigest(allEvents);
+        this.lastSmallScanCache = {
+          scannedAtMs: reusedSmallScan && this.lastSmallScanCache ? this.lastSmallScanCache.scannedAtMs : Date.now(),
+          allEvents,
+          liveEventsCount,
+          dbPaths,
+          archivedDbCount,
+          lastDiscoveredDatabaseCount: reusedSmallScan && this.lastSmallScanCache
+            ? this.lastSmallScanCache.lastDiscoveredDatabaseCount
+            : (this.lastDiscoveredDatabaseCount || dbPaths.length),
+          cachedDatabasesCount,
+          generationsScanned,
+          skippedLargeRecords,
+          failedDatabasesCount,
+          diagnostics,
+          allCacheHits,
+          archivedStampParts,
+          remoteSyncRevision: this.remoteSyncRevision,
+          mappingEpoch: currentMappingEpoch,
+          eventsDigest: freshDigest,
+          rateLocksRevision: this.rateLocksRevision,
+          pricingRevision: this.getPricingRevision(),
+        };
+      }
+    }
     if (aggKey && !incompleteLargeFallback) {
       this.lastAggregationKeysByAccount.set(cacheKey, aggKey);
     }

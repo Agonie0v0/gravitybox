@@ -12,7 +12,7 @@ export type LedgerEvent = GenerationEvent & {
     ingested_at?: string;
 };
 /** The legacy JSON is a read-only recovery baseline; only changed rows enter the indexed store. */
-const LEDGER_IDLE_TTL_MS = 30_000;
+const LEDGER_IDLE_TTL_MS = 300_000;
 
 export class UsageLedger {
     readonly path: string;

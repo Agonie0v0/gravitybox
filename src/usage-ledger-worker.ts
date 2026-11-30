@@ -8,10 +8,15 @@ import { isOwnedByCurrentUser } from './platform/index.js';
 import {
     aggregateLedger,
     bumpAggregateModelCatalogEpoch,
+    ensureEventIndexSchema,
     invalidateAggregateIndexCache,
+    isEventIndexCurrent,
     isUnpricedZeroSentinel,
     ledgerEventPage,
+    markEventIndexSynced,
+    runUpsertEventIndex,
     safeRollback,
+    UPSERT_EVENT_INDEX_SQL,
 } from './usage-aggregate.js';
 import { revalueLedger, writeRateLocksJsonMirror } from './usage-revalue.js';
 import {
@@ -98,6 +103,9 @@ interface LegacyBaselineCache {
 let cachedLegacyBaseline: LegacyBaselineCache | null = null;
 const importedRatesStamps = new Map<string, string>();
 const importedLegacyStamps = new Map<string, string>();
+const initializedDbIdentities = new Set<string>();
+const MAX_RATE_LOCKS_JSON_MIRROR_ROWS = 50_000;
+const MAX_LEGACY_RATES_JSON_BYTES = 64 * 1024 * 1024;
 
 let cachedWorkerRemoteMeta: {
     path: string;
@@ -239,21 +247,48 @@ function syncWorkerRemoteMetadata(ledgerPath: string): void {
     }
 }
 
+function syncRateLocksJsonMirrorIfBounded(db: DatabaseSync, dbPath: string, ratesPath: string): void {
+    const lockCount = Number(db.prepare('SELECT COUNT(*) AS n FROM rate_locks').get()?.n ?? 0);
+    if (lockCount > MAX_RATE_LOCKS_JSON_MIRROR_ROWS) {
+        return;
+    }
+    writeRateLocksJsonMirror(db, ratesPath);
+    refreshImportedRatesStamp(dbPath, db);
+}
+
 function getDbIdentity(dbPath: string): string {
     const dbStat = existsSync(dbPath) ? lstatSync(dbPath) : null;
     return dbStat ? `${dbPath}|${dbStat.dev}:${dbStat.ino}` : dbPath;
 }
 
-function refreshImportedRatesStamp(dbPath: string): void {
+function readLedgerMeta(db: DatabaseSync, key: string): string | null {
+    try {
+        const row = db.prepare('SELECT value FROM ledger_meta WHERE key=?').get(key) as { value?: unknown } | undefined;
+        return typeof row?.value === 'string' ? row.value : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeLedgerMeta(db: DatabaseSync, key: string, value: string): void {
+    try {
+        db.prepare('INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)').run(key, value);
+    } catch {
+        // ignore if read-only or table absent
+    }
+}
+
+function refreshImportedRatesStamp(dbPath: string, db?: DatabaseSync): void {
     const ratesPath = join(dirname(dbPath), 'usage-rate-locks.json');
     if (!existsSync(ratesPath)) return;
     try {
         regular(ratesPath);
         const ratesStat = lstatSync(ratesPath);
-        importedRatesStamps.set(
-            getDbIdentity(dbPath),
-            `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`
-        );
+        const stamp = `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`;
+        importedRatesStamps.set(getDbIdentity(dbPath), stamp);
+        if (db) {
+            writeLedgerMeta(db, 'imported_rates_stamp', stamp);
+        }
     } catch {
         // ignore stamp refresh error
     }
@@ -265,10 +300,14 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
     if (!existsSync(ratesPath)) return;
     regular(ratesPath);
     const ratesStat = lstatSync(ratesPath);
-    if (ratesStat.size > 16 * 1024 * 1024)
-        throw Error(bt('ledger.err.legacy_rates_budget'));
     const ratesStamp = `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`;
     if (importedRatesStamps.get(dbIdentity) === ratesStamp) return;
+    if (readLedgerMeta(db, 'imported_rates_stamp') === ratesStamp) {
+        importedRatesStamps.set(dbIdentity, ratesStamp);
+        return;
+    }
+    if (ratesStat.size > MAX_LEGACY_RATES_JSON_BYTES)
+        throw Error(bt('ledger.err.legacy_rates_budget'));
     const rates = JSON.parse(readFileSync(ratesPath, 'utf8'));
     if (rates.version !== 1 || !rates.entries || typeof rates.entries !== 'object')
         throw Error(bt('ledger.err.legacy_rates_invalid'));
@@ -283,12 +322,15 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
                     throw Error(bt('ledger.err.legacy_rate_entry_invalid'));
                 insertRate.run(key, JSON.stringify(price), item.usd);
             }
+            writeLedgerMeta(db, 'imported_rates_stamp', ratesStamp);
             db.exec('COMMIT');
         }
         catch (error) {
             safeRollback(db);
             throw error;
         }
+    } else {
+        writeLedgerMeta(db, 'imported_rates_stamp', ratesStamp);
     }
     importedRatesStamps.set(dbIdentity, ratesStamp);
 }
@@ -300,6 +342,10 @@ function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPa
         ? `${cachedLegacyBaseline.dev}:${cachedLegacyBaseline.ino}:${cachedLegacyBaseline.size}:${cachedLegacyBaseline.mtimeMs}`
         : `len:${legacyEvents.length}`;
     if (legacyEvents.length > 0 && importedLegacyStamps.get(dbIdentity) !== legacyStamp) {
+        if (readLedgerMeta(db, 'imported_legacy_stamp') === legacyStamp) {
+            importedLegacyStamps.set(dbIdentity, legacyStamp);
+            return;
+        }
         const importable = legacyEvents.filter(event => !isSyntheticRecoveredDb(event.db_file));
         if (importable.length > 0) {
             const insert = db.prepare('INSERT OR IGNORE INTO events(event_key,timestamp,account_id,model,payload) VALUES(?,?,?,?,?)');
@@ -311,12 +357,15 @@ function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPa
                     if (insert.run(event.event_key!, event.timestamp_seconds, null, event.model, payload).changes)
                         revision.run(event.event_key!, event.timestamp_seconds, payload);
                 }
+                writeLedgerMeta(db, 'imported_legacy_stamp', legacyStamp);
                 db.exec('COMMIT');
             }
             catch (error) {
                 safeRollback(db);
                 throw error;
             }
+        } else {
+            writeLedgerMeta(db, 'imported_legacy_stamp', legacyStamp);
         }
         importedLegacyStamps.set(dbIdentity, legacyStamp);
     }
@@ -722,29 +771,38 @@ function runRequest(payload: {
                 return [String(row.event_key), { usd: Number(row.usd), price }];
             }));
         }
-        db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-        db.exec([
-            "CREATE TABLE IF NOT EXISTS events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS events_time ON events(timestamp);",
-            "CREATE INDEX IF NOT EXISTS events_account_time ON events(account_id,timestamp);",
-            "CREATE INDEX IF NOT EXISTS events_legacy_key ON events(json_extract(payload,'$.legacy_event_key'));",
-            "PRAGMA user_version=2;",
-        ].join('\n'));
-        db.exec([
-            "CREATE TABLE IF NOT EXISTS event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS revisions_key ON event_revisions(event_key,seq);",
-            "CREATE INDEX IF NOT EXISTS revisions_time ON event_revisions(timestamp,seq);",
-            "CREATE TABLE IF NOT EXISTS rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);",
-            "CREATE TABLE IF NOT EXISTS rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
-        ].join('\n'));
-        db.exec('DELETE FROM event_aliases WHERE legacy_key = event_key;');
-        if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
-        db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
+        const dbIdentity = getDbIdentity(path);
+        const alreadyInitialized = version === 2 && initializedDbIdentities.has(dbIdentity);
+        if (!alreadyInitialized) {
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+            db.exec([
+                "CREATE TABLE IF NOT EXISTS events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL);",
+                "CREATE INDEX IF NOT EXISTS events_time ON events(timestamp);",
+                "CREATE INDEX IF NOT EXISTS events_account_time ON events(account_id,timestamp);",
+                "CREATE INDEX IF NOT EXISTS events_legacy_key ON events(json_extract(payload,'$.legacy_event_key'));",
+                "PRAGMA user_version=2;",
+            ].join('\n'));
+            db.exec([
+                "CREATE TABLE IF NOT EXISTS event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL);",
+                "CREATE INDEX IF NOT EXISTS revisions_key ON event_revisions(event_key,seq);",
+                "CREATE INDEX IF NOT EXISTS revisions_time ON event_revisions(timestamp,seq);",
+                "CREATE TABLE IF NOT EXISTS rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);",
+                "CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);",
+                "CREATE TABLE IF NOT EXISTS rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
+            ].join('\n'));
+            db.exec('DELETE FROM event_aliases WHERE legacy_key = event_key;');
+            if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
+            db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
+            ensureEventIndexSchema(db);
+            initializedDbIdentities.add(dbIdentity);
+        } else {
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
+        }
         if (operation === 'events')
             return ledgerEventPage(db, options);
         if (operation === 'renew') {
@@ -757,10 +815,50 @@ function runRequest(payload: {
         const lastPrune = Number(db.prepare("SELECT last_run FROM ledger_maintenance WHERE key='revisions'").get()?.last_run ?? 0);
         if (operation === 'prune' || operation === 'save' && Date.now() - lastPrune > 60000) {
             db.prepare('DELETE FROM snapshot_pins WHERE expires<?').run(Date.now());
+            const currentRevBeforePrune = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+            const indexWasCurrentBeforePrune = isEventIndexCurrent(db, currentRevBeforePrune);
             const cutoff = Number(db.prepare('SELECT COALESCE(MIN(revision),(SELECT COALESCE(MAX(seq),0) FROM event_revisions)) AS revision FROM snapshot_pins').get()?.revision);
+            const lastDeadRowCompaction = Number(db.prepare("SELECT last_run FROM ledger_maintenance WHERE key='alias_dead_rows'").get()?.last_run ?? 0);
+            const shouldCompactAliasedDeadRows = operation === 'prune' || (Date.now() - lastDeadRowCompaction > 3600 * 1000);
             db.exec('BEGIN IMMEDIATE');
             try {
                 db.prepare('DELETE FROM event_revisions WHERE seq<? AND seq<>(SELECT MAX(n.seq) FROM event_revisions n WHERE n.event_key=event_revisions.event_key AND n.seq<=?)').run(cutoff, cutoff);
+                if (shouldCompactAliasedDeadRows) {
+                    // Preserve all historical locked rates on canonical keys before compacting superseded alias payload rows.
+                    db.exec(`INSERT OR IGNORE INTO rate_locks(event_key, unit_price, usd)
+                             SELECT a.event_key, l.unit_price, l.usd
+                             FROM event_aliases a
+                             JOIN events ce ON ce.event_key = a.event_key
+                             JOIN rate_locks l ON l.event_key = a.legacy_key
+                             WHERE a.legacy_key <> a.event_key`);
+                    // Remove historical revision payloads belonging strictly to superseded aliases below the active pin cutoff.
+                    db.prepare(`DELETE FROM event_revisions
+                                WHERE seq < ?
+                                  AND EXISTS (
+                                      SELECT 1 FROM event_aliases a
+                                      JOIN events ce ON ce.event_key = a.event_key
+                                      WHERE a.legacy_key = event_revisions.event_key
+                                        AND a.legacy_key <> a.event_key
+                                  )`).run(cutoff);
+                    // Remove superseded alias payload rows from events when no active pinned revision still references them.
+                    db.prepare(`DELETE FROM events
+                                WHERE EXISTS (
+                                    SELECT 1 FROM event_aliases a
+                                    JOIN events ce ON ce.event_key = a.event_key
+                                    WHERE a.legacy_key = events.event_key
+                                      AND a.legacy_key <> a.event_key
+                                )
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM event_revisions r
+                                    WHERE r.event_key = events.event_key
+                                      AND r.seq >= ?
+                                )`).run(cutoff);
+                    db.prepare("INSERT OR REPLACE INTO ledger_maintenance VALUES('alias_dead_rows',?)").run(Date.now());
+                }
+                if (indexWasCurrentBeforePrune) {
+                    const currentRevAfterPrune = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                    markEventIndexSynced(db, currentRevAfterPrune);
+                }
                 db.prepare("INSERT OR REPLACE INTO ledger_maintenance VALUES('revisions',?)").run(Date.now());
                 db.exec('COMMIT');
             }
@@ -831,6 +929,7 @@ function runRequest(payload: {
             );
             const selectAliasByEvent = db.prepare('SELECT legacy_key FROM event_aliases WHERE event_key = ?');
             const deleteEvent = db.prepare('DELETE FROM events WHERE event_key = ?');
+            const deleteEventIndex = db.prepare('DELETE FROM event_index WHERE event_key = ?');
             const deleteRevision = db.prepare('DELETE FROM event_revisions WHERE event_key = ?');
             const deleteRateLock = db.prepare('DELETE FROM rate_locks WHERE event_key = ?');
             const deleteAlias = db.prepare('DELETE FROM event_aliases WHERE event_key = ? OR legacy_key = ?');
@@ -838,6 +937,8 @@ function runRequest(payload: {
             let deleted = 0;
             const eventKeysToDelete = new Set<string>();
             const allCleanupKeys = new Set<string>();
+            const revBeforePurge = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+            const indexWasCurrentBeforePurge = isEventIndexCurrent(db, revBeforePurge);
 
             db.exec('BEGIN IMMEDIATE');
             try {
@@ -867,15 +968,21 @@ function runRequest(payload: {
 
                 for (const eventKey of eventKeysToDelete) {
                     deleted += Number(deleteEvent.run(eventKey).changes ?? 0);
+                    deleteEventIndex.run(eventKey);
                     deleteRevision.run(eventKey);
                 }
                 for (const key of allCleanupKeys) {
+                    deleteEventIndex.run(key);
                     deleteRateLock.run(key);
                     deleteAlias.run(key, key);
                 }
 
                 if (deleted > 0) {
                     db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(0);
+                }
+                if (indexWasCurrentBeforePurge) {
+                    const revAfterPurge = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                    markEventIndexSynced(db, revAfterPurge);
                 }
                 db.exec('COMMIT');
             } catch (error) {
@@ -888,8 +995,7 @@ function runRequest(payload: {
                 if (process.platform !== 'win32') chmodSync(path, 0o600);
                 const ratesPath = join(dirname(path), 'usage-rate-locks.json');
                 if (existsSync(ratesPath)) {
-                    writeRateLocksJsonMirror(db, ratesPath);
-                    refreshImportedRatesStamp(path);
+                    syncRateLocksJsonMirrorIfBounded(db, path, ratesPath);
                 }
             }
             return { deleted };
@@ -900,7 +1006,7 @@ function runRequest(payload: {
             const revResult = revalueLedger(db, path, options);
             if (options?.action === 'apply' || options?.action === 'restore') {
                 invalidateAggregateIndexCache(getDbIdentity(path));
-                refreshImportedRatesStamp(path);
+                refreshImportedRatesStamp(path, db);
             }
             return revResult;
         }
@@ -1075,6 +1181,11 @@ function runRequest(payload: {
             }
         };
 
+        const revBeforeSave = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+        const indexWasCurrentBeforeSave = isEventIndexCurrent(db, revBeforeSave);
+        const upsertEventIndex = indexWasCurrentBeforeSave ? db.prepare(UPSERT_EVENT_INDEX_SQL) : null;
+        const deleteEventIndex = indexWasCurrentBeforeSave ? db.prepare('DELETE FROM event_index WHERE event_key=?') : null;
+
         const bindAliases = (targetKey: string, legacyKey: string | undefined, matches: LegacyCandidateRow[]) => {
             for (let i = matches.length - 1; i >= 0; i--) {
                 const match = matches[i]!;
@@ -1082,9 +1193,11 @@ function runRequest(payload: {
                 copiedLocks += Number(copyLock.run(targetKey, match.event_key).changes ?? 0);
                 aliasesWritten += Number(alias.run(match.event_key, targetKey).changes ?? 0);
                 aliasesWritten += Number(redirectAlias.run(targetKey, match.event_key).changes ?? 0);
+                deleteEventIndex?.run(match.event_key);
             }
             if (legacyKey && legacyKey !== targetKey) {
                 aliasesWritten += Number(alias.run(legacyKey, targetKey).changes ?? 0);
+                deleteEventIndex?.run(legacyKey);
             }
             deleteSelfAlias.run(targetKey);
         };
@@ -1109,14 +1222,19 @@ function runRequest(payload: {
                             const nextCanonicalPayload = JSON.stringify(mergedCanonical);
                             if (nextCanonicalPayload !== String(existingCanonical.payload) || nextObserved > Number(existingCanonical.observed_at ?? 0)) {
                                 if (upsert.run(existingCanonical.event_key, nextTs, mergedCanonical.account_id ?? null, mergedCanonical.model, nextCanonicalPayload, nextObserved).changes) {
-                                    revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
+                                    const revInfo = revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
+                                    if (upsertEventIndex) {
+                                        runUpsertEventIndex(upsertEventIndex, { ...mergedCanonical, event_key: existingCanonical.event_key }, Number(revInfo.lastInsertRowid ?? 0));
+                                    }
                                 } else if (nextObserved > Number(existingCanonical.observed_at ?? 0)) {
                                     updateObserved.run(nextObserved, existingCanonical.event_key);
                                 }
                             }
                             if (event.legacy_event_key && event.legacy_event_key !== existingCanonical.event_key) {
                                 aliasesWritten += Number(alias.run(event.legacy_event_key, existingCanonical.event_key).changes ?? 0);
+                                deleteEventIndex?.run(event.legacy_event_key);
                             }
+                            deleteEventIndex?.run(event.event_key!);
                             deleteSelfAlias.run(existingCanonical.event_key);
                             applyRateLockForEvent(existingCanonical.event_key, mergedCanonical);
                             continue;
@@ -1200,7 +1318,10 @@ function runRequest(payload: {
                 }
                 const payload = JSON.stringify(event);
                 if (upsert.run(event.event_key!, event.timestamp_seconds, event.account_id ?? null, event.model, payload, event.source_observed_at ?? 0).changes) {
-                    revision.run(event.event_key!, event.timestamp_seconds, payload);
+                    const revInfo = revision.run(event.event_key!, event.timestamp_seconds, payload);
+                    if (upsertEventIndex) {
+                        runUpsertEventIndex(upsertEventIndex, event, Number(revInfo.lastInsertRowid ?? 0));
+                    }
                 }
                 bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
                 applyRateLockForEvent(event.event_key!, event);
@@ -1222,6 +1343,10 @@ function runRequest(payload: {
                 );
                 receiptsWritten++;
             }
+            if (indexWasCurrentBeforeSave) {
+                const revAfterSave = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                markEventIndexSynced(db, revAfterSave);
+            }
             db.exec('COMMIT');
         }
         catch (error) {
@@ -1233,8 +1358,7 @@ function runRequest(payload: {
             invalidateAggregateIndexCache(getDbIdentity(path));
         }
         if (locksWritten > 0 || (copiedLocks > 0 && existsSync(ratesPath))) {
-            writeRateLocksJsonMirror(db, ratesPath);
-            refreshImportedRatesStamp(path);
+            syncRateLocksJsonMirrorIfBounded(db, path, ratesPath);
         }
         return { saved: eventList.length, locksWritten, receiptsWritten };
     }

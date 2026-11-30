@@ -248,6 +248,12 @@ export function AppProvider({
   const mountedRef = useRef(true);
   const updateCheckInFlightRef = useRef(false);
   const quotaRefreshLockRef = useRef(false);
+  const remoteSyncRevisionRef = useRef<string | number>(0);
+  remoteSyncRevisionRef.current = status.remoteSyncRevision ?? 0;
+  const usageCacheRef = useRef<
+    Map<string, { data: UsageSummaryReply; fetchedAt: number; remoteSyncRevision: string | number }>
+  >(new Map());
+  const usageInFlightRef = useRef<Map<string, Promise<UsageSummaryReply | null>>>(new Map());
 
   const environments = useMemo<EnvironmentNode[]>(() => {
     const raw =
@@ -520,38 +526,89 @@ export function AppProvider({
       startDate?: string,
       endDate?: string,
     ): Promise<UsageSummaryReply | null> => {
-      setUsageLoading((prev) => ({ ...prev, [period]: true }));
-      try {
-        const isAllEnv = !environmentId || environmentId === 'all';
-        const isAllAcc = !accountId || accountId === 'all';
-        const cleanStart = (startDate ?? '').trim();
-        const cleanEnd = (endDate ?? '').trim();
-        const res = await backendRequest<UsageSummaryReply>({
-          command: 'usage_summary',
-          period,
-          ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
-          ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
-          ...(force ? { force: true } : {}),
-          ...(!isAllEnv ? { environmentId } : {}),
-          ...(!isAllAcc ? { accountId } : {}),
-        });
-        setReachable(true);
-        setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
-        if (period !== 'custom' && isAllEnv && isAllAcc) {
-          if (res?.periods) {
-            setUsageByPeriod((prev) => ({ ...prev, ...res.periods, [period]: res }));
-          } else if (res) {
-            setUsageByPeriod((prev) => ({ ...prev, [period]: res }));
-          }
+      const isAllEnv = !environmentId || environmentId === 'all';
+      const isAllAcc = !accountId || accountId === 'all';
+      const cleanStart = (startDate ?? '').trim();
+      const cleanEnd = (endDate ?? '').trim();
+      const resolvedEnv = isAllEnv ? 'all' : environmentId;
+      const resolvedAcc = isAllAcc ? 'all' : accountId;
+      const periodToken = period === 'custom' ? `custom:${cleanStart}..${cleanEnd}` : period;
+      const cacheKey = isAllEnv && isAllAcc ? periodToken : `${periodToken}|env=${resolvedEnv}|acc=${resolvedAcc}`;
+      const currentRev = remoteSyncRevisionRef.current;
+
+      if (!force) {
+        const cached = usageCacheRef.current.get(cacheKey);
+        const failedCount = cached?.data?.summary?.failedDatabasesCount ?? 0;
+        if (
+          cached &&
+          cached.remoteSyncRevision === currentRev &&
+          failedCount === 0 &&
+          Date.now() - cached.fetchedAt < 15_000
+        ) {
+          return cached.data;
         }
-        return res;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setUsageErrors((prev) => ({ ...prev, [period]: msg }));
-        return null;
-      } finally {
-        setUsageLoading((prev) => ({ ...prev, [period]: false }));
+        const existingFlight = usageInFlightRef.current.get(cacheKey);
+        if (existingFlight) {
+          return existingFlight;
+        }
       }
+
+      setUsageLoading((prev) => ({ ...prev, [period]: true }));
+      let run!: Promise<UsageSummaryReply | null>;
+      run = (async (): Promise<UsageSummaryReply | null> => {
+        try {
+          const res = await backendRequest<UsageSummaryReply>({
+            command: 'usage_summary',
+            period,
+            ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
+            ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
+            ...(force ? { force: true } : {}),
+            ...(!isAllEnv ? { environmentId } : {}),
+            ...(!isAllAcc ? { accountId } : {}),
+          });
+          setReachable(true);
+          setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
+          const fetchedAt = Date.now();
+          const revAfter = res?.remoteSyncRevision ?? res?.remote_sync_revision ?? remoteSyncRevisionRef.current;
+          if (force) {
+            usageCacheRef.current.clear();
+          }
+          if (res) {
+            usageCacheRef.current.delete(cacheKey);
+            usageCacheRef.current.set(cacheKey, { data: res, fetchedAt, remoteSyncRevision: revAfter });
+            while (usageCacheRef.current.size > 24) {
+              const oldest = usageCacheRef.current.keys().next().value;
+              if (oldest === undefined) break;
+              usageCacheRef.current.delete(oldest);
+            }
+          }
+          if (period !== 'custom' && isAllEnv && isAllAcc) {
+            if (res?.periods) {
+              for (const fixedKey of ['today', '7d', '30d', 'all'] as const) {
+                const item = res.periods[fixedKey];
+                if (item) {
+                  usageCacheRef.current.set(fixedKey, { data: item, fetchedAt, remoteSyncRevision: revAfter });
+                }
+              }
+              setUsageByPeriod((prev) => ({ ...prev, ...res.periods, [period]: res }));
+            } else if (res) {
+              setUsageByPeriod((prev) => ({ ...prev, [period]: res }));
+            }
+          }
+          return res;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setUsageErrors((prev) => ({ ...prev, [period]: msg }));
+          return null;
+        } finally {
+          if (usageInFlightRef.current.get(cacheKey) === run) {
+            usageInFlightRef.current.delete(cacheKey);
+          }
+          setUsageLoading((prev) => ({ ...prev, [period]: false }));
+        }
+      })();
+      usageInFlightRef.current.set(cacheKey, run);
+      return run;
     },
     [],
   );

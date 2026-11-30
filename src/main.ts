@@ -2183,7 +2183,11 @@ async function run() {
             const force = Boolean(parsed.force);
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
-            await syncActiveAccountToUsageManager().catch(() => {});
+            if (force || accountSyncedAt === 0) {
+              await syncActiveAccountToUsageManager().catch(() => {});
+            } else {
+              void syncActiveAccountToUsageManager().catch(() => {});
+            }
             if (force) {
               await runBoundedRemoteSyncForDemand(6_000);
             } else {
@@ -2214,7 +2218,11 @@ async function run() {
               : undefined;
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;
-            await syncActiveAccountToUsageManager().catch(() => {});
+            if (force || accountSyncedAt === 0) {
+              await syncActiveAccountToUsageManager().catch(() => {});
+            } else {
+              void syncActiveAccountToUsageManager().catch(() => {});
+            }
             if (force) {
               await runBoundedRemoteSyncForDemand(6_000);
             } else {

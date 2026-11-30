@@ -88,6 +88,7 @@ export interface UsageScanContext {
   loadUsageLedger: () => Promise<void>;
   upsertLedger: (event: LedgerEvent) => void;
   getLedgerEvent: (eventKey: string) => LedgerEvent | undefined;
+  allowLedgerFlushedCacheHit?: () => boolean;
   scanDbWorker?: UsageWorkerScanner;
 }
 
@@ -355,19 +356,26 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       if (
         cached &&
         isFileCacheEntryReusable(cached) &&
-        cached.events.every(event => event.source_id === sourceId) &&
         cached.mtimeMs === fileStat.mtimeMs &&
         cached.size === fileStat.size &&
         cached.walMtimeMs === walMtimeMs &&
         cached.walSize === walSize
       ) {
-        return {
-          events: cached.events,
-          generationsScanned: cached.generationsScanned,
-          skippedLargeRecords: cached.skippedLargeRecords,
-          hasError: cached.hasError ?? false, error: cached.error,
-          cacheHit: true,
-        };
+        const isFlushedHit = Boolean(
+          cached.ledgerFlushed &&
+          cached.sourceId === sourceId &&
+          ctx.allowLedgerFlushedCacheHit?.()
+        );
+        const isFullHit = !cached.ledgerFlushed && cached.events.every(event => event.source_id === sourceId);
+        if (isFlushedHit || isFullHit) {
+          return {
+            events: isFlushedHit ? [] : cached.events,
+            generationsScanned: cached.generationsScanned,
+            skippedLargeRecords: cached.skippedLargeRecords,
+            hasError: cached.hasError ?? false, error: cached.error,
+            cacheHit: true,
+          };
+        }
       }
     }
   } catch {
@@ -435,6 +443,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
         generationsScanned: 0,
         skippedLargeRecords: 0,
         projectionVersion: USAGE_PROJECTION_VERSION,
+        sourceId,
         hasError: false,
         lastSuccessAt: Math.floor(Date.now() / 1000),
       });
@@ -649,6 +658,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       generationsScanned,
       skippedLargeRecords,
       projectionVersion: USAGE_PROJECTION_VERSION,
+      sourceId,
       hasError,
       error: timeError,
       lastSuccessAt: hasError ? ctx.fileCache.get(dbPath)?.lastSuccessAt : Math.floor(Date.now() / 1000),

@@ -671,6 +671,10 @@ export interface FileCacheEntry {
   hasError?: boolean;
   error?: string;
   lastSuccessAt?: number;
+  /** File source identity hash; enables metadata-only fingerprint hits after flushing into SQLite ledger. */
+  sourceId?: string;
+  /** True when events were already persisted to SQLite ledger and evicted from fileCache to avoid 50k thrashing. */
+  ledgerFlushed?: boolean;
 }
 
 export function isFileCacheEntryReusable(

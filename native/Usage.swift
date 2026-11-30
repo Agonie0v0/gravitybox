@@ -544,6 +544,7 @@ final class UsagePage: NSObject {
     var loading = false
     private var requestGeneration: Int = 0
     private var pendingFilterFetchGeneration: Int = 0
+    private var pendingFilterFetchWorkItem: DispatchWorkItem?
     var selectedEnvironmentId: String = "all"
     var selectedAccountId: String = "all"
     private(set) var customStartDate: String
@@ -1103,19 +1104,32 @@ final class UsagePage: NSObject {
         }
     }
 
-    private func scheduleFilterFetch() {
+    private func scheduleFilterFetch(debounceMs: Int = 0) {
+        pendingFilterFetchWorkItem?.cancel()
+        pendingFilterFetchWorkItem = nil
         pendingFilterFetchGeneration &+= 1
         let scheduledGen = pendingFilterFetchGeneration
         // Invalidate any older in-flight fetch immediately and expose loading state
-        // right away while deferring heavy IPC + chart work until the menu/segment animation settles.
+        // right away while deferring heavy IPC + chart work until rapid date stepping settles.
         requestGeneration += 1
         loading = true
         refreshButton.setBusy(true, available: app.reachable)
         exportButton.isEnabled = false
-        DispatchQueue.main.async { [weak self, weak app = self.app] in
+        let work = DispatchWorkItem { [weak self, weak app = self.app] in
             guard let self, let _ = app, scheduledGen == self.pendingFilterFetchGeneration else { return }
+            self.pendingFilterFetchWorkItem = nil
             self.fetch(force: false, interruptInFlight: true)
         }
+        pendingFilterFetchWorkItem = work
+        #if NATIVE_UI_TEST
+        DispatchQueue.main.async(execute: work)
+        #else
+        if debounceMs > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(debounceMs), execute: work)
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+        #endif
     }
 
     private func applyEnvironmentSelection(_ raw: String) {
@@ -1594,6 +1608,8 @@ final class UsagePage: NSObject {
         lastFallbackRefetchKey = ""
         renderedSnapshotKey = ""
         if !isCustomDateRangeValid() {
+            pendingFilterFetchWorkItem?.cancel()
+            pendingFilterFetchWorkItem = nil
             pendingFilterFetchGeneration &+= 1
             requestGeneration += 1
             loading = false
@@ -1601,7 +1617,7 @@ final class UsagePage: NSObject {
             syncExportButtonState(for: "custom", environmentId: selectedEnvironmentId, accountId: selectedAccountId)
             return
         }
-        scheduleFilterFetch()
+        scheduleFilterFetch(debounceMs: 150)
     }
 
     @objc func effortModeChanged(_ sender: DesignSegmentedControl) {
@@ -1704,6 +1720,8 @@ final class UsagePage: NSObject {
 
     func fetch(force: Bool = false, interruptInFlight: Bool = false) {
         if loading && !interruptInFlight { return }
+        pendingFilterFetchWorkItem?.cancel()
+        pendingFilterFetchWorkItem = nil
         pendingFilterFetchGeneration &+= 1
         let requestKey = metricsKeyForCurrentPeriod()
         let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))

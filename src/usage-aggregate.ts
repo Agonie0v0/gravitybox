@@ -310,6 +310,25 @@ interface IndexedLedgerRow {
     lockedPrice: ApiPricing | null;
     lockedUsd: number | null;
     hasRawLock: boolean;
+    accountEmailLower: string;
+    localDate: string;
+    localHour: string;
+}
+
+interface CachedBaseSummary {
+    today: TokenUsagePeriod;
+    last_7_days: TokenUsagePeriod;
+    last_30_days: TokenUsagePeriod;
+    all_time: TokenUsagePeriod;
+    daily_trends: DailyTokenUsage[];
+    today_hourly: HourlyTokenUsage[];
+    available_accounts: AvailableAccountUsageOption[];
+    available_environments: AvailableEnvironmentUsageOption[];
+    offlineSshHosts: string[];
+    unattributed_requests: number;
+    unattributed_tokens: number;
+    unknown_time_records: number;
+    unknown_time_tokens: number;
 }
 
 interface CachedLedgerIndex {
@@ -317,11 +336,37 @@ interface CachedLedgerIndex {
     rateRevision: number;
     ignoreLegacyRates: boolean;
     locale: string;
+    tzOffset: number;
     rows: IndexedLedgerRow[];
+    unmatchedReceipts?: { count: number; usd: number };
+    baseSummaryCache: Map<string, CachedBaseSummary>;
 }
 
 const MAX_AGGREGATE_INDEX_CACHE_ENTRIES = 2;
+const MAX_BASE_SUMMARY_CACHE_ENTRIES = 8;
 const aggregateIndexCache = new Map<string, CachedLedgerIndex>();
+
+function computeRowLocalDateParts(ts: number): { localDate: string; localHour: string } {
+    if (ts <= 0) return { localDate: '', localHour: '' };
+    const d = new Date(ts * 1000);
+    const localDate = formatLocalDate(d);
+    const localHour = `${localDate} ${String(d.getHours()).padStart(2, '0')}:00`;
+    return { localDate, localHour };
+}
+
+function lowerBoundTimestamp(rows: readonly IndexedLedgerRow[], targetSec: number): number {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (rows[mid]!.event.timestamp_seconds < targetSec) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
 const memoryDbCacheIds = new WeakMap<DatabaseSync, number>();
 let nextMemoryDbCacheId = 1;
 let aggregateModelCatalogEpoch = 0;
@@ -389,12 +434,266 @@ function resolveAggregateIndexCacheKey(db: DatabaseSync, explicitCacheKey?: stri
     return `memory:${memId}|ep=${aggregateModelCatalogEpoch}`;
 }
 
+const EVENT_INDEX_SCHEMA_VERSION = '1';
+
+export function ensureEventIndexSchema(db: DatabaseSync): void {
+    db.exec([
+        "CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+        `CREATE TABLE IF NOT EXISTS event_index(
+            event_key TEXT PRIMARY KEY,
+            timestamp INTEGER NOT NULL,
+            last_seq INTEGER NOT NULL DEFAULT 0,
+            account_id TEXT NOT NULL DEFAULT '',
+            account_email TEXT NOT NULL DEFAULT '',
+            account_email_lower TEXT NOT NULL DEFAULT '',
+            account_confidence TEXT NOT NULL DEFAULT 'unknown',
+            env_kind TEXT NOT NULL DEFAULT 'local',
+            env_id TEXT NOT NULL DEFAULT 'local',
+            env_label TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL,
+            thinking_effort TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            streaming_duration_seconds REAL,
+            ttft_seconds REAL,
+            source_id TEXT NOT NULL DEFAULT '',
+            db_file TEXT NOT NULL DEFAULT '',
+            legacy_event_key TEXT NOT NULL DEFAULT '',
+            is_synthetic INTEGER NOT NULL DEFAULT 0
+        );`,
+        "CREATE INDEX IF NOT EXISTS event_index_time ON event_index(timestamp, last_seq, event_key);",
+        "CREATE INDEX IF NOT EXISTS event_index_env_time ON event_index(env_id, timestamp);",
+        "CREATE INDEX IF NOT EXISTS event_index_acc_time ON event_index(account_id, timestamp);",
+    ].join('\n'));
+}
+
+export function extractEventIndexTuple(event: LedgerEvent, lastSeq = 0) {
+    const evEnv = normalizeEventEnvironment(event);
+    const isSynthetic =
+        event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db' ? 1 : 0;
+    const accId = typeof event.account_id === 'string' ? event.account_id.trim() : '';
+    const accEmail = typeof event.account_email === 'string' ? event.account_email.trim() : '';
+    return {
+        event_key: event.event_key!,
+        timestamp: event.timestamp_seconds ?? 0,
+        last_seq: lastSeq,
+        account_id: accId,
+        account_email: accEmail,
+        account_email_lower: accEmail.toLowerCase(),
+        account_confidence: event.account_confidence ?? 'unknown',
+        env_kind: evEnv.kind,
+        env_id: evEnv.id,
+        env_label: evEnv.label,
+        model: event.model,
+        thinking_effort: event.thinking_effort ?? '',
+        input_tokens: event.input_tokens ?? 0,
+        output_tokens: event.output_tokens ?? 0,
+        cached_tokens: event.cached_tokens ?? 0,
+        cache_write_tokens: event.cache_write_tokens ?? 0,
+        total_tokens: event.total_tokens ?? 0,
+        streaming_duration_seconds:
+            typeof event.streaming_duration_seconds === 'number' && Number.isFinite(event.streaming_duration_seconds)
+                ? event.streaming_duration_seconds
+                : null,
+        ttft_seconds:
+            typeof event.ttft_seconds === 'number' && Number.isFinite(event.ttft_seconds)
+                ? event.ttft_seconds
+                : null,
+        source_id: typeof event.source_id === 'string' ? event.source_id : '',
+        db_file: typeof event.db_file === 'string' ? event.db_file : '',
+        legacy_event_key: typeof event.legacy_event_key === 'string' ? event.legacy_event_key : '',
+        is_synthetic: isSynthetic,
+    };
+}
+
+export const UPSERT_EVENT_INDEX_SQL = `INSERT OR REPLACE INTO event_index(
+    event_key,timestamp,last_seq,account_id,account_email,account_email_lower,account_confidence,
+    env_kind,env_id,env_label,model,thinking_effort,
+    input_tokens,output_tokens,cached_tokens,cache_write_tokens,total_tokens,
+    streaming_duration_seconds,ttft_seconds,source_id,db_file,legacy_event_key,is_synthetic
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`;
+
+export function runUpsertEventIndex(
+    stmt: ReturnType<DatabaseSync['prepare']>,
+    event: LedgerEvent,
+    lastSeq = 0
+): void {
+    const t = extractEventIndexTuple(event, lastSeq);
+    stmt.run(
+        t.event_key,
+        t.timestamp,
+        t.last_seq,
+        t.account_id,
+        t.account_email,
+        t.account_email_lower,
+        t.account_confidence,
+        t.env_kind,
+        t.env_id,
+        t.env_label,
+        t.model,
+        t.thinking_effort,
+        t.input_tokens,
+        t.output_tokens,
+        t.cached_tokens,
+        t.cache_write_tokens,
+        t.total_tokens,
+        t.streaming_duration_seconds,
+        t.ttft_seconds,
+        t.source_id,
+        t.db_file,
+        t.legacy_event_key,
+        t.is_synthetic
+    );
+}
+
+export function isEventIndexCurrent(db: DatabaseSync, revision: number): boolean {
+    try {
+        const schemaRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_schema'").get() as { value?: unknown } | undefined;
+        if (schemaRow?.value !== EVENT_INDEX_SCHEMA_VERSION) return false;
+        const revRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_rev'").get() as { value?: unknown } | undefined;
+        if (revRow?.value !== String(revision)) return false;
+        const aliasRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_aliases'").get() as { value?: unknown } | undefined;
+        const aliasCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_aliases').get()?.n ?? 0);
+        if (aliasRow?.value !== String(aliasCount)) return false;
+        const evCountRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_events_n'").get() as { value?: unknown } | undefined;
+        const eventsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0);
+        return evCountRow?.value === String(eventsCount);
+    } catch {
+        return false;
+    }
+}
+
+export function markEventIndexSynced(db: DatabaseSync, revision: number): void {
+    const aliasCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_aliases').get()?.n ?? 0);
+    const eventsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0);
+    const put = db.prepare('INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)');
+    put.run('event_index_schema', EVENT_INDEX_SCHEMA_VERSION);
+    put.run('event_index_rev', String(revision));
+    put.run('event_index_aliases', String(aliasCount));
+    put.run('event_index_events_n', String(eventsCount));
+}
+
+export function ensureEventIndexSynced(db: DatabaseSync, revision: number): boolean {
+    if (isEventIndexCurrent(db, revision)) return true;
+    try {
+        ensureEventIndexSchema(db);
+        if (isEventIndexCurrent(db, revision)) return true;
+        const maxSeqByKey = new Map<string, number>();
+        for (const r of db.prepare('SELECT event_key, MAX(seq) AS max_seq FROM event_revisions GROUP BY event_key').iterate() as Iterable<{ event_key: unknown; max_seq: unknown }>) {
+            maxSeqByKey.set(String(r.event_key), Number(r.max_seq ?? 0));
+        }
+        const upsertStmt = db.prepare(UPSERT_EVENT_INDEX_SQL);
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            db.exec('DELETE FROM event_index');
+            for (const row of db.prepare('SELECT e.event_key, e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate() as Iterable<{ event_key: unknown; payload: unknown }>) {
+                const event = JSON.parse(String(row.payload)) as LedgerEvent;
+                if (!event.event_key) event.event_key = String(row.event_key);
+                runUpsertEventIndex(upsertStmt, event, maxSeqByKey.get(event.event_key) ?? 0);
+            }
+            markEventIndexSynced(db, revision);
+            db.exec('COMMIT');
+        } catch (err) {
+            safeRollback(db);
+            throw err;
+        }
+        return true;
+    } catch {
+        // Read-only connection or transient lock: safely fall back to events table scan
+        return false;
+    }
+}
+
+function hydrateIndexRowFromColumnar(
+    row: Record<string, unknown>,
+    ignoreLegacyRates: boolean,
+    selectLock: ReturnType<DatabaseSync['prepare']>,
+    parseUnitPrice: (raw: string) => ApiPricing
+): IndexedLedgerRow {
+    const rawModel = String(row.model ?? '');
+    const rawEffort = typeof row.thinking_effort === 'string' && row.thinking_effort ? row.thinking_effort : undefined;
+    const effort =
+        normalizeThinkingEffort(rawEffort) ??
+        (rawModel ? extractThinkingEffort(rawModel) : undefined);
+    const resolvedModel = resolveDatabaseModelFullName(rawModel, null);
+    const accId = typeof row.account_id === 'string' && row.account_id ? row.account_id : undefined;
+    const accEmail = typeof row.account_email === 'string' && row.account_email ? row.account_email : undefined;
+    const accEmailLower = typeof row.account_email_lower === 'string' ? row.account_email_lower : (accEmail ? accEmail.toLowerCase() : '');
+    const envKind: 'local' | 'ssh' = row.env_kind === 'ssh' ? 'ssh' : 'local';
+    const envId = typeof row.env_id === 'string' && row.env_id ? row.env_id : (envKind === 'ssh' ? 'ssh' : 'local');
+    const envLabel = typeof row.env_label === 'string' ? row.env_label : '';
+    const cacheWrite = Number(row.cache_write_tokens ?? 0);
+    const streamDur = row.streaming_duration_seconds !== null && row.streaming_duration_seconds !== undefined
+        ? Number(row.streaming_duration_seconds)
+        : undefined;
+    const ttft = row.ttft_seconds !== null && row.ttft_seconds !== undefined
+        ? Number(row.ttft_seconds)
+        : undefined;
+    const sourceId = typeof row.source_id === 'string' && row.source_id ? row.source_id : undefined;
+    const dbFile = typeof row.db_file === 'string' && row.db_file ? row.db_file : undefined;
+    const legacyKey = typeof row.legacy_event_key === 'string' && row.legacy_event_key ? row.legacy_event_key : undefined;
+    const ts = Number(row.timestamp ?? 0);
+    const event: LedgerEvent = {
+        event_key: String(row.event_key),
+        model: resolvedModel,
+        ...(effort ? { thinking_effort: effort } : {}),
+        input_tokens: Number(row.input_tokens ?? 0),
+        output_tokens: Number(row.output_tokens ?? 0),
+        cached_tokens: Number(row.cached_tokens ?? 0),
+        ...(cacheWrite > 0 ? { cache_write_tokens: cacheWrite } : {}),
+        total_tokens: Number(row.total_tokens ?? 0),
+        timestamp_seconds: ts,
+        ...(streamDur !== undefined ? { streaming_duration_seconds: streamDur } : {}),
+        ...(ttft !== undefined ? { ttft_seconds: ttft } : {}),
+        ...(accId ? { account_id: accId } : {}),
+        ...(accEmail ? { account_email: accEmail } : {}),
+        account_confidence: (typeof row.account_confidence === 'string' ? row.account_confidence : 'unknown') as LedgerEvent['account_confidence'],
+        environment_kind: envKind,
+        environment_id: envId,
+        environment_label: envLabel,
+        ...(sourceId ? { source_id: sourceId } : {}),
+        ...(dbFile ? { db_file: dbFile } : {}),
+        ...(legacyKey ? { legacy_event_key: legacyKey } : {}),
+    };
+    const evEnv = { kind: envKind, id: envId, label: envLabel };
+    const isSynthetic = Number(row.is_synthetic ?? 0) !== 0;
+    const hasRawLock = Boolean(row.unit_price);
+    let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
+    let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
+    if (!ignoreLegacyRates && !hasRawLock && legacyKey) {
+        const legacyRow = selectLock.get(legacyKey);
+        if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
+            lockPriceStr = String(legacyRow.unit_price);
+            if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
+                lockedUsd = Number(legacyRow.usd);
+            }
+        }
+    }
+    const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
+    const { localDate, localHour } = computeRowLocalDateParts(ts);
+    return {
+        event,
+        evEnv,
+        isSynthetic,
+        lockedPrice,
+        lockedUsd,
+        hasRawLock,
+        accountEmailLower: accEmailLower,
+        localDate,
+        localHour,
+    };
+}
+
 function loadOrBuildLedgerIndex(
     db: DatabaseSync,
     cacheKey: string,
     revision: number,
     rateRevision: number,
-    ignoreLegacyRates: boolean
+    ignoreLegacyRates: boolean,
+    tzOffset: number
 ): CachedLedgerIndex {
     const locale = getActiveLocale();
     const existing = aggregateIndexCache.get(cacheKey);
@@ -405,6 +704,15 @@ function loadOrBuildLedgerIndex(
         existing.ignoreLegacyRates === ignoreLegacyRates &&
         existing.locale === locale
     ) {
+        if (existing.tzOffset !== tzOffset) {
+            for (const row of existing.rows) {
+                const { localDate, localHour } = computeRowLocalDateParts(row.event.timestamp_seconds);
+                row.localDate = localDate;
+                row.localHour = localHour;
+            }
+            existing.tzOffset = tzOffset;
+            existing.baseSummaryCache.clear();
+        }
         // Refresh MRU insertion order
         aggregateIndexCache.delete(cacheKey);
         aggregateIndexCache.set(cacheKey, existing);
@@ -422,28 +730,46 @@ function loadOrBuildLedgerIndex(
     };
     const selectLock = db.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
     const rows: IndexedLedgerRow[] = [];
-    for (const row of db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
-        const event = JSON.parse(String(row.payload)) as LedgerEvent;
-        hydrateIndexedLedgerEvent(event);
-        const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
-        const evEnv = normalizeEventEnvironment(event);
-        const hasRawLock = Boolean(row.unit_price);
-        let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
-        let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
-        if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key) {
-            const legacyRow = selectLock.get(event.legacy_event_key);
-            if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
-                lockPriceStr = String(legacyRow.unit_price);
-                if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
-                    lockedUsd = Number(legacyRow.usd);
+    const useColumnar = ensureEventIndexSynced(db, revision);
+    if (useColumnar) {
+        for (const row of db.prepare(
+            `SELECT ei.event_key,ei.timestamp,ei.account_id,ei.account_email,ei.account_email_lower,ei.account_confidence,
+                    ei.env_kind,ei.env_id,ei.env_label,ei.model,ei.thinking_effort,
+                    ei.input_tokens,ei.output_tokens,ei.cached_tokens,ei.cache_write_tokens,ei.total_tokens,
+                    ei.streaming_duration_seconds,ei.ttft_seconds,ei.source_id,ei.db_file,ei.legacy_event_key,ei.is_synthetic,
+                    l.unit_price,l.usd
+             FROM event_index ei
+             LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+             ORDER BY ei.timestamp, ei.event_key`
+        ).iterate() as Iterable<Record<string, unknown>>) {
+            rows.push(hydrateIndexRowFromColumnar(row, ignoreLegacyRates, selectLock, parseUnitPrice));
+        }
+    } else {
+        for (const row of db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
+            const event = JSON.parse(String(row.payload)) as LedgerEvent;
+            hydrateIndexedLedgerEvent(event);
+            const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
+            const evEnv = normalizeEventEnvironment(event);
+            const hasRawLock = Boolean(row.unit_price);
+            let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
+            let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
+            if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key) {
+                const legacyRow = selectLock.get(event.legacy_event_key);
+                if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
+                    lockPriceStr = String(legacyRow.unit_price);
+                    if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
+                        lockedUsd = Number(legacyRow.usd);
+                    }
                 }
             }
+            const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
+            const { localDate, localHour } = computeRowLocalDateParts(event.timestamp_seconds);
+            const accountEmailLower = event.account_email ? event.account_email.toLowerCase() : '';
+            rows.push({ event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock, accountEmailLower, localDate, localHour });
         }
-        const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
-        rows.push({ event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock });
+        rows.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
     }
-    rows.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
-    const next: CachedLedgerIndex = { revision, rateRevision, ignoreLegacyRates, locale, rows };
+    const next: CachedLedgerIndex = { revision, rateRevision, ignoreLegacyRates, locale, tzOffset, rows, baseSummaryCache: new Map() };
     aggregateIndexCache.delete(cacheKey);
     while (aggregateIndexCache.size >= MAX_AGGREGATE_INDEX_CACHE_ENTRIES) {
         const oldestKey = aggregateIndexCache.keys().next().value;
@@ -594,10 +920,319 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
 
     const revision = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS revision FROM event_revisions').get()?.revision);
     let rateRevision = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS version FROM rate_changes').get()?.version);
+    const tzOffset = today.getTimezoneOffset();
+    const todayDateStr = formatLocalDate(today);
     const resolvedCacheKey = dryRunLocks ? null : resolveAggregateIndexCacheKey(db, options.cacheKey);
     const indexedCache: CachedLedgerIndex | null = resolvedCacheKey
-        ? loadOrBuildLedgerIndex(db, resolvedCacheKey, revision, rateRevision, Boolean(options.ignoreLegacyRates))
+        ? loadOrBuildLedgerIndex(db, resolvedCacheKey, revision, rateRevision, Boolean(options.ignoreLegacyRates), tzOffset)
         : null;
+
+    const getUnmatchedReceipts = (): { count: number; usd: number } => {
+        if (indexedCache && !dryRunLocks && indexedCache.unmatchedReceipts) {
+            return indexedCache.unmatchedReceipts;
+        }
+        const row = db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(l.usd),0) AS usd FROM rate_locks l LEFT JOIN events e ON e.event_key=l.event_key LEFT JOIN event_aliases a ON a.legacy_key=l.event_key WHERE e.event_key IS NULL AND a.legacy_key IS NULL').get();
+        const res = { count: Number(row?.count ?? 0), usd: Number(row?.usd ?? 0) };
+        if (indexedCache && !dryRunLocks) {
+            indexedCache.unmatchedReceipts = res;
+        }
+        return res;
+    };
+
+    const finalizeModelMap = (map: Map<string, AggModelBucket>): ModelTokenUsage[] =>
+        [...map.values()].map(({ speedTracker, thinking_effort, ...model }) => {
+            const isPriced = model.unpriced_tokens === 0;
+            const isPartial = model.unpriced_tokens > 0 && model.unpriced_tokens < model.total_tokens;
+            const matchedPricingKey = matchPricingKeys(model.model, extraPriceKeys);
+            const entry = options.prices[model.model] ?? options.prices[matchedPricingKey];
+            const price = resolvePricingForTimestamp(entry, now, model.model);
+            const speed = speedTracker.summary();
+            return {
+                ...model,
+                ...(thinking_effort ? { thinking_effort } : {}),
+                estimated_usd: Math.round(model.estimated_usd * 1e8) / 1e8,
+                priced: isPriced,
+                ...(isPartial ? { partiallyPriced: true } : {}),
+                ...(isPriced || isPartial ? {
+                    pricingKey: matchedPricingKey,
+                    pricingStatus: price ? priceStatus(price, now * 1000) : 'historical',
+                    pricingProvenance: price?.provenance ?? null,
+                } : {}),
+                avg_output_tps: speed.avg_output_tps,
+                median_output_tps: speed.median_output_tps,
+                speed_sample_count: speed.speed_sample_count,
+                speed_output_tokens: speed.speed_output_tokens,
+                speed_duration_seconds: speed.speed_duration_seconds,
+            };
+        }).sort((a, b) =>
+            b.total_tokens - a.total_tokens ||
+            a.model.localeCompare(b.model) ||
+            (a.thinking_effort ?? '').localeCompare(b.thinking_effort ?? '')
+        );
+
+    const addToModelMap = (
+        map: Map<string, AggModelBucket>,
+        event: LedgerEvent,
+        cost: number | null,
+        bucketKey: string,
+        thinkingEffort?: ThinkingEffortLevel
+    ) => {
+        let bucket = map.get(bucketKey);
+        if (!bucket) {
+            bucket = {
+                model: event.model,
+                ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_tokens: 0,
+                cache_write_tokens: 0,
+                total_tokens: 0,
+                request_count: 0,
+                estimated_usd: 0,
+                unpriced_tokens: 0,
+                speedTracker: new WeightedSpeedTracker(),
+            };
+            map.set(bucketKey, bucket);
+        }
+        bucket.input_tokens += event.input_tokens;
+        bucket.output_tokens += event.output_tokens;
+        bucket.cached_tokens += event.cached_tokens;
+        bucket.cache_write_tokens += event.cache_write_tokens ?? 0;
+        bucket.total_tokens += event.total_tokens;
+        bucket.request_count++;
+        bucket.estimated_usd += cost ?? 0;
+        if (cost === null)
+            bucket.unpriced_tokens += event.total_tokens;
+        bucket.speedTracker.add(event);
+    };
+
+    const addTrend = (map: Map<string, any>, key: string, attribute: string, event: LedgerEvent) => {
+        let value = map.get(key);
+        if (!value) {
+            value = { [attribute]: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 };
+            map.set(key, value);
+        }
+        value.input_tokens += event.input_tokens;
+        value.output_tokens += event.output_tokens;
+        value.cached_tokens += event.cached_tokens;
+        value.cache_write_tokens += event.cache_write_tokens ?? 0;
+        value.total_tokens += event.total_tokens;
+        value.request_count++;
+    };
+
+    const fillCustomDailyGaps = () => {
+        if (customRange && customDaily && customRange.dayCount <= 366) {
+            const [sy, sm, sd] = customRange.startDate.split('-').map(Number);
+            const cur = new Date(sy!, sm! - 1, sd!, 0, 0, 0, 0);
+            for (let i = 0; i < customRange.dayCount; i++) {
+                const key = formatLocalDate(cur);
+                if (!customDaily.has(key)) {
+                    customDaily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
+                }
+                cur.setDate(cur.getDate() + 1);
+            }
+        }
+    };
+
+    let receiptStamp = '0';
+    const receiptSyncTimes = new Map<string, number>();
+    const hasSyncReceipts = Boolean(
+        db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='sync_receipts'").get()?.ok
+    );
+    if (hasSyncReceipts) {
+        const receiptPairs: string[] = [];
+        for (const r of db.prepare('SELECT environment_id, MAX(committed_at) AS committed_at FROM sync_receipts GROUP BY environment_id').all() as Array<{ environment_id: string; committed_at: number }>) {
+            if (typeof r.environment_id === 'string' && r.environment_id && Number(r.committed_at) > 0) {
+                const ts = Number(r.committed_at);
+                receiptSyncTimes.set(r.environment_id, ts);
+                receiptPairs.push(`${r.environment_id}:${ts}`);
+            }
+        }
+        if (receiptPairs.length > 0) {
+            receiptPairs.sort();
+            receiptStamp = receiptPairs.join(',');
+        }
+    }
+
+    const baseSummaryKey = indexedCache && !dryRunLocks
+        ? JSON.stringify([
+            selectedAccountId,
+            selectedEnvId,
+            todayDateStr,
+            tzOffset,
+            options.prices,
+            liveFileSet ? [...liveFileSet].sort() : null,
+            options.accounts,
+            options.environments ?? null,
+            options.remoteSyncRevision ?? 0,
+            receiptStamp,
+        ])
+        : null;
+
+    // Fast path: customRange query when base 4-period summary for the same scope/revision is already cached.
+    // Uses binary search over sorted timestamp_seconds so switching custom date ranges touches only the target slice.
+    const cachedBase = baseSummaryKey && customRange && indexedCache
+        ? indexedCache.baseSummaryCache.get(baseSummaryKey)
+        : undefined;
+    if (cachedBase && customRange && indexedCache) {
+        indexedCache.baseSummaryCache.delete(baseSummaryKey!);
+        indexedCache.baseSummaryCache.set(baseSummaryKey!, cachedBase);
+
+        const customResult = period();
+        const customEnvCounter = {
+            localTokens: 0,
+            sshTokens: 0,
+            localRequests: 0,
+            sshRequests: 0,
+            localUsd: 0,
+            sshUsd: 0,
+        };
+        const customModelMap = new Map<string, AggModelBucket>();
+        const customEffortMap = new Map<string, AggModelBucket>();
+        const customSpeedTracker = new WeightedSpeedTracker();
+
+        const rows = indexedCache.rows;
+        const startBound = Math.max(1, customRange.startSec);
+        const lo = lowerBoundTimestamp(rows, startBound);
+        const hi = lowerBoundTimestamp(rows, customRange.endExclusiveSec);
+        try {
+            for (let i = lo; i < hi; i++) {
+                const rowItem = rows[i]!;
+                const event = rowItem.event;
+                if (rowItem.isSynthetic || (!event.source_id && event.db_file && liveFileSet?.has(event.db_file)))
+                    continue;
+                const evEnv = rowItem.evEnv;
+                if (selectedEnvId !== 'all' && evEnv.id !== selectedEnvId)
+                    continue;
+                if (selectedAccountId !== 'all') {
+                    const matchedAcc = selectedAccountId === 'unattributed'
+                        ? (!event.account_id && !event.account_email)
+                        : (event.account_id === selectedAccountId ||
+                           (Boolean(targetEmail) && rowItem.accountEmailLower === targetEmail));
+                    if (!matchedAcc) continue;
+                }
+                const cost = resolveIndexedCost(rowItem, true);
+                customResult.totals.input_tokens += event.input_tokens;
+                customResult.totals.output_tokens += event.output_tokens;
+                customResult.totals.cached_tokens += event.cached_tokens;
+                customResult.totals.cache_write_tokens = (customResult.totals.cache_write_tokens ?? 0) + (event.cache_write_tokens ?? 0);
+                customResult.totals.total_tokens += event.total_tokens;
+                customResult.totals.request_count++;
+                customResult.estimated_usd += cost ?? 0;
+                customSpeedTracker.add(event);
+                if (evEnv.kind === 'ssh') {
+                    customEnvCounter.sshTokens += event.total_tokens;
+                    customEnvCounter.sshRequests += 1;
+                    customEnvCounter.sshUsd += cost ?? 0;
+                } else {
+                    customEnvCounter.localTokens += event.total_tokens;
+                    customEnvCounter.localRequests += 1;
+                    customEnvCounter.localUsd += cost ?? 0;
+                }
+                addToModelMap(customModelMap, event, cost, event.model);
+                const effort = event.thinking_effort;
+                addToModelMap(customEffortMap, event, cost, `${event.model}\0${effort ?? ''}`, effort);
+                if (customDaily) {
+                    addTrend(customDaily, rowItem.localDate, 'date', event);
+                    if (customHourly) {
+                        addTrend(customHourly, rowItem.localHour, 'hour', event);
+                    }
+                }
+            }
+            if (writeTxOpened) {
+                if (Number.isFinite(changedRateMinSeq)) {
+                    db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(changedRateMinSeq);
+                }
+                db.exec('COMMIT');
+                rateRevision = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS version FROM rate_changes').get()?.version);
+                indexedCache.rateRevision = rateRevision;
+                indexedCache.unmatchedReceipts = undefined;
+                indexedCache.baseSummaryCache.clear();
+            }
+        } catch (error) {
+            if (writeTxOpened) {
+                safeRollback(db);
+                if (resolvedCacheKey) aggregateIndexCache.delete(resolvedCacheKey);
+            }
+            throw error;
+        }
+
+        const customSpeed = customSpeedTracker.summary();
+        customResult.totals.avg_output_tps = customSpeed.avg_output_tps;
+        customResult.totals.median_output_tps = customSpeed.median_output_tps;
+        customResult.totals.speed_sample_count = customSpeed.speed_sample_count;
+        customResult.totals.speed_output_tokens = customSpeed.speed_output_tokens;
+        customResult.totals.speed_duration_seconds = customSpeed.speed_duration_seconds;
+        customResult.avg_output_tps = customSpeed.avg_output_tps;
+        customResult.median_output_tps = customSpeed.median_output_tps;
+        customResult.speed_sample_count = customSpeed.speed_sample_count;
+        customResult.speed_output_tokens = customSpeed.speed_output_tokens;
+        customResult.speed_duration_seconds = customSpeed.speed_duration_seconds;
+        customResult.by_model = finalizeModelMap(customModelMap);
+        customResult.by_model_effort = finalizeModelMap(customEffortMap);
+        customResult.priced_models = customResult.by_model.filter(model => model.priced).length;
+        customResult.unpriced_models = customResult.by_model.length - customResult.priced_models;
+        customResult.estimated_usd = Math.round(customResult.estimated_usd * 1e8) / 1e8;
+        customResult.environment_breakdown = buildPeriodEnvironmentBreakdown(
+            customEnvCounter.localTokens,
+            customEnvCounter.sshTokens,
+            customEnvCounter.localRequests,
+            customEnvCounter.sshRequests,
+            customEnvCounter.localUsd,
+            customEnvCounter.sshUsd,
+            cachedBase.offlineSshHosts
+        );
+        fillCustomDailyGaps();
+
+        const snapshot: LedgerSnapshot = {
+            revision,
+            generatedAt: now,
+            accountId: selectedAccountId,
+            environmentId: selectedEnvId,
+            rateRevision,
+            customRange,
+            ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
+        };
+        const customHashPart = [`custom:${customRange.startDate}:${customRange.endDate}`];
+        const hashInput = selectedEnvId === 'all'
+            ? [revision, rateRevision, selectedAccountId, todayDateStr, tzOffset, options.prices, ...customHashPart]
+            : [revision, rateRevision, selectedAccountId, selectedEnvId, todayDateStr, tzOffset, options.prices, ...customHashPart];
+        const hash = createHash('sha256').update(JSON.stringify(hashInput)).digest('hex').slice(0, 20);
+        snapshot.snapshotId = hash;
+        db.prepare('INSERT INTO snapshot_pins VALUES(?,?,?) ON CONFLICT(snapshot_id) DO UPDATE SET expires=excluded.expires').run(hash, revision, Date.now() + 600000);
+        const receipts = getUnmatchedReceipts();
+        return {
+            unattributed_requests: cachedBase.unattributed_requests,
+            unattributed_tokens: cachedBase.unattributed_tokens,
+            historical_amount_receipts: { unmatchedCount: receipts.count, unmatchedUsd: receipts.usd },
+            today: cachedBase.today,
+            last_7_days: cachedBase.last_7_days,
+            last_30_days: cachedBase.last_30_days,
+            all_time: cachedBase.all_time,
+            custom: customResult,
+            custom_range: customRange,
+            custom_daily_trends: customDaily ? [...customDaily.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
+            ...(customRange.isSingleDay && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+            daily_trends: cachedBase.daily_trends,
+            today_hourly: cachedBase.today_hourly,
+            available_accounts: cachedBase.available_accounts,
+            selected_account_id: selectedAccountId,
+            available_environments: cachedBase.available_environments,
+            selected_environment_id: selectedEnvId,
+            environment_breakdown: cachedBase.all_time.environment_breakdown,
+            ...(options.remoteSyncRevision !== undefined ? { remote_sync_revision: options.remoteSyncRevision } : {}),
+            unknown_time_records: cachedBase.unknown_time_records,
+            unknown_time_tokens: cachedBase.unknown_time_tokens,
+            databases_scanned: 0,
+            generations_scanned: 0,
+            skipped_large_records: 0,
+            generated_at: now,
+            snapshot_id: hash,
+            availability: cachedBase.unknown_time_records ? 'partial' : 'complete',
+            ledger_snapshot: snapshot,
+            healed_unpriced_count: healedUnpricedCount,
+        };
+    }
 
     const buildDryRowsIterable = (): Iterable<IndexedLedgerRow> => {
         const list: IndexedLedgerRow[] = [];
@@ -617,6 +1252,8 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                     if (lockedUsd === null && lr.usd !== null && lr.usd !== undefined) lockedUsd = Number(lr.usd);
                 }
             }
+            const { localDate, localHour } = computeRowLocalDateParts(event.timestamp_seconds);
+            const accountEmailLower = event.account_email ? event.account_email.toLowerCase() : '';
             list.push({
                 event,
                 evEnv,
@@ -624,6 +1261,9 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 lockedPrice,
                 lockedUsd,
                 hasRawLock,
+                accountEmailLower,
+                localDate,
+                localHour,
             });
         }
         list.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
@@ -631,6 +1271,10 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
     };
 
     const rowSource = indexedCache ? indexedCache.rows : buildDryRowsIterable();
+    const todayStartSeconds = today.getTime() / 1000;
+    const sevenStartSeconds = seven.getTime() / 1000;
+    const thirtyStartSeconds = thirty.getTime() / 1000;
+    const tomorrowStartSeconds = tomorrow.getTime() / 1000;
 
     try {
         for (const rowItem of rowSource) {
@@ -652,11 +1296,11 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 (selectedAccountId === 'unattributed'
                     ? (!event.account_id && !event.account_email)
                     : (event.account_id === selectedAccountId ||
-                       (Boolean(targetEmail) && event.account_email?.toLowerCase() === targetEmail)));
+                       (Boolean(targetEmail) && rowItem.accountEmailLower === targetEmail)));
 
             if (event.account_id || event.account_email) {
                 const owner = (event.account_id ? knownById.get(event.account_id) : undefined)
-                    ?? (event.account_email ? knownByEmail.get(event.account_email.toLowerCase()) : undefined);
+                    ?? (rowItem.accountEmailLower ? knownByEmail.get(rowItem.accountEmailLower) : undefined);
                 const id = owner?.id ?? event.account_id ?? event.account_email!;
                 const account = accounts.get(id) ?? { id, label: event.account_email ?? id, email: event.account_email, type: 'account' as const, total_tokens: 0, request_count: 0 };
                 if (matchesEnv) {
@@ -695,55 +1339,27 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             if (!matchesEnv)
                 continue;
 
-            const addToModelMap = (
-                map: Map<string, AggModelBucket>,
-                bucketKey: string,
-                thinkingEffort?: ThinkingEffortLevel
-            ) => {
-                let bucket = map.get(bucketKey);
-                if (!bucket) {
-                    bucket = {
-                        model: event.model,
-                        ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
-                        input_tokens: 0,
-                        output_tokens: 0,
-                        cached_tokens: 0,
-                        cache_write_tokens: 0,
-                        total_tokens: 0,
-                        request_count: 0,
-                        estimated_usd: 0,
-                        unpriced_tokens: 0,
-                        speedTracker: new WeightedSpeedTracker(),
-                    };
-                    map.set(bucketKey, bucket);
-                }
-                for (const key of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
-                    bucket[key] += event[key] ?? 0;
-                bucket.request_count++;
-                bucket.estimated_usd += cost ?? 0;
-                if (cost === null)
-                    bucket.unpriced_tokens += event.total_tokens;
-                bucket.speedTracker.add(event);
-            };
+            const ts = event.timestamp_seconds;
             const inCustomRange = Boolean(
                 customRange &&
-                event.timestamp_seconds > 0 &&
-                event.timestamp_seconds >= customRange.startSec &&
-                event.timestamp_seconds < customRange.endExclusiveSec
+                ts > 0 &&
+                ts >= customRange.startSec &&
+                ts < customRange.endExclusiveSec
             );
-            const tomorrowStartSeconds = tomorrow.getTime() / 1000;
-            const flags = [
-                event.timestamp_seconds >= today.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
-                event.timestamp_seconds >= seven.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
-                event.timestamp_seconds >= thirty.getTime() / 1000 && event.timestamp_seconds < tomorrowStartSeconds,
-                true,
-                ...(customRange ? [inCustomRange] : []),
-            ];
+            const inToday = ts >= todayStartSeconds && ts < tomorrowStartSeconds;
+            const inSeven = ts >= sevenStartSeconds && ts < tomorrowStartSeconds;
+            const inThirty = ts >= thirtyStartSeconds && ts < tomorrowStartSeconds;
+            const flags = customRange
+                ? [inToday, inSeven, inThirty, true, inCustomRange]
+                : [inToday, inSeven, inThirty, true];
             for (let index = 0; index < periodCount; index++)
                 if (flags[index]) {
                     const result = periods[index]!;
-                    for (const key of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
-                        result.totals[key] = (result.totals[key] ?? 0) + (event[key] ?? 0);
+                    result.totals.input_tokens += event.input_tokens;
+                    result.totals.output_tokens += event.output_tokens;
+                    result.totals.cached_tokens += event.cached_tokens;
+                    result.totals.cache_write_tokens = (result.totals.cache_write_tokens ?? 0) + (event.cache_write_tokens ?? 0);
+                    result.totals.total_tokens += event.total_tokens;
                     result.totals.request_count++;
                     result.estimated_usd += cost ?? 0;
                     periodSpeedTrackers[index]!.add(event);
@@ -757,36 +1373,27 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                         envBucket.localRequests += 1;
                         envBucket.localUsd += cost ?? 0;
                     }
-                    addToModelMap(models[index]!, event.model);
+                    addToModelMap(models[index]!, event, cost, event.model);
                     const effort = event.thinking_effort;
-                    addToModelMap(effortModels[index]!, `${event.model}\0${effort ?? ''}`, effort);
+                    addToModelMap(effortModels[index]!, event, cost, `${event.model}\0${effort ?? ''}`, effort);
                 }
-            if (event.timestamp_seconds <= 0) {
+            if (ts <= 0) {
                 unknownCount++;
                 unknownTokens += event.total_tokens;
                 continue;
             }
-            const addTrend = (map: Map<string, any>, key: string, attribute: string) => {
-                const value = map.get(key) ?? { [attribute]: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 };
-                for (const column of ['input_tokens', 'output_tokens', 'cached_tokens', 'cache_write_tokens', 'total_tokens'] as const)
-                    value[column] += event[column] ?? 0;
-                value.request_count++;
-                map.set(key, value);
-            };
-            const eventDate = new Date(event.timestamp_seconds * 1000);
-            const eventDay = formatLocalDate(eventDate);
             if (inCustomRange && customDaily) {
-                addTrend(customDaily, eventDay, 'date');
+                addTrend(customDaily, rowItem.localDate, 'date', event);
                 if (customHourly) {
-                    addTrend(customHourly, `${eventDay} ${String(eventDate.getHours()).padStart(2, '0')}:00`, 'hour');
+                    addTrend(customHourly, rowItem.localHour, 'hour', event);
                 }
             }
             // 次日零点之后的轻微未来时钟偏移事件仍保留在 all_time 中，但不写入 daily_trends，防止 7/30 天趋势切片右移一天
-            if (event.timestamp_seconds < tomorrowStartSeconds) {
-                if (event.timestamp_seconds < minPositiveTs) minPositiveTs = event.timestamp_seconds;
-                addTrend(daily, eventDay, 'date');
-                if (flags[0])
-                    addTrend(hourly, `${eventDay} ${String(eventDate.getHours()).padStart(2, '0')}:00`, 'hour');
+            if (ts < tomorrowStartSeconds) {
+                if (ts < minPositiveTs) minPositiveTs = ts;
+                addTrend(daily, rowItem.localDate, 'date', event);
+                if (inToday)
+                    addTrend(hourly, rowItem.localHour, 'hour', event);
             }
         }
         if (writeTxOpened) {
@@ -797,6 +1404,8 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             rateRevision = Number(db.prepare('SELECT COALESCE(MAX(version),0) AS version FROM rate_changes').get()?.version);
             if (indexedCache) {
                 indexedCache.rateRevision = rateRevision;
+                indexedCache.unmatchedReceipts = undefined;
+                indexedCache.baseSummaryCache.clear();
             }
         }
     }
@@ -808,55 +1417,12 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         throw error;
     }
 
-    const receiptSyncTimes = new Map<string, number>();
-    const hasSyncReceipts = Boolean(
-        db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='sync_receipts'").get()?.ok
-    );
-    if (hasSyncReceipts) {
-        for (const r of db.prepare('SELECT environment_id, MAX(committed_at) AS committed_at FROM sync_receipts GROUP BY environment_id').all() as Array<{ environment_id: string; committed_at: number }>) {
-            if (typeof r.environment_id === 'string' && r.environment_id && Number(r.committed_at) > 0) {
-                receiptSyncTimes.set(r.environment_id, Number(r.committed_at));
-            }
-        }
-    }
-
     const { availableEnvironments, offlineSshHosts } = buildAvailableEnvironments(
         envStats,
         allSshEnvsSeen,
         options.environments,
         receiptSyncTimes
     );
-
-    const finalizeModelMap = (map: Map<string, AggModelBucket>): ModelTokenUsage[] =>
-        [...map.values()].map(({ speedTracker, thinking_effort, ...model }) => {
-            const isPriced = model.unpriced_tokens === 0;
-            const isPartial = model.unpriced_tokens > 0 && model.unpriced_tokens < model.total_tokens;
-            const matchedPricingKey = matchPricingKeys(model.model, extraPriceKeys);
-            const entry = options.prices[model.model] ?? options.prices[matchedPricingKey];
-            const price = resolvePricingForTimestamp(entry, now, model.model);
-            const speed = speedTracker.summary();
-            return {
-                ...model,
-                ...(thinking_effort ? { thinking_effort } : {}),
-                estimated_usd: Math.round(model.estimated_usd * 1e8) / 1e8,
-                priced: isPriced,
-                ...(isPartial ? { partiallyPriced: true } : {}),
-                ...(isPriced || isPartial ? {
-                    pricingKey: matchedPricingKey,
-                    pricingStatus: price ? priceStatus(price, now * 1000) : 'historical',
-                    pricingProvenance: price?.provenance ?? null,
-                } : {}),
-                avg_output_tps: speed.avg_output_tps,
-                median_output_tps: speed.median_output_tps,
-                speed_sample_count: speed.speed_sample_count,
-                speed_output_tokens: speed.speed_output_tokens,
-                speed_duration_seconds: speed.speed_duration_seconds,
-            };
-        }).sort((a, b) =>
-            b.total_tokens - a.total_tokens ||
-            a.model.localeCompare(b.model) ||
-            (a.thinking_effort ?? '').localeCompare(b.thinking_effort ?? '')
-        );
 
     for (let index = 0; index < periodCount; index++) {
         const result = periods[index]!;
@@ -901,16 +1467,32 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         if (!daily.has(key))
             daily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
     }
-    if (customRange && customDaily && customRange.dayCount <= 366) {
-        const [sy, sm, sd] = customRange.startDate.split('-').map(Number);
-        const cur = new Date(sy!, sm! - 1, sd!, 0, 0, 0, 0);
-        for (let i = 0; i < customRange.dayCount; i++) {
-            const key = formatLocalDate(cur);
-            if (!customDaily.has(key)) {
-                customDaily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
-            }
-            cur.setDate(cur.getDate() + 1);
+    fillCustomDailyGaps();
+    const sortedDailyTrends = [...daily.values()].sort((a, b) => a.date.localeCompare(b.date));
+    const sortedTodayHourly = [...hourly.values()].sort((a, b) => a.hour.localeCompare(b.hour));
+    const availableAccountsList = [...accounts.values()];
+    if (indexedCache && baseSummaryKey && !dryRunLocks) {
+        indexedCache.baseSummaryCache.delete(baseSummaryKey);
+        while (indexedCache.baseSummaryCache.size >= MAX_BASE_SUMMARY_CACHE_ENTRIES) {
+            const oldestKey = indexedCache.baseSummaryCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            indexedCache.baseSummaryCache.delete(oldestKey);
         }
+        indexedCache.baseSummaryCache.set(baseSummaryKey, {
+            today: periods[0]!,
+            last_7_days: periods[1]!,
+            last_30_days: periods[2]!,
+            all_time: periods[3]!,
+            daily_trends: sortedDailyTrends,
+            today_hourly: sortedTodayHourly,
+            available_accounts: availableAccountsList,
+            available_environments: availableEnvironments,
+            offlineSshHosts,
+            unattributed_requests: unattributedRequests,
+            unattributed_tokens: unattributedTokens,
+            unknown_time_records: unknownCount,
+            unknown_time_tokens: unknownTokens,
+        });
     }
     const accountId = selectedAccountId;
     const snapshot: LedgerSnapshot = {
@@ -922,26 +1504,25 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         ...(customRange ? { customRange } : {}),
         ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
     };
-    const tzOffset = today.getTimezoneOffset();
     const customHashPart = customRange ? [`custom:${customRange.startDate}:${customRange.endDate}`] : [];
     const hashInput = selectedEnvId === 'all'
-        ? [revision, rateRevision, accountId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart]
-        : [revision, rateRevision, accountId, selectedEnvId, formatLocalDate(today), tzOffset, options.prices, ...customHashPart];
+        ? [revision, rateRevision, accountId, todayDateStr, tzOffset, options.prices, ...customHashPart]
+        : [revision, rateRevision, accountId, selectedEnvId, todayDateStr, tzOffset, options.prices, ...customHashPart];
     const hash = createHash('sha256').update(JSON.stringify(hashInput)).digest('hex').slice(0, 20);
     snapshot.snapshotId = hash;
     if (!dryRunLocks) {
         db.prepare('INSERT INTO snapshot_pins VALUES(?,?,?) ON CONFLICT(snapshot_id) DO UPDATE SET expires=excluded.expires').run(hash, revision, Date.now() + 600000);
     }
-    const receipts = db.prepare('SELECT COUNT(*) AS count,COALESCE(SUM(l.usd),0) AS usd FROM rate_locks l LEFT JOIN events e ON e.event_key=l.event_key LEFT JOIN event_aliases a ON a.legacy_key=l.event_key WHERE e.event_key IS NULL AND a.legacy_key IS NULL').get();
-    return { unattributed_requests: unattributedRequests, unattributed_tokens: unattributedTokens, historical_amount_receipts: { unmatchedCount: Number(receipts?.count ?? 0), unmatchedUsd: Number(receipts?.usd ?? 0) }, today: periods[0]!, last_7_days: periods[1]!, last_30_days: periods[2]!, all_time: periods[3]!,
+    const receipts = getUnmatchedReceipts();
+    return { unattributed_requests: unattributedRequests, unattributed_tokens: unattributedTokens, historical_amount_receipts: { unmatchedCount: receipts.count, unmatchedUsd: receipts.usd }, today: periods[0]!, last_7_days: periods[1]!, last_30_days: periods[2]!, all_time: periods[3]!,
         ...(customRange ? {
             custom: periods[4]!,
             custom_range: customRange,
             custom_daily_trends: customDaily ? [...customDaily.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
             ...(customRange.isSingleDay && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
         } : {}),
-        daily_trends: [...daily.values()].sort((a, b) => a.date.localeCompare(b.date)), today_hourly: [...hourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)),
-        available_accounts: [...accounts.values()], selected_account_id: accountId,
+        daily_trends: sortedDailyTrends, today_hourly: sortedTodayHourly,
+        available_accounts: availableAccountsList, selected_account_id: accountId,
         available_environments: availableEnvironments, selected_environment_id: selectedEnvId,
         environment_breakdown: periods[3]!.environment_breakdown,
         ...(options.remoteSyncRevision !== undefined ? { remote_sync_revision: options.remoteSyncRevision } : {}),
@@ -1043,6 +1624,9 @@ export function ledgerEventPage(db: DatabaseSync, options: {
         start.setDate(start.getDate() - 29);
     const end = new Date(snapshot.generatedAt * 1000);
     end.setHours(24, 0, 0, 0);
+    const currentRevision = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+    const useColumnarIndex = snapshot.revision === currentRevision && ensureEventIndexSynced(db, currentRevision);
+
     const rawQuery = options.query ?? '';
     const { qLower, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
     const modelMatchesQuery = createModelQueryMatcher(rawQuery);
@@ -1065,7 +1649,10 @@ export function ledgerEventPage(db: DatabaseSync, options: {
                 aliasMatchSet.add('unknown model');
             }
         }
-        for (const row of db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m, COALESCE(json_extract(payload,'$.thinking_effort'), '') AS eff FROM event_revisions WHERE seq<=?").all(snapshot.revision)) {
+        const distinctModelRows = useColumnarIndex
+            ? db.prepare('SELECT DISTINCT model AS m, thinking_effort AS eff FROM event_index').all()
+            : db.prepare("SELECT DISTINCT json_extract(payload,'$.model') AS m, COALESCE(json_extract(payload,'$.thinking_effort'), '') AS eff FROM event_revisions WHERE seq<=?").all(snapshot.revision);
+        for (const row of distinctModelRows) {
             if (typeof row.m !== 'string' || !row.m) continue;
             const rawEff = typeof row.eff === 'string' ? row.eff : '';
             if (!modelMatchesQuery(row.m, rawEff || undefined)) continue;
@@ -1085,77 +1672,144 @@ export function ledgerEventPage(db: DatabaseSync, options: {
     if (!requiresExactEffortPairs && qCleanNorm && qCleanNorm !== qLower) {
         likePatterns.push('%' + qCleanNorm.replace(/[\\%_]/g, '\\$&') + '%');
     }
-    const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
-    let modelClause: string;
-    const modelClauseParams: Array<string | number> = [];
-    if (requiresExactEffortPairs) {
-        if (exactModelEffortPairs.length === 0) {
-            modelClause = '1=0';
-        } else {
-            modelClause = `(${exactModelEffortPairs.map(() => "(lower(json_extract(r.payload,'$.model'))=? AND lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?)").join(' OR ')})`;
-            for (const pair of exactModelEffortPairs) {
-                modelClauseParams.push(pair.modelLower, pair.effortLower);
-            }
-        }
-    } else {
-        const parts = [likeClauses];
-        modelClauseParams.push(...likePatterns);
-        if (aliasMatches.length > 0) {
-            parts.push(`lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')})`);
-            modelClauseParams.push(...aliasMatches);
-        }
-        modelClause = `(${parts.join(' OR ')})`;
-    }
     const effectiveLiveFiles = [...new Set(
         (options.liveFiles ?? snapshot.liveFiles ?? []).filter(
             (f): f is string => typeof f === 'string' && f.trim().length > 0
         )
     )];
-    const conditions = [
-        'r.seq<=?',
-        'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
-        'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key)',
-        "COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN ('recovered_session.db','recovered_enterprise_session.db')",
-        modelClause,
-    ];
-    const params: Array<string | number> = [
-        snapshot.revision,
-        snapshot.revision,
-        ...modelClauseParams,
-    ];
-    if (effectiveLiveFiles.length > 0) {
-        conditions.push(
-            `(NULLIF(COALESCE(json_extract(r.payload,'$.source_id'),''),'') IS NOT NULL OR COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN (${effectiveLiveFiles.map(() => '?').join(',')}))`
-        );
-        params.push(...effectiveLiveFiles);
+
+    let total: number;
+    let rawPageRows: Array<Record<string, unknown>>;
+
+    if (useColumnarIndex) {
+        const modelClauseParams: Array<string | number> = [];
+        let modelClause = '1=1';
+        if (qLower) {
+            if (requiresExactEffortPairs) {
+                if (exactModelEffortPairs.length === 0) {
+                    modelClause = '1=0';
+                } else {
+                    modelClause = `(${exactModelEffortPairs.map(() => '(lower(ei.model)=? AND lower(ei.thinking_effort)=?)').join(' OR ')})`;
+                    for (const pair of exactModelEffortPairs) {
+                        modelClauseParams.push(pair.modelLower, pair.effortLower);
+                    }
+                }
+            } else {
+                const likeClauses = likePatterns.map(() => "ei.model LIKE ? ESCAPE '\\'").join(' OR ');
+                const parts = [likeClauses];
+                modelClauseParams.push(...likePatterns);
+                if (aliasMatches.length > 0) {
+                    parts.push(`lower(ei.model) IN (${aliasMatches.map(() => '?').join(',')})`);
+                    modelClauseParams.push(...aliasMatches);
+                }
+                modelClause = `(${parts.join(' OR ')})`;
+            }
+        }
+        const conditions = ['ei.is_synthetic=0', modelClause];
+        const params: Array<string | number> = [...modelClauseParams];
+        if (effectiveLiveFiles.length > 0) {
+            conditions.push(`(ei.source_id<>'' OR ei.db_file NOT IN (${effectiveLiveFiles.map(() => '?').join(',')}))`);
+            params.push(...effectiveLiveFiles);
+        }
+        if (options.period === 'custom' && effectiveCustomRange) {
+            conditions.push('ei.timestamp>0 AND ei.timestamp>=? AND ei.timestamp<?');
+            params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);
+        } else if (options.period !== 'all') {
+            conditions.push('ei.timestamp>=? AND ei.timestamp<?');
+            params.push(start.getTime() / 1000, end.getTime() / 1000);
+        }
+        if (effectiveAccountId === 'unattributed') {
+            conditions.push("ei.account_id='' AND ei.account_email=''");
+        } else if (effectiveAccountId !== 'all') {
+            conditions.push('(ei.account_id=? OR ei.account_email_lower=?)');
+            params.push(effectiveAccountId, options.targetEmail?.toLowerCase() || effectiveAccountId.toLowerCase());
+        }
+        if (effectiveEnvId === 'local') {
+            conditions.push("ei.env_kind='local'");
+        } else if (effectiveEnvId !== 'all') {
+            conditions.push("ei.env_kind='ssh' AND ei.env_id=?");
+            params.push(effectiveEnvId);
+        }
+        const where = conditions.join(' AND ');
+        total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_index ei WHERE ${where}`).get(...params)?.count ?? 0);
+        rawPageRows = db.prepare(
+            `SELECT e.payload, l.unit_price, l.usd
+             FROM event_index ei
+             JOIN events e ON e.event_key=ei.event_key
+             LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+             WHERE ${where}
+             ORDER BY ei.timestamp DESC, ei.last_seq DESC, ei.event_key DESC
+             LIMIT ? OFFSET ?`
+        ).all(...params, options.limit, options.offset) as Array<Record<string, unknown>>;
+    } else {
+        const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
+        let modelClause: string;
+        const modelClauseParams: Array<string | number> = [];
+        if (requiresExactEffortPairs) {
+            if (exactModelEffortPairs.length === 0) {
+                modelClause = '1=0';
+            } else {
+                modelClause = `(${exactModelEffortPairs.map(() => "(lower(json_extract(r.payload,'$.model'))=? AND lower(COALESCE(json_extract(r.payload,'$.thinking_effort'),''))=?)").join(' OR ')})`;
+                for (const pair of exactModelEffortPairs) {
+                    modelClauseParams.push(pair.modelLower, pair.effortLower);
+                }
+            }
+        } else {
+            const parts = [likeClauses];
+            modelClauseParams.push(...likePatterns);
+            if (aliasMatches.length > 0) {
+                parts.push(`lower(json_extract(r.payload,'$.model')) IN (${aliasMatches.map(() => '?').join(',')})`);
+                modelClauseParams.push(...aliasMatches);
+            }
+            modelClause = `(${parts.join(' OR ')})`;
+        }
+        const conditions = [
+            'r.seq<=?',
+            'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
+            'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key)',
+            "COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN ('recovered_session.db','recovered_enterprise_session.db')",
+            modelClause,
+        ];
+        const params: Array<string | number> = [
+            snapshot.revision,
+            snapshot.revision,
+            ...modelClauseParams,
+        ];
+        if (effectiveLiveFiles.length > 0) {
+            conditions.push(
+                `(NULLIF(COALESCE(json_extract(r.payload,'$.source_id'),''),'') IS NOT NULL OR COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN (${effectiveLiveFiles.map(() => '?').join(',')}))`
+            );
+            params.push(...effectiveLiveFiles);
+        }
+        if (options.period === 'custom' && effectiveCustomRange) {
+            conditions.push('r.timestamp>0 AND r.timestamp>=? AND r.timestamp<?');
+            params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);
+        } else if (options.period !== 'all') {
+            conditions.push('r.timestamp>=? AND r.timestamp<?');
+            params.push(start.getTime() / 1000, end.getTime() / 1000);
+        }
+        if (effectiveAccountId === 'unattributed') {
+            conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_id'),'')),'') IS NULL");
+            conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_email'),'')),'') IS NULL");
+        } else if (effectiveAccountId !== 'all') {
+            conditions.push("(json_extract(r.payload,'$.account_id')=? OR lower(json_extract(r.payload,'$.account_email'))=?)");
+            params.push(effectiveAccountId, options.targetEmail?.toLowerCase() || effectiveAccountId.toLowerCase());
+        }
+        if (effectiveEnvId === 'local') {
+            conditions.push("COALESCE(json_extract(r.payload,'$.environment_kind'),'local')='local'");
+        } else if (effectiveEnvId !== 'all') {
+            conditions.push("json_extract(r.payload,'$.environment_kind')='ssh'");
+            conditions.push(
+                "COALESCE(NULLIF(TRIM(json_extract(r.payload,'$.environment_id')),''), CASE WHEN NULLIF(TRIM(json_extract(r.payload,'$.environment_label')),'') IS NOT NULL THEN 'ssh:' || TRIM(json_extract(r.payload,'$.environment_label')) ELSE 'ssh' END)=?"
+            );
+            params.push(effectiveEnvId);
+        }
+        const where = conditions.join(' AND ');
+        total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count);
+        rawPageRows = db.prepare(`SELECT r.payload,l.unit_price,l.usd FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset) as Array<Record<string, unknown>>;
     }
-    if (options.period === 'custom' && effectiveCustomRange) {
-        conditions.push('r.timestamp>0 AND r.timestamp>=? AND r.timestamp<?');
-        params.push(effectiveCustomRange.startSec, effectiveCustomRange.endExclusiveSec);
-    } else if (options.period !== 'all') {
-        conditions.push('r.timestamp>=? AND r.timestamp<?');
-        params.push(start.getTime() / 1000, end.getTime() / 1000);
-    }
-    if (effectiveAccountId === 'unattributed') {
-        conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_id'),'')),'') IS NULL");
-        conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_email'),'')),'') IS NULL");
-    } else if (effectiveAccountId !== 'all') {
-        conditions.push("(json_extract(r.payload,'$.account_id')=? OR lower(json_extract(r.payload,'$.account_email'))=?)");
-        params.push(effectiveAccountId, options.targetEmail?.toLowerCase() || effectiveAccountId.toLowerCase());
-    }
-    if (effectiveEnvId === 'local') {
-        conditions.push("COALESCE(json_extract(r.payload,'$.environment_kind'),'local')='local'");
-    } else if (effectiveEnvId !== 'all') {
-        conditions.push("json_extract(r.payload,'$.environment_kind')='ssh'");
-        conditions.push(
-            "COALESCE(NULLIF(TRIM(json_extract(r.payload,'$.environment_id')),''), CASE WHEN NULLIF(TRIM(json_extract(r.payload,'$.environment_label')),'') IS NOT NULL THEN 'ssh:' || TRIM(json_extract(r.payload,'$.environment_label')) ELSE 'ssh' END)=?"
-        );
-        params.push(effectiveEnvId);
-    }
-    const where = conditions.join(' AND ');
-    const total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count);
     const selectLegacyLock = db.prepare('SELECT unit_price, usd FROM rate_locks WHERE event_key=?');
-    const rows = db.prepare(`SELECT r.payload,l.unit_price,l.usd FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset).map(row => {
+    const rows = rawPageRows.map(row => {
         const event = JSON.parse(String(row.payload)) as LedgerEvent;
         const rawModel = event.model;
         const thinkingEffort =

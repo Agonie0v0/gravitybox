@@ -63,6 +63,8 @@ export interface BuildUsageReportInput {
   remoteSyncRevision?: number;
   receiptSyncTimes?: ReadonlyMap<string, number>;
   customRange?: CustomDateRange;
+  /** Optional precomputed digest over allEvents + rateLocks to avoid O(N) SHA-256 recomputation on date/scope switches. */
+  precomputedEventsDigest?: string;
 }
 
 export function classifyUsageWarningCode(message: string): string {
@@ -117,6 +119,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     remoteSyncRevision,
     receiptSyncTimes,
     customRange,
+    precomputedEventsDigest,
   } = input;
 
   // 局部浅拷贝防止本次计算的临时告警（如 receipts_unmatched）永久污染调用方的持久 storageWarnings 集合
@@ -741,9 +744,13 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       hash.update(`account:${accKey}\n`);
       if (selectedEnvId !== 'all') hash.update(`env:${selectedEnvId}\n`);
       if (customRange) hash.update(`custom:${customRange.startDate}:${customRange.endDate}\n`);
-      for (const ev of allEvents) {
-        hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
-        hash.update(`locked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+      if (precomputedEventsDigest) {
+        hash.update(`events-digest:${precomputedEventsDigest}\n`);
+      } else {
+        for (const ev of allEvents) {
+          hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
+          hash.update(`locked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+        }
       }
       hash.update(JSON.stringify([pricing, calKey]));
       return hash.digest('hex').slice(0, 20);

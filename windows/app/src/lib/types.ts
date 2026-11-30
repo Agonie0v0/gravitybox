@@ -356,6 +356,8 @@ export interface UsageSummaryReply {
   environmentBreakdown?: EnvironmentShareBreakdown;
   environment_breakdown?: EnvironmentShareBreakdown;
   environmentShareBreakdown?: EnvironmentShareBreakdown;
+  remoteSyncRevision?: string | number;
+  remote_sync_revision?: string | number;
   summary: UsagePeriodSummaryData & {
     priced_models?: number;
     unpriced_models?: number;

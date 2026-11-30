@@ -92,6 +92,7 @@ export function UsagePage() {
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
   const fetchSeqRef = useRef(0);
+  const prevNonDateScopeRef = useRef<string>('');
   const stickyHeaderRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
@@ -165,14 +166,22 @@ export function UsagePage() {
     if (!reachable) return;
     if (period === 'custom' && isCustomInvalid) return;
     const seq = ++fetchSeqRef.current;
+    const nonDateScope = `${period}|${environmentId}|${accountId}`;
+    const isCustomDateEditOnly = period === 'custom' && prevNonDateScopeRef.current === nonDateScope;
+    prevNonDateScopeRef.current = nonDateScope;
+
     if (!isScoped) {
       setScopedReport(null);
       setScopedQueryKey('');
       void fetchUsage(period, false);
-    } else {
-      setScopedReport(null);
-      setScopedQueryKey('');
-      const targetKey = currentQueryKey;
+      return;
+    }
+
+    setScopedReport(null);
+    setScopedQueryKey('');
+    const targetKey = currentQueryKey;
+    const runScopedFetch = () => {
+      if (fetchSeqRef.current !== seq) return;
       void fetchUsage(
         period,
         false,
@@ -186,7 +195,14 @@ export function UsagePage() {
           setScopedQueryKey(targetKey);
         }
       });
+    };
+
+    if (isCustomDateEditOnly) {
+      const timer = window.setTimeout(runScopedFetch, 150);
+      return () => window.clearTimeout(timer);
     }
+    runScopedFetch();
+    return undefined;
   }, [
     period,
     environmentId,
