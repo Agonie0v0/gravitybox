@@ -67,6 +67,13 @@ export class WeightedSpeedTracker {
     return true;
   }
 
+  addAggregate(outputTokens: number, streamingSeconds: number, sampleCount: number): void {
+    if (sampleCount <= 0 || streamingSeconds <= 0 || outputTokens <= 0) return;
+    this.totalOutputTokens += outputTokens;
+    this.totalStreamingSeconds += streamingSeconds;
+    this.sampleCount += sampleCount;
+  }
+
   summary(): OutputSpeedSummary {
     if (this.sampleCount === 0 || this.totalStreamingSeconds <= 0) {
       return {

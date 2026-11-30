@@ -30,6 +30,7 @@ import {
   normalizeSubscriptionTier,
   projectAccountForIpcNormalized as projectAccountNormalizedWithManager,
   projectAllUsagePeriodSummaries,
+  projectDatabaseDiagnostics,
   projectQuotaContract,
   projectSingleUsagePeriod,
   projectUsagePeriodSummary,
@@ -405,7 +406,7 @@ export async function buildDashboardAggregate(deps: DashboardAggregateDeps): Pro
           availability: summary.availability ?? 'complete',
           unknownTimeRecords: summary.unknown_time_records ?? 0,
           unknownTimeTokens: summary.unknown_time_tokens ?? 0,
-          databaseDiagnostics: summary.database_diagnostics ?? [],
+          databaseDiagnostics: projectDatabaseDiagnostics(summary.database_diagnostics),
           selectedEnvironmentId: selectedEnvId,
           selected_environment_id: selectedEnvId,
           availableEnvironments: summary.available_environments ?? [],
@@ -1373,12 +1374,13 @@ async function run() {
       syncRemoteTargetStateAndMaybeTriggerSync();
     }
   };
-  async function buildRemoteSessionsPayload(options?: {
+  async function refreshRemoteSessionsSnapshot(options?: {
     force?: boolean;
     remoteKey?: string;
     environmentId?: string;
     nonBlocking?: boolean;
-  }): Promise<Record<string, unknown>[]> {
+    nowMs?: number;
+  }): Promise<RemoteSessionState[]> {
     const index = await accountsManager.loadIndex().catch(() => null);
     if (index?.accounts) {
       refreshCachedAccountIds(index.accounts);
@@ -1392,7 +1394,7 @@ async function run() {
     const getQuotaOverview = (quota: QuotaData, nowMs: number) =>
       accountsManager.getAccountQuotaOverview({ quota }, { nowMs });
 
-    const nowMs = Date.now();
+    const nowMs = options?.nowMs ?? Date.now();
     const autoRefreshEnabled = isAutoQuotaRefreshEnabled();
     let sessions: RemoteSessionState[];
     if (options?.nonBlocking) {
@@ -1434,7 +1436,16 @@ async function run() {
         registerObservedModelsFromSource(s.quota.models);
       }
     }
-
+    return sessions;
+  }
+  async function buildRemoteSessionsPayload(options?: {
+    force?: boolean;
+    remoteKey?: string;
+    environmentId?: string;
+    nonBlocking?: boolean;
+  }): Promise<Record<string, unknown>[]> {
+    const nowMs = Date.now();
+    const sessions = await refreshRemoteSessionsSnapshot({ ...options, nowMs });
     return buildUnifiedEnvironmentSnapshot({ nowMs, remoteSessionsOverride: sessions }).remoteSessions;
   }
   const tasks = new Tasks(stateDir, () => onStatus(controller.snapshot()));statusTasks=tasks;tasksHandle=tasks; await tasks.start();
@@ -1724,16 +1735,25 @@ async function run() {
           }
           const all = tasks.list(), revision = tasks.revision;
           const installState = detectInstalledChannels(channel);
-          await buildRemoteSessionsPayload({ nonBlocking: true }).catch(() => []);
-          const envSnapshot = buildUnifiedEnvironmentSnapshot({ nowMs: statusNowMs });
+          const remoteSessions = await refreshRemoteSessionsSnapshot({ nonBlocking: true, nowMs: statusNowMs }).catch(() => undefined);
+          const envSnapshot = buildUnifiedEnvironmentSnapshot({
+            nowMs: statusNowMs,
+            ...(remoteSessions ? { remoteSessionsOverride: remoteSessions } : {}),
+          });
           const snap = controller.snapshot();
+          const environmentsSince = typeof parsed.environmentsSince === 'number' && Number.isFinite(parsed.environmentsSince)
+            ? parsed.environmentsSince
+            : null;
+          const omitEnvironments = environmentsSince !== null && environmentsSince === envSnapshot.environmentsRevision;
           if (parsed.includeTasks !== false && parsed.tasksSince !== revision) ipcMetrics.taskPayloadReplies++;
           reply({
             ok: true,
             status: {
               ...snap,
-              remoteSessions: envSnapshot.remoteSessions,
-              environments: envSnapshot.environments,
+              ...(omitEnvironments ? {} : {
+                remoteSessions: envSnapshot.remoteSessions,
+                environments: envSnapshot.environments,
+              }),
               environmentsRevision: envSnapshot.environmentsRevision,
               remoteSyncRevision: envSnapshot.remoteSyncRevision,
               focusedEnvironmentId: envSnapshot.focusedEnvironmentId,
@@ -2205,7 +2225,8 @@ async function run() {
                 force,
                 targetAccountId,
                 targetEnvironmentId,
-                customRange
+                customRange,
+                typeof parsed.cursor === 'string' && parsed.cursor.trim() ? parsed.cursor.trim() : undefined
               ),
             });
             return;

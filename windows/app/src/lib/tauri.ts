@@ -207,6 +207,28 @@ export async function saveCsvFile(path: string, content: string): Promise<void> 
   await invoke('save_csv_file', { path, content });
 }
 
+export async function openExportStream(path: string, format: 'json' | 'csv'): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  return invoke<string>('export_stream_open', { path, format });
+}
+
+export async function writeExportStream(sessionId: string, chunk: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_write', { sessionId, chunk });
+}
+
+export async function commitExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_commit', { sessionId });
+}
+
+export async function abortExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_abort', { sessionId });
+}
+
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('quit_app');

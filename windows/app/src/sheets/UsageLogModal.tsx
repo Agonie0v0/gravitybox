@@ -14,8 +14,16 @@ import {
   maskEmail,
   thinkingEffortDisplayLabel,
 } from '../lib/format';
-import { buildUsageEventsCsv } from '../lib/csv';
-import { backendRequest, pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
+import {
+  abortExportStream,
+  backendRequest,
+  commitExportStream,
+  openExportStream,
+  pickSaveCsvPath,
+  pickSaveJsonPath,
+  writeExportStream,
+} from '../lib/tauri';
+import { USAGE_EXPORT_PAGE_SIZE, exportUsageEventsStream } from '../lib/usage-log-export';
 import { cleanSshHostLabel, normalizeSshEnvironment } from '../lib/ssh';
 import type {
   AvailableAccountUsageOption,
@@ -27,8 +35,7 @@ import type {
 
 const PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 const PAGE_SIZE = 200;
-const EXPORT_PAGE_SIZE = 500;
-const EXPORT_MAX_PAGES = 200;
+const EXPORT_PAGE_SIZE = USAGE_EXPORT_PAGE_SIZE;
 
 function renderHighlightedText(text: string, query: string): ReactNode {
   const needle = query.trim();
@@ -105,6 +112,7 @@ export function UsageLogModal({
   const snapshotIdRef = useRef<string | null>(null);
   const debounceRef = useRef<number | null>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef<number>(0);
 
   useEffect(() => {
@@ -143,8 +151,15 @@ export function UsageLogModal({
   }, []);
 
   useEffect(() => {
+    if (!open) {
+      exportAbortRef.current?.abort();
+    }
+  }, [open]);
+
+  useEffect(() => {
     return () => {
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
+      exportAbortRef.current?.abort();
       releaseSnapshot();
     };
   }, [releaseSnapshot]);
@@ -387,97 +402,51 @@ export function UsageLogModal({
         ? await pickSaveCsvPath(t('usage_log.title'), t('usage_log.export.csv_filename', { period: periodSlug }))
         : await pickSaveJsonPath(t('usage_log.title'), t('usage_log.export.filename', { period: periodSlug }));
     if (!targetPath) return;
+    const ac = new AbortController();
+    exportAbortRef.current = ac;
     setExporting(true);
     try {
-      const collected: UsageEventRow[] = [];
-      let snapId = snapshotIdRef.current;
-      let lockedSnapshotId: string | null = snapId;
-      let lockedGeneratedAt: number | null = null;
-      let expectedTotal = total;
-      let exportScope = scope || t('usage_log.scope.default');
-
-      for (let page = 0; page < EXPORT_MAX_PAGES; page += 1) {
-        const reqOffset = page * EXPORT_PAGE_SIZE;
-        if (page > 0 && reqOffset >= expectedTotal) break;
-        const payload: Record<string, unknown> = {
-          command: 'usage_events',
-          period: chosenPeriod,
-          query,
-          offset: reqOffset,
-          limit: EXPORT_PAGE_SIZE,
-        };
-        if (chosenPeriod === 'custom' && customRange) {
-          payload.startDate = customRange.startDate;
-          payload.endDate = customRange.endDate;
-        }
-        if (environmentId && environmentId !== 'all') payload.environmentId = environmentId;
-        if (accountId && accountId !== 'all' && accountId !== 'unattributed') payload.accountId = accountId;
-        if (snapId) {
-          payload.snapshotId = snapId;
-        } else {
-          payload.pinSnapshot = true;
-        }
-        const pageRes = await backendRequest<UsageEventsReply>(payload);
-        if (page === 0) {
-          if (pageRes.snapshot_id) {
-            lockedSnapshotId = pageRes.snapshot_id;
-            snapId = pageRes.snapshot_id;
-            snapshotIdRef.current = pageRes.snapshot_id;
-          }
-          if (typeof pageRes.generated_at === 'number' && Number.isFinite(pageRes.generated_at)) {
-            lockedGeneratedAt = pageRes.generated_at;
-          }
-        } else {
-          const snapshotChanged = Boolean(
-            lockedSnapshotId && pageRes.snapshot_id && pageRes.snapshot_id !== lockedSnapshotId,
-          );
-          const generatedChanged = Boolean(
-            lockedGeneratedAt !== null &&
-              typeof pageRes.generated_at === 'number' &&
-              Number.isFinite(pageRes.generated_at) &&
-              pageRes.generated_at !== lockedGeneratedAt,
-          );
-          if (snapshotChanged || generatedChanged) {
-            throw new Error(t('usage_log.export.snapshot_changed'));
-          }
-        }
-        if (pageRes.scope) exportScope = pageRes.scope;
-        if (typeof pageRes.total === 'number' && Number.isFinite(pageRes.total)) {
-          expectedTotal = pageRes.total;
-        }
-        const batch = pageRes.rows ?? [];
-        if (batch.length === 0) break;
-        collected.push(...batch);
-        if (collected.length >= expectedTotal || batch.length < EXPORT_PAGE_SIZE) break;
-      }
-
-      if (format === 'csv') {
-        const csv = buildUsageEventsCsv({
-          rows: collected,
-          period: chosenPeriod,
-          environmentId,
-          accountId,
-          maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
-        });
-        await saveCsvFile(targetPath, csv);
-      } else {
-        await saveJsonFile(targetPath, {
-          period: chosenPeriod,
-          ...(chosenPeriod === 'custom' && customRange
-            ? { startDate: customRange.startDate, endDate: customRange.endDate }
-            : {}),
-          environmentId,
-          accountId,
-          query,
-          scope: exportScope,
-          total: collected.length,
-          rows: collected,
-        });
-      }
-      showToast(t('usage_log.export.saved', { count: formatInteger(collected.length, locale), scope: exportScope }));
+      const result = await exportUsageEventsStream({
+        format,
+        targetPath,
+        period: chosenPeriod,
+        customRange,
+        environmentId,
+        accountId,
+        query,
+        initialSnapshotId: snapshotIdRef.current,
+        defaultScope: scope || t('usage_log.scope.default'),
+        maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
+        pageSize: EXPORT_PAGE_SIZE,
+        signal: ac.signal,
+        fetchPage: (payload) => backendRequest<UsageEventsReply>(payload),
+        stream: {
+          open: openExportStream,
+          write: writeExportStream,
+          commit: commitExportStream,
+          abort: abortExportStream,
+        },
+        messages: {
+          snapshotChanged: t('usage_log.export.snapshot_changed'),
+          incomplete: (loaded, expected) =>
+            t('usage_log.export.incomplete', {
+              loaded: formatInteger(loaded, locale),
+              total: formatInteger(expected, locale),
+            }),
+        },
+        onSnapshotId: (nextId) => {
+          snapshotIdRef.current = nextId;
+        },
+      });
+      showToast(t('usage_log.export.saved', { count: formatInteger(result.count, locale), scope: result.scope }));
     } catch (err) {
-      showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
+      if (!ac.signal.aborted) {
+        showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
+      }
     } finally {
+      if (exportAbortRef.current === ac) {
+        exportAbortRef.current = null;
+      }
       setExporting(false);
     }
   };

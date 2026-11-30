@@ -166,6 +166,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var remoteSessions: [[String: Any]] = []
     var remoteQuotaRefreshing = false
     private(set) var environmentsRevision: Int = 0
+    private(set) var lastEnvironmentsPayloadRevision: Int = -1
     private(set) var focusedEnvironmentId: String = "local"
     private(set) var backendEnvironmentNodes: [CanonicalHostEnvironment] = []
     private(set) var hasAuthoritativeEnvironmentsPayload: Bool = false
@@ -1932,12 +1933,14 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let needTasks = taskPollOnly || pendingAccountTaskId != nil || quotaRefreshing
         let includeAccounts = !taskPollOnly && (menuTracking || (contentVisible && currentPage <= 1))
         let previousTaskRev = lastTaskRevision
-        bridge.send(["command": "status","includeTasks":needTasks,"includeAccounts":includeAccounts,"tasksSince":reachable ? lastTaskRevision:-1]) { [weak self] result in guard let self else { return }; self.refreshInFlight = false
+        let envSince = (reachable && hasAuthoritativeEnvironmentsPayload && lastEnvironmentsPayloadRevision >= 0) ? lastEnvironmentsPayloadRevision : -1
+        bridge.send(["command": "status","includeTasks":needTasks,"includeAccounts":includeAccounts,"tasksSince":reachable ? lastTaskRevision:-1,"environmentsSince":envSince]) { [weak self] result in guard let self else { return }; self.refreshInFlight = false
             switch result {
             case .success(let value):
                 self.updateManager.cleanupAfterSuccessfulLaunch()
                 let prevRemoteSyncRevision = self.statusValue.remoteSyncRevision
                 let prevEnvironmentsRevision = self.environmentsRevision
+                let prevFocusedContextKey = self.statusValue.focusedContextKey
                 self.reachable = true; self.recoveryAttempts = 0; self.autoRestartAttempts = 0
                 var raw=value["status"] as? [String:Any] ?? [:]
                 raw["taskRevision"]=value["taskRevision"];raw["runningTasks"]=value["runningTasks"]
@@ -1945,7 +1948,17 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 if raw["environmentsRevision"] == nil, let topEnvRev = value["environmentsRevision"] { raw["environmentsRevision"] = topEnvRev }
                 if raw["focusedEnvironmentId"] == nil, let topFocused = value["focusedEnvironmentId"] { raw["focusedEnvironmentId"] = topFocused }
                 self.statusValue=self.mergeStatusSnapshot(raw, previous:self.statusValue)
-                self.syncEnvironmentsFromPayload(raw, notifyUI: true, notifyMenuPanel: false)
+                let incomingEnvRev = (raw["environmentsRevision"] as? NSNumber)?.intValue ?? (raw["environmentsRevision"] as? Int)
+                let incomingFocusedEnv = (raw["focusedEnvironmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let incomingFocusedKey = (raw["focusedContextKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let shouldSyncEnvironments = raw["environments"] != nil
+                    || raw["remoteSessions"] != nil
+                    || (incomingEnvRev != nil && incomingEnvRev != prevEnvironmentsRevision)
+                    || (incomingFocusedEnv != nil && !incomingFocusedEnv!.isEmpty && incomingFocusedEnv != self.focusedEnvironmentId)
+                    || (incomingFocusedKey != nil && incomingFocusedKey != prevFocusedContextKey)
+                if shouldSyncEnvironments {
+                    self.syncEnvironmentsFromPayload(raw, notifyUI: true, notifyMenuPanel: false)
+                }
                 if self.statusValue.remoteSyncRevision > prevRemoteSyncRevision || self.environmentsRevision > prevEnvironmentsRevision {
                     self.usageLastFetchTimeByPeriod.removeAll()
                 }
@@ -2331,12 +2344,16 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     func syncEnvironmentsFromPayload(_ payload: [String: Any], notifyUI: Bool = true, notifyMenuPanel: Bool = true) {
-        if let rev = (payload["environmentsRevision"] as? NSNumber)?.intValue ?? (payload["environmentsRevision"] as? Int) {
+        let parsedRev = (payload["environmentsRevision"] as? NSNumber)?.intValue ?? (payload["environmentsRevision"] as? Int)
+        if let rev = parsedRev {
             environmentsRevision = rev
         }
         if let rawNodes = payload["environments"] as? [[String: Any]] {
             hasAuthoritativeEnvironmentsPayload = true
             backendEnvironmentNodes = SshEnvironmentResolver.parseEnvironments(from: rawNodes)
+            if let rev = parsedRev {
+                lastEnvironmentsPayloadRevision = rev
+            }
         }
         if let sessions = payload["remoteSessions"] as? [[String: Any]] {
             remoteSessions = sessions
@@ -2408,6 +2425,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
            !envNodes.isEmpty {
             hasAuthoritativeEnvironmentsPayload = true
             backendEnvironmentNodes = SshEnvironmentResolver.parseEnvironments(from: envNodes)
+            if let rev = incomingRev {
+                lastEnvironmentsPayloadRevision = max(lastEnvironmentsPayloadRevision, rev)
+            }
         }
         if let rev = incomingRev {
             environmentsRevision = max(environmentsRevision, rev)

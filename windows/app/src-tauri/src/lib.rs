@@ -306,6 +306,10 @@ pub fn run() {
             commands::set_window_dark_mode,
             commands::save_json_file,
             commands::save_csv_file,
+            commands::export_stream_open,
+            commands::export_stream_write,
+            commands::export_stream_commit,
+            commands::export_stream_abort,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())
@@ -313,6 +317,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            commands::cleanup_all_export_streams();
             if let Some(backend) = app_handle.try_state::<Arc<BackendManager>>() {
                 backend.graceful_stop();
             }

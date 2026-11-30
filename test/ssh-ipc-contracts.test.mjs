@@ -420,6 +420,38 @@ test('dist/main.js IPC 契约：status / dashboard_summary / remote_quota_refres
     assert.equal(bootStatus.status.focusedEnvironmentId, 'local');
     assert.equal(typeof bootStatus.status.environmentsRevision, 'number');
 
+    // 验证 status environmentsSince 增量门控：版本一致时省略大数组，版本不匹配/-1 时返回全量
+    const latestStatus = JSON.parse((await exchange(dir, {
+      command: 'status',
+      includeTasks: false,
+      includeAccounts: false,
+    })).split('\n')[0]);
+    assert.equal(latestStatus.ok, true);
+    assert.equal(Array.isArray(latestStatus.status.environments), true);
+    const latestEnvRev = latestStatus.status.environmentsRevision;
+
+    const incrementalStatus = JSON.parse((await exchange(dir, {
+      command: 'status',
+      includeTasks: false,
+      includeAccounts: false,
+      environmentsSince: latestEnvRev,
+    })).split('\n')[0]);
+    assert.equal(incrementalStatus.ok, true);
+    assert.equal(incrementalStatus.status.environmentsRevision, latestEnvRev);
+    assert.equal(incrementalStatus.status.focusedEnvironmentId, 'local');
+    assert.equal(Object.hasOwn(incrementalStatus.status, 'environments'), false, 'environmentsSince 命中时应省略 environments');
+    assert.equal(Object.hasOwn(incrementalStatus.status, 'remoteSessions'), false, 'environmentsSince 命中时应省略 remoteSessions');
+
+    const fullStatusReset = JSON.parse((await exchange(dir, {
+      command: 'status',
+      includeTasks: false,
+      includeAccounts: false,
+      environmentsSince: -1,
+    })).split('\n')[0]);
+    assert.equal(fullStatusReset.ok, true);
+    assert.equal(Array.isArray(fullStatusReset.status.environments), true, 'environmentsSince=-1 时应返回全量 environments');
+    assert.equal(Array.isArray(fullStatusReset.status.remoteSessions), true, 'environmentsSince=-1 时应返回全量 remoteSessions');
+
     assert.equal(Array.isArray(dash.environments), true);
     assert.equal(dash.focusedEnvironmentId, 'local');
     assert.equal(typeof dash.environmentsRevision, 'number');

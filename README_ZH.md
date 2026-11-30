@@ -6,8 +6,12 @@
   <h1>GravityBox</h1>
 
   <p>
-    <strong>面向 Google Antigravity 的跨平台伴侣工具箱（macOS 原生主线 · Windows x64 Preview）</strong><br />
-    零改包双语热适配 · 对话状态栏 HUD · 双周期配额与成本分析 · 多账号安全切换 · 可撤回缓存清理
+    <strong>面向 Google Antigravity 的零侵入伴侣工具箱（macOS 原生主线 · Windows x64 Preview）</strong><br />
+    对话框 HUD · 零改包双语热汉化 · 双周期配额与成本分析 · 多账号安全切换 · 免 TUN 代理转发
+  </p>
+
+  <p>
+    <a href="./README.md">English</a> &nbsp;|&nbsp; <b>简体中文</b>
   </p>
 
   <p>
@@ -20,10 +24,7 @@
   </p>
 
   <p>
-    <a href="./README.md">English</a> · <b>简体中文</b>
-  </p>
-
-  <p>
+    <a href="#快速安装">快速安装</a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#对话状态栏-hud">对话状态栏 HUD</a> ·
     <a href="#界面预览">界面预览</a> ·
@@ -45,21 +46,45 @@
 
 ---
 
+## 快速安装
+
+- **macOS 14+ (Apple Silicon)** — Homebrew Cask 安装并完成一次本地签名放行：
+  ```bash
+  brew install --cask enzoo404/tap/gravitybox
+  xattr -cr /Applications/GravityBox.app
+  ```
+- **Windows 10/11 (x64 · Preview)** — 带 `.sha256` 校验的 PowerShell 安装脚本（需系统 WebView2 运行时）：
+  ```powershell
+  irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+  ```
+
+直接下载 `.dmg` / `-setup.exe` / `.zip`、首次运行放行说明与 Intel（`x86_64`）源码构建指南见 [平台与安装](#平台与安装) 或 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest)。
+
+---
+
 ## 核心功能
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox**（`GravityBox v1.3.1`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、配额监控、等效费用核算、安全切号与双语热适配。
+**GravityBox**（`GravityBox v1.3.1`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
+
+### 为什么选择零侵入方案
+
+| 维度 | 传统做法 | GravityBox |
+| :--- | :--- | :--- |
+| **官方应用包** | 解包或改写 `app.asar`（官方每次升级即失效或需重签） | **本机回环 CDP 隔离世界** — 官方应用包零修改 |
+| **配额与风控** | 云端接口轮询或协议反代存在账号风控隐患 | **仅读本机/SSH 官方 `language_server`** +「仅手动」零后台刷新 |
+| **工具碎片化** | 汉化补丁、切号器、配额面板、代理脚本与 HUD 分散维护 | **单个原生应用**（macOS Swift 6 / Windows Tauri 2）一站覆盖五大场景 |
 
 | 核心功能 | 能为你解决什么 |
 | :--- | :--- |
 | **对话状态栏 (HUD)** | 在每个聊天输入框下方嵌入随浅/深色主题自适应的三联遥测条（兼容 BTW 侧边提问分栏），实时展示轮次耗时、吐字速率（`tok/s`）、Token 总量、KV 缓存命中率、自动压缩次数与上下文水位。 |
 | **零改包双语适配** | 运行时零重启切换简体中文与英文界面（内置 `2.23.0`–`2.36.0` 已验证词典，可选纯数据词典热同步），不改写 `app.asar`；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。 |
 | **双周期与多池配额** | 仅从运行中的本机或 SSH 官方 `language_server` 读取配额（无云端轮询），将 **5 小时** 滚动限额、**每周** 限额与独立高阶池拆分展示，支持 **「仅手动」零后台刷新** 与低配额智能推荐。 |
-| **成本、速率与思考档分析** | 只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（`tok/s`）、**「按模型｜按思考档」** 切换联动环图、双端日历自定义区间与请求明细导出（`#35`）。 |
 | **安全切号与隐私遮挡** | 支持一键保存当前会话、JSON 批量导入导出、同源 `agy` CLI 凭据同步、`⇧⌘M` / `Ctrl+Shift+M` 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。 |
-| **SSH 远程与统一账本** | 经本机 CDP 直接适配 Antigravity `2.33.0+` SSH 远程窗口（不调用外部 `ssh`），提供双语界面、实时 HUD、`本机 / SSH: <host>` 隔离配额及增量合账分析。 |
+| **成本、速率与思考档分析** | 只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（`tok/s`）、**「按模型｜按思考档」** 切换联动环图、双端日历自定义区间与请求明细导出（`#35`）。 |
 | **免 TUN 代理与安全清理** | 支持关闭、跟随系统或手动配置 `http(s)://` 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。 |
+| **SSH 远程与统一账本** | 经本机 CDP 直接适配 Antigravity `2.33.0+` SSH 远程窗口（不调用外部 `ssh`），提供双语界面、实时 HUD、`本机 / SSH: <host>` 隔离配额及增量合账分析。 |
 
 ---
 

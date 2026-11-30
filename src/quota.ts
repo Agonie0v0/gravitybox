@@ -536,7 +536,6 @@ export function normalizeCloudModels(payload: any, observedAt: number): Normaliz
       recommended: info.recommended === true,
       max_tokens: numOrNull(info.maxTokens ?? info.max_tokens) ?? undefined,
       max_output_tokens: numOrNull(info.maxOutputTokens ?? info.max_output_tokens) ?? undefined,
-      supported_mime_types: info.supportedMimeTypes ?? info.supported_mime_types,
     });
   }
   return models;
@@ -609,7 +608,6 @@ export function normalizeLiveModels(
       recommended: cfg.isRecommended === true || cfg.recommended === true,
       max_tokens: numOrNull(cfg.maxTokens ?? cfg.max_tokens) ?? undefined,
       max_output_tokens: numOrNull(cfg.maxOutputTokens ?? cfg.max_output_tokens) ?? undefined,
-      supported_mime_types: cfg.supportedMimeTypes ?? cfg.supported_mime_types,
     });
   }
   return models;

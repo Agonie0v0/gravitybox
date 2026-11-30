@@ -42,6 +42,7 @@ import {
   type GenerationEvent,
   type HourlyTokenUsage,
   type KnownEnvironmentContext,
+  type LocalSourceReceipt,
   type ModelTokenUsage,
   type SyncReceipt,
   type TokenUsagePeriod,
@@ -131,6 +132,12 @@ export class UsageStatsManager {
   private usageLedgerEvents = new Map<string, LedgerEvent>();
   private legacyKeyIndex = new Map<string, Set<string>>();
   private pendingLedgerEvents = new Map<string, LedgerEvent>();
+  private committedLocalSourceReceipts = new Map<string, LocalSourceReceipt>();
+  private pendingLocalSourceReceipts = new Map<string, LocalSourceReceipt>();
+  private loadedLedgerFileIdentity: string | null = null;
+  private loadedLedgerInstanceId: string | null = null;
+  private loadedLedgerMaxSeq = 0;
+  private loadedLedgerEventsCount = 0;
   private pendingForkedClonePurges = new Map<string, Set<number>>();
   private largeLedger = false;
   private largeLedgerBaselinePresent = false;
@@ -589,7 +596,18 @@ export class UsageStatsManager {
         if (this.totalCachedEvents <= 50_000) break;
         if (key === dbPath || value.events.length === 0) continue;
         const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
-        if (canCompactToFingerprint && resolvedSourceId && isFileCacheEntryReusable(value)) {
+        const isCommitted = Boolean(
+          resolvedSourceId &&
+          this.isLocalSourceFingerprintCommitted({
+            sourceId: resolvedSourceId,
+            mtimeMs: value.mtimeMs,
+            size: value.size,
+            walMtimeMs: value.walMtimeMs,
+            walSize: value.walSize,
+            projectionVersion: value.projectionVersion ?? 0,
+          })
+        );
+        if (canCompactToFingerprint && resolvedSourceId && isCommitted && isFileCacheEntryReusable(value)) {
           this.totalCachedEvents -= value.events.length;
           this.fileCache.set(key, {
             ...value,
@@ -608,7 +626,98 @@ export class UsageStatsManager {
     this.totalCachedEvents += entry.events.length;
   }
 
-  /** In largeLedger mode, once events are durably persisted to SQLite, compact bulky event arrays into lightweight file fingerprints. */
+  private isLocalSourceFingerprintCommitted(fp: {
+    sourceId: string;
+    mtimeMs: number;
+    size: number;
+    walMtimeMs: number;
+    walSize: number;
+    projectionVersion: number;
+  }): boolean {
+    if (!fp.sourceId || this.ledgerUnavailable) return false;
+    const rec = this.committedLocalSourceReceipts.get(fp.sourceId);
+    if (!rec) return false;
+    return (
+      rec.mtime_ms === fp.mtimeMs &&
+      rec.size === fp.size &&
+      rec.wal_mtime_ms === fp.walMtimeMs &&
+      rec.wal_size === fp.walSize &&
+      rec.projection_version === fp.projectionVersion
+    );
+  }
+
+  private async readCurrentLedgerFileIdentity(): Promise<string | null> {
+    try {
+      const st = await lstat(this.ledger.path);
+      return `${st.dev}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private resetInMemoryLedgerForExternalRestore(fileIdentity: string | null): void {
+    this.usageLedgerLoaded = false;
+    this.largeLedger = false;
+    this.largeLedgerBaselinePresent = false;
+    this.clearLedgerEventsMap();
+    this.pendingLedgerEvents.clear();
+    this.pendingLocalSourceReceipts.clear();
+    this.usageLedgerDirty = false;
+    this.rateLocksLoaded = false;
+    this.rateLocks = Object.create(null);
+    this.pendingRemovedLockKeys.clear();
+    this.rateLocksDirty = false;
+    this.snapshots.clear();
+    this.clearSummaryCache();
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
+    this.committedLocalSourceReceipts.clear();
+    this.lastLargeLedgerScanMeta = null;
+    this.lastSmallScanCache = null;
+    this.loadedLedgerFileIdentity = fileIdentity;
+    this.loadedLedgerInstanceId = null;
+    this.loadedLedgerMaxSeq = 0;
+    this.loadedLedgerEventsCount = 0;
+  }
+
+  private async refreshCommittedLocalSourceReceipts(): Promise<void> {
+    const fileIdentity = await this.readCurrentLedgerFileIdentity();
+    if (this.ledgerUnavailable) {
+      this.committedLocalSourceReceipts.clear();
+      return;
+    }
+    try {
+      const state = await this.ledger.ledgerState();
+      const identityChanged = Boolean(
+        (this.loadedLedgerFileIdentity && fileIdentity !== this.loadedLedgerFileIdentity) ||
+        (this.loadedLedgerInstanceId && state.instanceId !== this.loadedLedgerInstanceId)
+      );
+      const revisionRegressed = Boolean(
+        this.usageLedgerLoaded &&
+        (state.maxSeq < this.loadedLedgerMaxSeq ||
+          (!this.largeLedger && state.eventsCount < this.loadedLedgerEventsCount))
+      );
+      if (identityChanged || revisionRegressed) {
+        this.resetInMemoryLedgerForExternalRestore(fileIdentity);
+        await this.ledger.recycleWorker(1000).catch(() => {});
+      } else {
+        this.loadedLedgerFileIdentity = fileIdentity;
+        if (state.instanceId) this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerEventsCount = state.eventsCount;
+      }
+      this.committedLocalSourceReceipts.clear();
+      for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+        if (k && v) this.committedLocalSourceReceipts.set(k, v);
+      }
+    } catch {
+      if (this.loadedLedgerFileIdentity && fileIdentity !== this.loadedLedgerFileIdentity) {
+        this.resetInMemoryLedgerForExternalRestore(fileIdentity);
+      }
+      this.committedLocalSourceReceipts.clear();
+    }
+  }
+
+  /** In largeLedger mode, once events and source receipts are durably persisted to SQLite, compact bulky event arrays into lightweight file fingerprints. */
   private compactFileCacheForLargeLedger(): void {
     if (!this.largeLedger || this.ledgerUnavailable || !this.largeLedgerBaselinePresent) return;
     let compacted = false;
@@ -617,6 +726,16 @@ export class UsageStatsManager {
       if (!isFileCacheEntryReusable(value)) continue;
       const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
       if (!resolvedSourceId) continue;
+      if (!this.isLocalSourceFingerprintCommitted({
+        sourceId: resolvedSourceId,
+        mtimeMs: value.mtimeMs,
+        size: value.size,
+        walMtimeMs: value.walMtimeMs,
+        walSize: value.walSize,
+        projectionVersion: value.projectionVersion ?? 0,
+      })) {
+        continue;
+      }
       this.totalCachedEvents = Math.max(0, this.totalCachedEvents - value.events.length);
       this.fileCache.set(key, {
         ...value,
@@ -879,6 +998,19 @@ export class UsageStatsManager {
         event.model = resolveDatabaseModelFullName(rawModel, null);
         this.setLedgerEventInMap(event.event_key!, event);
       }
+      this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+      try {
+        const state = await this.ledger.ledgerState();
+        this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerEventsCount = state.eventsCount;
+        this.committedLocalSourceReceipts.clear();
+        for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+          if (k && v) this.committedLocalSourceReceipts.set(k, v);
+        }
+      } catch {
+        this.committedLocalSourceReceipts.clear();
+      }
       this.usageLedgerLoaded = true;
     } catch (error) {
       const msg = (error as Error)?.message ?? String(error);
@@ -888,7 +1020,20 @@ export class UsageStatsManager {
         // 瞬时超时/退出不标记永久损坏，允许下轮自动自愈重试
         this.usageLedgerLoaded = false;
       } else {
-        this.usageLedgerLoaded = true;
+        this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+      try {
+        const state = await this.ledger.ledgerState();
+        this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerEventsCount = state.eventsCount;
+        this.committedLocalSourceReceipts.clear();
+        for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+          if (k && v) this.committedLocalSourceReceipts.set(k, v);
+        }
+      } catch {
+        this.committedLocalSourceReceipts.clear();
+      }
+      this.usageLedgerLoaded = true;
         this.ledgerCorrupt = true;
         this.storageWarnings.add(bt('usage.warn.ledger_unreadable'));
       }
@@ -1428,6 +1573,12 @@ export class UsageStatsManager {
           this.invalidateScanBaselines();
           this.snapshots.clear();
         }
+        try {
+          const st = await this.ledger.ledgerState();
+          if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
+          this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerEventsCount = st.eventsCount;
+        } catch {}
       } catch {
         this.storageWarnings.add(bt('usage.warn.ledger_save_failed'));
         this.ledgerUnavailable = true;
@@ -1436,13 +1587,14 @@ export class UsageStatsManager {
   }
 
   private async saveUsageLedger(billingPricesOverride?: Record<string, ApiPricingEntry>): Promise<void> {
-    if (!this.usageLedgerDirty) return;
+    if (!this.usageLedgerDirty && this.pendingLocalSourceReceipts.size === 0) return;
     if (this.ledgerUnavailable || this.archivedUnavailable) return;
     await this.runSerializedLedgerSave(async () => {
-      if (!this.usageLedgerDirty) return;
+      if (!this.usageLedgerDirty && this.pendingLocalSourceReceipts.size === 0) return;
       if (this.ledgerUnavailable || this.archivedUnavailable) return;
       const pending = [...this.pendingLedgerEvents.values()];
-      if (pending.length === 0) {
+      const pendingReceipts = [...this.pendingLocalSourceReceipts.values()];
+      if (pending.length === 0 && pendingReceipts.length === 0) {
         this.usageLedgerDirty = false;
         return;
       }
@@ -1452,12 +1604,30 @@ export class UsageStatsManager {
           ?? (!this.rateLocksUnavailable ? await this.getBillingPricingTable() : undefined);
         const res = await this.ledger.save(
           pending,
-          billingPrices ? { billingPrices } : undefined
+          (billingPrices || pendingReceipts.length > 0)
+            ? {
+                ...(billingPrices ? { billingPrices } : {}),
+                ...(pendingReceipts.length > 0 ? { localSourceReceipts: pendingReceipts } : {}),
+              }
+            : undefined
         );
         for (const event of pending) {
           if (this.pendingLedgerEvents.get(event.event_key!) === event) this.pendingLedgerEvents.delete(event.event_key!);
         }
-        this.usageLedgerDirty = this.pendingLedgerEvents.size > 0;
+        for (const rec of pendingReceipts) {
+          if (this.pendingLocalSourceReceipts.get(rec.source_id) === rec) {
+            this.pendingLocalSourceReceipts.delete(rec.source_id);
+          }
+          this.committedLocalSourceReceipts.set(rec.source_id, rec);
+        }
+        this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+        try {
+          const st = await this.ledger.ledgerState();
+          if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
+          this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerEventsCount = st.eventsCount;
+        } catch {}
+        this.usageLedgerDirty = this.pendingLedgerEvents.size > 0 || this.pendingLocalSourceReceipts.size > 0;
         if ((res.locksWritten ?? 0) > 0 && this.rateLocksLoaded && !this.rateLocksUnavailable && !this.largeLedger) {
           await this.syncInMemoryRateLocks();
         }
@@ -1975,7 +2145,12 @@ export class UsageStatsManager {
       loadUsageLedger: () => this.loadUsageLedger(),
       upsertLedger: (event) => this.upsertLedger(event),
       getLedgerEvent: (eventKey) => this.usageLedgerEvents.get(eventKey),
-      allowLedgerFlushedCacheHit: () => Boolean(this.largeLedger && !this.ledgerUnavailable && this.largeLedgerBaselinePresent),
+      allowLedgerFlushedCacheHit: (fp) => Boolean(
+        this.largeLedger &&
+        !this.ledgerUnavailable &&
+        this.largeLedgerBaselinePresent &&
+        this.isLocalSourceFingerprintCommitted(fp)
+      ),
     };
   }
 
@@ -1987,6 +2162,7 @@ export class UsageStatsManager {
     generationsScanned: number;
     skippedLargeRecords: number;
     excludedForkedGenIndices?: number[];
+    sourceReceipt?: LocalSourceReceipt;
     hasError?: boolean;
     error?: string;
     usedCached?: boolean;
@@ -2008,7 +2184,8 @@ export class UsageStatsManager {
     force = false,
     accountId?: string,
     environmentId?: string,
-    customRange?: CustomDateRange
+    customRange?: CustomDateRange,
+    cursor?: string
   ) {
     if (period === 'custom' && !snapshotId && !customRange) {
       throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
@@ -2055,12 +2232,14 @@ export class UsageStatsManager {
       const effectiveSnapshot = (effectiveAccountId === snapshotAccountId && effectiveEnvironmentId === snapshotEnvId)
         ? snapshot.ledger
         : { ...snapshot.ledger, accountId: effectiveAccountId, environmentId: effectiveEnvironmentId };
+      const cleanCursor = typeof cursor === 'string' && cursor.trim().length > 0 ? cursor.trim() : undefined;
       const page = await this.ledger.events({
         snapshot: effectiveSnapshot,
         period,
         query: query.slice(0, 200),
         offset: Math.max(0, Math.floor(offset) || 0),
         limit: Math.min(500, Math.max(1, Math.floor(limit) || 200)),
+        ...(cleanCursor ? { cursor: cleanCursor } : {}),
         targetEmail,
         environmentId: effectiveEnvironmentId,
         ...(effectiveCustomRange ? { customRange: effectiveCustomRange } : {}),
@@ -2106,7 +2285,21 @@ export class UsageStatsManager {
     if (effectiveEnvironmentId && effectiveEnvironmentId !== 'all') {
       events = events.filter(e => normalizeEventEnvironment(e).id === effectiveEnvironmentId);
     }
-    const safeOffset = Math.max(0, Math.floor(offset) || 0);
+    const cleanCursor = typeof cursor === 'string' && cursor.trim().length > 0 ? cursor.trim() : undefined;
+    let safeOffset = Math.max(0, Math.floor(offset) || 0);
+    if (cleanCursor) {
+      let decodedNextOffset: number | null = null;
+      try {
+        const parsed = JSON.parse(Buffer.from(cleanCursor, 'base64url').toString('utf8')) as Record<string, unknown>;
+        if (parsed?.k === 'mem' && typeof parsed.nextOffset === 'number' && Number.isSafeInteger(parsed.nextOffset) && parsed.nextOffset >= 0) {
+          decodedNextOffset = parsed.nextOffset;
+        }
+      } catch {}
+      if (decodedNextOffset === null) {
+        throw Error(bt('usage.err.snapshot_expired'));
+      }
+      safeOffset = decodedNextOffset;
+    }
     const safeLimit = Math.min(500, Math.max(1, Math.floor(limit) || 200));
     const pricingSource = rawPricing ?? prices;
     const rows = events.slice().reverse().slice(safeOffset, safeOffset + safeLimit).map(e => {
@@ -2148,7 +2341,11 @@ export class UsageStatsManager {
       this.rateLocksDirty = false;
       await this.saveRateLocks().catch(() => {});
     }
-    return { rows, total: events.length, offset: safeOffset, limit: safeLimit, generated_at: summary.generated_at, snapshot_id: summary.snapshot_id, availability: summary.availability, scope: summary.scan_scope_description };
+    const hasMore = safeOffset + rows.length < events.length;
+    const nextCursor = hasMore
+      ? Buffer.from(JSON.stringify({ k: 'mem', nextOffset: safeOffset + rows.length }), 'utf8').toString('base64url')
+      : null;
+    return { rows, total: events.length, offset: safeOffset, limit: safeLimit, next_cursor: nextCursor, has_more: hasMore, generated_at: summary.generated_at, snapshot_id: summary.snapshot_id, availability: summary.availability, scope: summary.scan_scope_description };
   }
 
   releaseSnapshot(id: string) {
@@ -2348,6 +2545,10 @@ export class UsageStatsManager {
       this.scanInFlight = scanEntry;
       try {
       const signal = abort.signal;
+      if (forceRefresh || this.fileCache.size > 0 || this.largeLedger) {
+        await this.refreshCommittedLocalSourceReceipts();
+        await this.loadUsageLedger();
+      }
       dbPaths = await this.discoverDatabaseFiles();
       liveFileNames = dbPaths.map(p => basename(p));
       failedDatabasesCount = this.discoveryErrors.length;
@@ -2373,9 +2574,24 @@ export class UsageStatsManager {
         const res = await this.scanDatabaseEvents(p, bypassFileCache, signal);
         this.recordExcludedForkedClones(p, res.excludedForkedGenIndices);
         if (!res.cacheHit) allCacheHits = false;
+        const sourceCommitted = Boolean(
+          res.sourceReceipt &&
+          this.isLocalSourceFingerprintCommitted({
+            sourceId: res.sourceReceipt.source_id,
+            mtimeMs: res.sourceReceipt.mtime_ms,
+            size: res.sourceReceipt.size,
+            walMtimeMs: res.sourceReceipt.wal_mtime_ms,
+            walSize: res.sourceReceipt.wal_size,
+            projectionVersion: res.sourceReceipt.projection_version,
+          })
+        );
         if (this.largeLedger && !this.ledgerUnavailable) {
-          if (!res.cacheHit || !this.largeLedgerBaselinePresent) {
+          if (!sourceCommitted) {
             for (const event of res.events) this.upsertLedger(event);
+            if (!res.hasError && res.sourceReceipt) {
+              this.pendingLocalSourceReceipts.set(res.sourceReceipt.source_id, res.sourceReceipt);
+              this.usageLedgerDirty = true;
+            }
           }
           if (this.pendingLedgerEvents.size >= 10_000) {
             await runBatchFlush(async () => {
@@ -2389,6 +2605,10 @@ export class UsageStatsManager {
           }
         } else {
           for (const ev of res.events) allEvents.push(ev);
+          if (!res.hasError && res.sourceReceipt && !sourceCommitted) {
+            this.pendingLocalSourceReceipts.set(res.sourceReceipt.source_id, res.sourceReceipt);
+            this.usageLedgerDirty = true;
+          }
           if (allEvents.length > 50_000 && !this.ledgerUnavailable) {
             await runBatchFlush(async () => {
               if (allEvents.length <= 50_000 || this.ledgerUnavailable) return;

@@ -591,9 +591,15 @@ export interface UsageEventsReply {
   snapshot_id?: string;
   generated_at?: number;
   period?: string;
+  selectedEnvironmentId?: string;
+  selected_environment_id?: string;
+  selectedAccountId?: string;
+  selected_account_id?: string;
   scope?: string;
   total: number;
   rows: UsageEventRow[];
+  next_cursor?: string | null;
+  has_more?: boolean;
   availability?: string;
 }
 

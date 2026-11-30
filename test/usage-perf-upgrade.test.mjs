@@ -405,3 +405,133 @@ test('Stage2B: largeLedger 下 fileCache 瘦身为轻量指纹壳且重启后仍
   assert.equal(hitCount, 1, '重启加载瘦身后的轻量指纹缓存必须 100% 命中 cacheHit');
   assert.equal(s2.all_time.totals.total_tokens, 2000, '瘦身命中后 SQLite 总账统计结果必须完全一致');
 });
+
+test('1.3.1 效率优化: 裁剪 supported_mime_types、IPC 投影瘦身与 CdpHudBridge 按需调度', async () => {
+  const { normalizeCloudModels, normalizeLiveModels } = await import('../dist/quota.js');
+  const { normalizedModelFromStored, localizeStoredQuotaForIpc } = await import('../dist/account-quota.js');
+  const { projectDatabaseDiagnostics, projectUsagePeriodSummary } = await import('../dist/ipc-projections.js');
+  const { CdpHudBridge } = await import('../dist/hud/hud-bridge.js');
+
+  // 1) supported_mime_types 裁剪且保留 supports_images
+  const mimeMap = { 'image/png': true, 'image/jpeg': true, 'application/pdf': true };
+  const cloudModels = normalizeCloudModels({
+    models: {
+      'gemini-3-pro': {
+        displayName: 'Gemini 3 Pro',
+        supportsImages: true,
+        supportsThinking: true,
+        supportedMimeTypes: mimeMap,
+        quotaInfo: { remainingFraction: 0.8 },
+      },
+    },
+  }, 1700000000);
+  assert.equal(cloudModels.length, 1);
+  assert.equal(cloudModels[0].supports_images, true);
+  assert.equal('supported_mime_types' in cloudModels[0], false);
+
+  const liveModels = normalizeLiveModels([
+    {
+      modelId: 'gemini-3-pro',
+      label: 'Gemini 3 Pro',
+      supportsImages: true,
+      supportedMimeTypes: mimeMap,
+      quotaInfo: { remainingFraction: 0.75 },
+    },
+  ], 1700000000);
+  assert.equal(liveModels.length, 1);
+  assert.equal(liveModels[0].supports_images, true);
+  assert.equal('supported_mime_types' in liveModels[0], false);
+
+  const normalizedStored = normalizedModelFromStored({ ...liveModels[0], supported_mime_types: mimeMap }, 'live', []);
+  assert.equal(normalizedStored.supports_images, true);
+  assert.equal('supported_mime_types' in normalizedStored, false);
+
+  const ipcQuota = localizeStoredQuotaForIpc({
+    models: [{ ...liveModels[0], supported_mime_types: mimeMap }],
+    last_updated: 1700000000,
+    is_forbidden: false,
+  });
+  assert.equal(ipcQuota.models.length, 1);
+  assert.equal(ipcQuota.models[0].supports_images, true);
+  assert.equal('supported_mime_types' in ipcQuota.models[0], false, '历史 accounts.json 残留的 supported_mime_types 在 IPC 投影时也必须剥离');
+
+  // 2) projectDatabaseDiagnostics 与 projectUsagePeriodSummary 瘦身
+  const manyDiags = [
+    ...Array.from({ length: 120 }, (_, i) => ({ id: `ok-${i}`, state: 'read', category: 'ok', lastSuccessAt: 1700000000 })),
+    ...Array.from({ length: 60 }, (_, i) => ({ id: `err-${i}`, state: 'failed', category: 'corrupt' })),
+  ];
+  const projectedDiags = projectDatabaseDiagnostics(manyDiags);
+  assert.equal(projectedDiags.length, 50, '非健康诊断应保留且封顶 50 条');
+  assert.equal(projectedDiags.every(d => d.state === 'failed'), true, '健康 state=read 诊断必须被过滤');
+
+  const emptyPeriod = {
+    totals: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 },
+    estimated_usd: 0,
+    by_model: [],
+    by_model_effort: [],
+  };
+  const fakeSummary = {
+    snapshot_id: 'snap-1',
+    today: emptyPeriod,
+    last_7_days: emptyPeriod,
+    last_30_days: emptyPeriod,
+    all_time: emptyPeriod,
+    daily_trends: [],
+    today_hourly: [],
+    databases_scanned: 120,
+    databases_discovered: 180,
+    failed_databases_count: 60,
+    skipped_large_records: 0,
+    scan_scope_description: 'test',
+    last_scanned_at: 1700000000,
+    availability: 'partial',
+    database_diagnostics: manyDiags,
+    ledger_snapshot: { revision: 9, rateRevision: 2, liveFiles: ['a.db', 'b.db'] },
+  };
+  const envSnap = {
+    environments: [{ environmentId: 'local', kind: 'local', hostLabel: '本机', lifecycleState: 'online' }],
+    environmentsRevision: 3,
+    remoteSyncRevision: 1,
+    focusedEnvironmentId: 'local',
+  };
+  const projected = projectUsagePeriodSummary(fakeSummary, 'today', {
+    includeAllPeriods: true,
+    environmentsSnapshot: envSnap,
+  });
+  assert.equal('ledger_snapshot' in projected.summary, false, 'IPC 投影不得泄露 ledger_snapshot');
+  assert.equal('environments' in projected.summary, false, 'summary 内不得重复拷贝 environments');
+  assert.equal(Array.isArray(projected.environments), true, '顶层 environments 必须保留');
+  assert.equal(projected.summary.databaseDiagnostics.length, 50);
+  assert.equal(projected.summary.database_diagnostics.length, 50);
+  assert.equal('ledger_snapshot' in projected.periods.all.summary, false);
+
+  // 3) CdpHudBridge 按需调度：无分栏 0 唤醒，附着后激活，卸载后停表
+  const bridge = new CdpHudBridge({ pollIntervalMs: 250 });
+  try {
+    assert.equal(bridge.isPollTimerScheduled(), false, '无活跃分栏时不应挂起后台定时器');
+    const mockCdp = { send: async () => ({}) };
+    await bridge.attachToTarget('t1', mockCdp, () => 1, 'GRAVITYBOX-localization-v1', { sourceKind: 'local' });
+    assert.equal(bridge.isPollTimerScheduled(), false, '仅附着窗口尚无会话分栏时仍不应挂起轮询');
+
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      type: 'SESSION_ATTACHED',
+      cascadeId: 'c1',
+      paneSlotId: 'slot1',
+      conversationId: 'conv-1',
+      sessionRevision: 1,
+      isStreaming: false,
+    }));
+    assert.equal(bridge.isPollTimerScheduled(), true, '会话分栏注册后应启动按需轮询定时器');
+
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      type: 'SESSION_DETACHED',
+      cascadeId: 'c1',
+      paneSlotId: 'slot1',
+      conversationId: 'conv-1',
+      sessionRevision: 1,
+    }));
+    assert.equal(bridge.isPollTimerScheduled(), false, '最后一个分栏卸载后应立即停掉定时器');
+  } finally {
+    bridge.dispose();
+  }
+});

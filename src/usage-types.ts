@@ -92,6 +92,16 @@ export interface SyncReceipt {
   committed_at: number;
 }
 
+export interface LocalSourceReceipt {
+  source_id: string;
+  mtime_ms: number;
+  size: number;
+  wal_mtime_ms: number;
+  wal_size: number;
+  projection_version: number;
+  committed_at: number;
+}
+
 export type EnvironmentKind = 'local' | 'ssh';
 export type EnvironmentLifecycleState =
   | 'online'

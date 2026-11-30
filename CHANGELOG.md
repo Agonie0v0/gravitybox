@@ -15,10 +15,24 @@
 - **Windows Scoop Bucket 自动同步模板与文档完善**：新增 `tools/scoop/README.md` 与 `tools/scoop/sync-scoop-bucket.yml.example`（对称于 Homebrew Tap 自动同步并严格纳入 `WINDOWS_ONLY_PATHS` 隔离）；在双语 README、`CONTRIBUTING.md` 与 `tools/install-win.ps1` 补齐 Windows 未签名产物 SmartScreen 放行指引以及 Intel (`x86_64`) Mac 源码构建前置浏览器说明。
 
 ### Changed
+- **账本流式聚合、可续跑分批列存索引与 IPC/HUD 轻量化**：
+  - 移除账本 Worker 侧全量 `IndexedLedgerRow[]` 内存对象缓存，改为 SQLite 单遍流式聚合与按日期范围索引下推（在默认 256 MiB Worker 堆内存上限下可完整跑通百万级账本聚合与流式费用重估 `preview` / `apply` / `restore`，10 万条账本冷启动不再阻塞重建索引，热自定义日期筛选保持 5–15 ms 量级）；`event_index` 补建与完工校验拆分为按游标可中断、受 25 ms 时间预算约束的三阶段无锁校验后台任务（`fill -> verify_missing -> verify_extra`），并在前景持续插入时防饿死续排（就绪前自动走兼容查询，索引表约带来 20%–35% 的额外本地 SQLite 磁盘空间开销）（`src/usage-aggregate.ts`、`src/usage-ledger-worker.ts`、`src/usage-ledger.ts`、`src/usage-revalue.ts`）。
+  - 请求明细 `usage_events` 新增含 `HMAC-SHA256` 完整性校验与全过滤作用域绑定（覆盖快照版本/ID、实际匹配邮箱与复用 `total`）的不透明 keyset 游标分页（完全向后兼容 `offset`），在正常追加写入期间支持列存游标无缝降级回 `event_revisions`；双端明细导出升级为首屏锁定总数与快照身份、按游标分批流式写入临时文件、校验完整行数后原子提交，并在界面关闭/取消/写错或 Rust 流超时与超额时清理全部临时产物（macOS 导出中止与写入/提交统一串行化至 `exportWriteQueue`）（`src/usage-aggregate.ts`、`native/UsageLog.swift`、`windows/app/src/lib/usage-log-export.ts`、`windows/app/src/sheets/UsageLogModal.tsx`、`windows/app/src-tauri/src/commands.rs`）。
+  - 合并 `status` 周期轮询中的重复环境快照投影、剥离配额模型中冗余 `supported_mime_types` 映射并按需增量下发环境节点（`src/main.ts`、`src/ipc-projections.ts`、`src/quota.ts`、`native/Assistant.swift`）。
 - **关于页开源项目卡片升级（macOS / Windows 同步对齐）**：将底部单行 `GitHub Releases` 卡片升级为简洁的开源项目入口（`GitHub 开源项目`），同步提供 `Releases`、`Issues` 与 `Star` 三个静态外链按钮（`native/About.swift`、`windows/app/src/pages/AboutPage.tsx`、`assets/i18n/`）。
 - **HUD `metrics-engine` 纯结构模块化拆分**：将 5,200+ 行单文件 `src/hud/metrics-engine.ts` 按严格单向依赖拆分为 `src/hud/step-parser.ts`（Protobuf/元数据与子代理引用解析）、`src/hud/context-stages.ts`（多模型与 Orchestrator 上下文阶段分类）、`src/hud/metrics-builder.ts`（指标聚合计算）与瘦身门面 `src/hud/metrics-engine.ts`（完整保留原对外导出签名，零行为变化）。
+- **双端验证范围**：macOS 端已完成 Node 自动化与回归测试、百万级与 10 万级账本压测、Swift 编译与 AppKit 离屏 UI 测试及无头浏览器回归；Windows x64 端已完成 React/TypeScript 构建、前端模拟 IPC 冒烟与导出/缓存契约单测，Rust/Tauri 编译测试与安装器冒烟交由云端 Windows CI 验收，成品安装升级待草稿发版后实机核验。
 
 ### Fixed
+- **账本完整性、快照一致性与双端导出防截断加固**：
+  - 将本机 `.db` 源文件物理指纹与入账确认原子写入 SQLite `local_source_receipts` 表，扫描取消在入账提交前强制生效（零确认残余），引入持久化的 `ledger_instance_id`、递增水位 (`maxSeq`/`eventsCount`) 检测、常驻 Worker 回收以及直接以当前库持久导入戳为单一权威源的导入核对，彻底修复重启后或进程存活期同 inode 原地覆盖恢复旧账本后的磁盘会话漏计、旧 JSON 遗留文件跳过重导与内存幽灵残留问题（`src/usage.ts`、`src/usage-scanner.ts`、`src/usage-ledger.ts`、`src/usage-ledger-worker.ts`）。
+  - 为 `event_aliases` 记录生效修订 `created_seq`，历史快照分页与 `prune` 清理严格遵守快照 `seq` 可见性边界，修复别名归并或清理交错执行导致固定快照缺行的问题；同时确保遗留基线导入、别名对账与分叉清理自动重置 `event_index` 状态，防止补建完成后索引缺行（`src/usage-aggregate.ts`、`src/usage-ledger-worker.ts`）。
+  - 将 SQL 下推时间桶收细至 15 分钟边界并要求全库费率对账标记 (`rates_reconciled_rev`) 就绪后才启用快路径，修复半小时时区 / 30 分钟夏令时跨日分桶偏差及导入 `usage-rate-locks.json` 后热/冷/明细金额不一致；流式重写百万条 `revalue` 预览与确认，确认阶段统一遵循 50,000 行有界 JSON 镜像策略并在同一 SQLite 事务内写入 `revalue_journal` 支持异常后恢复撤销与幂等续写，同步在预览异常或 Worker 硬中断后清理 `ledger-reviews` 孤立临时文件（`src/usage-aggregate.ts`、`src/usage-ledger-worker.ts`、`src/usage-revalue.ts`）。
+  - 移除 Windows 导出 200 页 / 100,000 条硬上限静默截断，双端在提前空页、非尾页短页、总数变化、快照变更、取消或写入失败时立即中止并清理临时文件，拒绝保存残缺导出；Rust 导出流补全原子槽位限流、TTL 驱逐与提交前目标路径二次校验（`native/UsageLog.swift`、`windows/app/src/lib/usage-log-export.ts`、`windows/app/src/sheets/UsageLogModal.tsx`、`windows/app/src-tauri/src/commands.rs`）。
+- **慢 SSH 隔离、环境版本签名与 Windows 用量缓存竞态修复**：
+  - 将 `CdpHudBridge` 按需调度拆分为本机与各远端目标独立推进，保留无活跃分栏零定时唤醒的同时确保慢 SSH 远端绝不拖慢本机 HUD 轮询节奏（`src/hud/hud-bridge.ts`）。
+  - 补全 `EnvironmentRegistry` 版本签名覆盖的稳定配额字段（含独立配额池、单模型余量、分组、警告与绝对重置时间，排除易变倒计时文本），修复独立池或单模型变化时 `environmentsRevision` 未递增导致客户端跳过刷新的问题（`src/ipc-projections.ts`）。
+  - 为 Windows `AppContext` 用量查询引入请求代次、全局强刷代次与按固定周期键独立代次校验、按周期在途计数及批量写入后同步裁剪的 `latestSeqByKey` 有界淘汰机制，修复跨周期普通请求乱序覆盖新快照与加载态提前结束的问题（`windows/app/src/context/AppContext.tsx`、`windows/app/src/lib/usage-cache-state.ts`）。
 - **纯数据词典热同步退让清理与代理联动**：当应用内置词典升版并淘汰本地旧热同步缓存时，启动水合自动清理磁盘残留 `dictionary-cache.json`、重置过时 ETag/SHA-256 并同步落盘干净状态；更新代理配置（`proxy_set`）后自动清除失败冷却，仅在已启用自动同步时按需重调度（未开启时保持零外联）（`src/dictionary-feed.ts`、`src/main.ts`）。
 - **自适应主题 HUD 现代色域对比度守卫与上下文卡片两档自适应宽度**：为 `.hud-theme-probe` 补齐 `--secondary-foreground` 与 `--muted-foreground` 探针采样，确保宿主使用 `hsl(...)` / `oklch(...)` / `color-mix(...)` 等现代 CSS 色值定义低对比度辅助文字时仍能准确触发对比度守卫并回退内置安全色；同时将上下文展开 HUD 卡片由固定 `344px` 优化为按状态两档自适应（常规单模型模式收窄至 `296px` 与会话统计 / Token 用量卡片保持一致节奏，启用 Orchestrator 或多模型阶段列表时自动扩展至 `344px` 并实时重算定位）（`runtime/hud-styles.js`、`runtime/hud-instance.js`）。
 - **无头测试浏览器缺失前置兜底**：`test/browser.mjs` 在派生无头浏览器前增加 `existsSync` 校验，未安装 Chrome 且未执行 `node tools/setup-test-browser.mjs` 时直接输出清晰可执行指引而非原始 `ENOENT`。

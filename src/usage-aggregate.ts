@@ -1,6 +1,6 @@
 import type { LedgerEvent } from './usage-ledger.js';
 import type { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync } from 'node:fs';
 import {
     normalizeEventEnvironment,
@@ -337,7 +337,6 @@ interface CachedLedgerIndex {
     ignoreLegacyRates: boolean;
     locale: string;
     tzOffset: number;
-    rows: IndexedLedgerRow[];
     unmatchedReceipts?: { count: number; usd: number };
     baseSummaryCache: Map<string, CachedBaseSummary>;
 }
@@ -346,26 +345,24 @@ const MAX_AGGREGATE_INDEX_CACHE_ENTRIES = 2;
 const MAX_BASE_SUMMARY_CACHE_ENTRIES = 8;
 const aggregateIndexCache = new Map<string, CachedLedgerIndex>();
 
-function computeRowLocalDateParts(ts: number): { localDate: string; localHour: string } {
-    if (ts <= 0) return { localDate: '', localHour: '' };
-    const d = new Date(ts * 1000);
-    const localDate = formatLocalDate(d);
-    const localHour = `${localDate} ${String(d.getHours()).padStart(2, '0')}:00`;
-    return { localDate, localHour };
-}
-
-function lowerBoundTimestamp(rows: readonly IndexedLedgerRow[], targetSec: number): number {
-    let lo = 0;
-    let hi = rows.length;
-    while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (rows[mid]!.event.timestamp_seconds < targetSec) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
+function createLocalDatePartsResolver() {
+    // 15-minute buckets (900s) align cleanly with every IANA timezone offset and DST shift
+    // (including UTC+5:30 Kolkata, UTC+9:30 Darwin, UTC+5:45 Kathmandu, and 30m Lord Howe DST).
+    const quarterCache = new Map<number, { localDate: string; localHour: string }>();
+    return (ts: number): { localDate: string; localHour: string } => {
+        if (ts <= 0) return { localDate: '', localHour: '' };
+        const quarterBucket = Math.floor(ts / 900);
+        const hit = quarterCache.get(quarterBucket);
+        if (hit) return hit;
+        const d = new Date(ts * 1000);
+        const localDate = formatLocalDate(d);
+        const localHour = `${localDate} ${String(d.getHours()).padStart(2, '0')}:00`;
+        const parts = { localDate, localHour };
+        if (quarterCache.size < 32_768) {
+            quarterCache.set(quarterBucket, parts);
         }
-    }
-    return lo;
+        return parts;
+    };
 }
 const memoryDbCacheIds = new WeakMap<DatabaseSync, number>();
 let nextMemoryDbCacheId = 1;
@@ -421,7 +418,16 @@ function resolveAggregateIndexCacheKey(db: DatabaseSync, explicitCacheKey?: stri
         if (filePath) {
             const stat = existsSync(filePath) ? lstatSync(filePath) : null;
             const identity = stat ? `${filePath}|${stat.dev}:${stat.ino}` : filePath;
-            return `${identity}|ep=${aggregateModelCatalogEpoch}`;
+            let instanceSuffix = '';
+            try {
+                const instRow = db.prepare("SELECT value FROM ledger_meta WHERE key='ledger_instance_id'").get() as { value?: unknown } | undefined;
+                if (typeof instRow?.value === 'string' && instRow.value) {
+                    instanceSuffix = `|${instRow.value}`;
+                }
+            } catch {
+                // ignore if ledger_meta absent
+            }
+            return `${identity}${instanceSuffix}|ep=${aggregateModelCatalogEpoch}`;
         }
     } catch {
         // fallback to in-memory database id
@@ -566,6 +572,18 @@ export function isEventIndexCurrent(db: DatabaseSync, revision: number): boolean
     }
 }
 
+const BACKFILL_META_KEYS_SQL = [
+    "'event_index_backfill_cursor'",
+    "'event_index_backfill_target_rev'",
+    "'event_index_backfill_schema'",
+    "'event_index_backfill_phase'",
+    "'event_index_backfill_active_n'",
+    "'event_index_backfill_index_n'",
+    "'event_index_backfill_target_aliases'",
+    "'event_index_backfill_target_events_n'",
+    "'event_index_backfill_verify_retry'",
+].join(',');
+
 export function markEventIndexSynced(db: DatabaseSync, revision: number): void {
     const aliasCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_aliases').get()?.n ?? 0);
     const eventsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0);
@@ -574,33 +592,336 @@ export function markEventIndexSynced(db: DatabaseSync, revision: number): void {
     put.run('event_index_rev', String(revision));
     put.run('event_index_aliases', String(aliasCount));
     put.run('event_index_events_n', String(eventsCount));
+    db.prepare(`DELETE FROM ledger_meta WHERE key IN (${BACKFILL_META_KEYS_SQL})`).run();
+}
+
+export function resetEventIndexBackfillState(db: DatabaseSync): void {
+    try {
+        db.prepare(
+            `DELETE FROM ledger_meta WHERE key IN ('event_index_schema','event_index_rev','event_index_aliases','event_index_events_n',${BACKFILL_META_KEYS_SQL})`
+        ).run();
+    } catch {
+        // ignore if ledger_meta absent
+    }
+}
+
+export function getActiveEventIndexBackfillCursor(db: DatabaseSync): string | null {
+    try {
+        const schemaRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_backfill_schema'").get() as { value?: unknown } | undefined;
+        if (schemaRow?.value !== EVENT_INDEX_SCHEMA_VERSION) return null;
+        const phaseRow = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_backfill_phase'").get() as { value?: unknown } | undefined;
+        const phase = typeof phaseRow?.value === 'string' ? phaseRow.value : 'fill';
+        if (phase === 'verify_missing' || phase === 'verify_extra') {
+            return '\uffff';
+        }
+        const row = db.prepare("SELECT value FROM ledger_meta WHERE key='event_index_backfill_cursor'").get() as { value?: unknown } | undefined;
+        return typeof row?.value === 'string' && row.value.length > 0 ? row.value : null;
+    } catch {
+        return null;
+    }
+}
+
+export function stepEventIndexBackfill(
+    db: DatabaseSync,
+    revision: number,
+    options?: { batchSize?: number; timeBudgetMs?: number }
+): { done: boolean; processed: number; ready: boolean } {
+    if (isEventIndexCurrent(db, revision)) {
+        return { done: true, processed: 0, ready: true };
+    }
+    const maxBatchRows = Math.max(100, Math.min(20_000, Math.floor(options?.batchSize ?? 2000)));
+    const timeBudgetMs = options?.timeBudgetMs ?? 25;
+    const hasBudget = Number.isFinite(timeBudgetMs) && timeBudgetMs > 0;
+    const chunkSize = hasBudget ? Math.max(100, Math.min(maxBatchRows, 500)) : maxBatchRows;
+    const startedAt = Date.now();
+    const budgetExceeded = () => hasBudget && Date.now() - startedAt >= timeBudgetMs;
+    let processed = 0;
+
+    try {
+        ensureEventIndexSchema(db);
+        if (isEventIndexCurrent(db, revision)) {
+            return { done: true, processed: 0, ready: true };
+        }
+        const getMeta = db.prepare('SELECT value FROM ledger_meta WHERE key=?');
+        const putMeta = db.prepare('INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)');
+        const readStrMeta = (key: string, fallback = '') => {
+            const row = getMeta.get(key) as { value?: unknown } | undefined;
+            return typeof row?.value === 'string' ? row.value : fallback;
+        };
+        const readIntMeta = (key: string, fallback = 0) => {
+            const parsed = Number(readStrMeta(key, String(fallback)));
+            return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+        };
+
+        const schemaTag = readStrMeta('event_index_backfill_schema');
+        let phase = readStrMeta('event_index_backfill_phase', 'fill');
+        let cursor = readStrMeta('event_index_backfill_cursor');
+        if (schemaTag !== EVENT_INDEX_SCHEMA_VERSION || !['fill', 'verify_missing', 'verify_extra'].includes(phase)) {
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                db.exec('DELETE FROM event_index');
+                putMeta.run('event_index_backfill_schema', EVENT_INDEX_SCHEMA_VERSION);
+                putMeta.run('event_index_backfill_phase', 'fill');
+                putMeta.run('event_index_backfill_cursor', '');
+                putMeta.run('event_index_backfill_active_n', '0');
+                putMeta.run('event_index_backfill_index_n', '0');
+                putMeta.run('event_index_backfill_verify_retry', '0');
+                db.exec('COMMIT');
+            } catch (err) {
+                safeRollback(db);
+                throw err;
+            }
+            phase = 'fill';
+            cursor = '';
+        }
+
+        if (phase === 'fill') {
+            const upsertStmt = db.prepare(UPSERT_EVENT_INDEX_SQL);
+            const selectBatch = db.prepare(
+                `SELECT e.event_key, e.payload,
+                        COALESCE((SELECT MAX(r.seq) FROM event_revisions r WHERE r.event_key=e.event_key), 0) AS max_seq
+                 FROM events e
+                 LEFT JOIN event_aliases a ON a.legacy_key=e.event_key
+                 WHERE a.legacy_key IS NULL AND e.event_key > ?
+                 ORDER BY e.event_key
+                 LIMIT ?`
+            );
+
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                putMeta.run('event_index_backfill_target_rev', String(revision));
+                let exhausted = false;
+                while (true) {
+                    const remainingBudgetRows = maxBatchRows - processed;
+                    if (remainingBudgetRows <= 0) break;
+                    const fetchLimit = Math.min(chunkSize, remainingBudgetRows);
+                    const batch = selectBatch.all(cursor, fetchLimit) as Array<{
+                        event_key: unknown;
+                        payload: unknown;
+                        max_seq: unknown;
+                    }>;
+                    for (const row of batch) {
+                        const key = String(row.event_key);
+                        const event = JSON.parse(String(row.payload)) as LedgerEvent;
+                        if (!event.event_key) event.event_key = key;
+                        runUpsertEventIndex(upsertStmt, event, Number(row.max_seq ?? 0));
+                        cursor = key;
+                        processed++;
+                    }
+                    if (batch.length < fetchLimit) {
+                        exhausted = true;
+                        break;
+                    }
+                    putMeta.run('event_index_backfill_cursor', cursor);
+                    if (budgetExceeded()) {
+                        break;
+                    }
+                }
+
+                if (exhausted) {
+                    const latestRev = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? revision);
+                    const aliasCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_aliases').get()?.n ?? 0);
+                    const eventsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0);
+                    putMeta.run('event_index_backfill_phase', 'verify_missing');
+                    putMeta.run('event_index_backfill_cursor', '');
+                    putMeta.run('event_index_backfill_active_n', '0');
+                    putMeta.run('event_index_backfill_index_n', '0');
+                    putMeta.run('event_index_backfill_target_rev', String(latestRev));
+                    putMeta.run('event_index_backfill_target_aliases', String(aliasCount));
+                    putMeta.run('event_index_backfill_target_events_n', String(eventsCount));
+                    putMeta.run('event_index_backfill_verify_retry', '0');
+                    db.exec('COMMIT');
+                    return { done: false, processed, ready: false };
+                }
+
+                putMeta.run('event_index_backfill_cursor', cursor);
+                db.exec('COMMIT');
+                return { done: false, processed, ready: false };
+            } catch (err) {
+                safeRollback(db);
+                throw err;
+            }
+        }
+
+        if (phase === 'verify_missing') {
+            let activeN = readIntMeta('event_index_backfill_active_n', 0);
+            const selectMissingBatch = db.prepare(
+                `SELECT e.event_key,
+                        (CASE WHEN ei.event_key IS NULL THEN 1 ELSE 0 END) AS is_missing
+                 FROM events e
+                 LEFT JOIN event_aliases a ON a.legacy_key=e.event_key
+                 LEFT JOIN event_index ei ON ei.event_key=e.event_key
+                 WHERE a.legacy_key IS NULL AND e.event_key > ?
+                 ORDER BY e.event_key
+                 LIMIT ?`
+            );
+            let mismatch = false;
+            let exhausted = false;
+            while (true) {
+                const remainingBudgetRows = maxBatchRows - processed;
+                if (remainingBudgetRows <= 0) break;
+                const fetchLimit = Math.min(chunkSize, remainingBudgetRows);
+                const batch = selectMissingBatch.all(cursor, fetchLimit) as Array<{ event_key: unknown; is_missing: unknown }>;
+                for (const row of batch) {
+                    if (Number(row.is_missing) === 1) {
+                        mismatch = true;
+                        break;
+                    }
+                    cursor = String(row.event_key);
+                    activeN += 1;
+                    processed += 1;
+                }
+                if (mismatch) break;
+                if (batch.length < fetchLimit) {
+                    exhausted = true;
+                    break;
+                }
+                if (budgetExceeded()) {
+                    break;
+                }
+            }
+
+            db.exec('BEGIN IMMEDIATE');
+            try {
+                if (mismatch) {
+                    db.exec('DELETE FROM event_index');
+                    putMeta.run('event_index_backfill_phase', 'fill');
+                    putMeta.run('event_index_backfill_cursor', '');
+                    putMeta.run('event_index_backfill_active_n', '0');
+                    putMeta.run('event_index_backfill_index_n', '0');
+                    putMeta.run('event_index_backfill_verify_retry', '0');
+                } else if (exhausted) {
+                    putMeta.run('event_index_backfill_phase', 'verify_extra');
+                    putMeta.run('event_index_backfill_cursor', '');
+                    putMeta.run('event_index_backfill_active_n', String(activeN));
+                    putMeta.run('event_index_backfill_index_n', '0');
+                } else {
+                    putMeta.run('event_index_backfill_cursor', cursor);
+                    putMeta.run('event_index_backfill_active_n', String(activeN));
+                }
+                db.exec('COMMIT');
+            } catch (err) {
+                safeRollback(db);
+                throw err;
+            }
+            return { done: false, processed, ready: false };
+        }
+
+        // phase === 'verify_extra'
+        let indexN = readIntMeta('event_index_backfill_index_n', 0);
+        const activeN = readIntMeta('event_index_backfill_active_n', 0);
+        const targetRev = readIntMeta('event_index_backfill_target_rev', revision);
+        const targetAliases = readIntMeta('event_index_backfill_target_aliases', -1);
+        const targetEventsN = readIntMeta('event_index_backfill_target_events_n', -1);
+        const verifyRetry = readIntMeta('event_index_backfill_verify_retry', 0);
+
+        const selectExtraBatch = db.prepare(
+            `SELECT ei.event_key,
+                    (CASE WHEN e.event_key IS NULL OR a.legacy_key IS NOT NULL THEN 1 ELSE 0 END) AS is_extra
+             FROM event_index ei
+             LEFT JOIN events e ON e.event_key=ei.event_key
+             LEFT JOIN event_aliases a ON a.legacy_key=ei.event_key
+             WHERE ei.event_key > ?
+             ORDER BY ei.event_key
+             LIMIT ?`
+        );
+        let mismatch = false;
+        let exhausted = false;
+        while (true) {
+            const remainingBudgetRows = maxBatchRows - processed;
+            if (remainingBudgetRows <= 0) break;
+            const fetchLimit = Math.min(chunkSize, remainingBudgetRows);
+            const batch = selectExtraBatch.all(cursor, fetchLimit) as Array<{ event_key: unknown; is_extra: unknown }>;
+            for (const row of batch) {
+                if (Number(row.is_extra) === 1) {
+                    mismatch = true;
+                    break;
+                }
+                cursor = String(row.event_key);
+                indexN += 1;
+                processed += 1;
+            }
+            if (mismatch) break;
+            if (batch.length < fetchLimit) {
+                exhausted = true;
+                break;
+            }
+            if (budgetExceeded()) {
+                break;
+            }
+        }
+
+        db.exec('BEGIN IMMEDIATE');
+        try {
+            if (mismatch) {
+                db.exec('DELETE FROM event_index');
+                putMeta.run('event_index_backfill_phase', 'fill');
+                putMeta.run('event_index_backfill_cursor', '');
+                putMeta.run('event_index_backfill_active_n', '0');
+                putMeta.run('event_index_backfill_index_n', '0');
+                putMeta.run('event_index_backfill_verify_retry', '0');
+                db.exec('COMMIT');
+                return { done: false, processed, ready: false };
+            }
+            if (exhausted) {
+                const latestRev = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? revision);
+                const aliasCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_aliases').get()?.n ?? 0);
+                const eventsCount = Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0);
+                if (
+                    activeN === indexN &&
+                    latestRev === targetRev &&
+                    aliasCount === targetAliases &&
+                    eventsCount === targetEventsN
+                ) {
+                    markEventIndexSynced(db, latestRev);
+                    db.exec('COMMIT');
+                    return { done: true, processed, ready: true };
+                }
+                if (verifyRetry === 0) {
+                    putMeta.run('event_index_backfill_phase', 'verify_missing');
+                    putMeta.run('event_index_backfill_cursor', '');
+                    putMeta.run('event_index_backfill_active_n', '0');
+                    putMeta.run('event_index_backfill_index_n', '0');
+                    putMeta.run('event_index_backfill_target_rev', String(latestRev));
+                    putMeta.run('event_index_backfill_target_aliases', String(aliasCount));
+                    putMeta.run('event_index_backfill_target_events_n', String(eventsCount));
+                    putMeta.run('event_index_backfill_verify_retry', '1');
+                } else {
+                    db.exec('DELETE FROM event_index');
+                    putMeta.run('event_index_backfill_phase', 'fill');
+                    putMeta.run('event_index_backfill_cursor', '');
+                    putMeta.run('event_index_backfill_active_n', '0');
+                    putMeta.run('event_index_backfill_index_n', '0');
+                    putMeta.run('event_index_backfill_verify_retry', '0');
+                }
+                db.exec('COMMIT');
+                return { done: false, processed, ready: false };
+            }
+            putMeta.run('event_index_backfill_cursor', cursor);
+            putMeta.run('event_index_backfill_index_n', String(indexN));
+            db.exec('COMMIT');
+            return { done: false, processed, ready: false };
+        } catch (err) {
+            safeRollback(db);
+            throw err;
+        }
+    } catch {
+        // Read-only connection or transient lock: safely leave compatible query path active
+        return { done: false, processed, ready: false };
+    }
 }
 
 export function ensureEventIndexSynced(db: DatabaseSync, revision: number): boolean {
     if (isEventIndexCurrent(db, revision)) return true;
     try {
-        ensureEventIndexSchema(db);
-        if (isEventIndexCurrent(db, revision)) return true;
-        const maxSeqByKey = new Map<string, number>();
-        for (const r of db.prepare('SELECT event_key, MAX(seq) AS max_seq FROM event_revisions GROUP BY event_key').iterate() as Iterable<{ event_key: unknown; max_seq: unknown }>) {
-            maxSeqByKey.set(String(r.event_key), Number(r.max_seq ?? 0));
+        while (true) {
+            const step = stepEventIndexBackfill(db, revision, {
+                batchSize: 10_000,
+                timeBudgetMs: Number.POSITIVE_INFINITY,
+            });
+            if (step.ready) return true;
+            if (step.done || step.processed === 0) return isEventIndexCurrent(db, revision);
         }
-        const upsertStmt = db.prepare(UPSERT_EVENT_INDEX_SQL);
-        db.exec('BEGIN IMMEDIATE');
-        try {
-            db.exec('DELETE FROM event_index');
-            for (const row of db.prepare('SELECT e.event_key, e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate() as Iterable<{ event_key: unknown; payload: unknown }>) {
-                const event = JSON.parse(String(row.payload)) as LedgerEvent;
-                if (!event.event_key) event.event_key = String(row.event_key);
-                runUpsertEventIndex(upsertStmt, event, maxSeqByKey.get(event.event_key) ?? 0);
-            }
-            markEventIndexSynced(db, revision);
-            db.exec('COMMIT');
-        } catch (err) {
-            safeRollback(db);
-            throw err;
-        }
-        return true;
     } catch {
         // Read-only connection or transient lock: safely fall back to events table scan
         return false;
@@ -611,7 +932,8 @@ function hydrateIndexRowFromColumnar(
     row: Record<string, unknown>,
     ignoreLegacyRates: boolean,
     selectLock: ReturnType<DatabaseSync['prepare']>,
-    parseUnitPrice: (raw: string) => ApiPricing
+    parseUnitPrice: (raw: string) => ApiPricing,
+    resolveLocalDateParts: (ts: number) => { localDate: string; localHour: string }
 ): IndexedLedgerRow {
     const rawModel = String(row.model ?? '');
     const rawEffort = typeof row.thinking_effort === 'string' && row.thinking_effort ? row.thinking_effort : undefined;
@@ -673,7 +995,7 @@ function hydrateIndexRowFromColumnar(
         }
     }
     const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
-    const { localDate, localHour } = computeRowLocalDateParts(ts);
+    const { localDate, localHour } = resolveLocalDateParts(ts);
     return {
         event,
         evEnv,
@@ -687,8 +1009,54 @@ function hydrateIndexRowFromColumnar(
     };
 }
 
-function loadOrBuildLedgerIndex(
-    db: DatabaseSync,
+function hydrateIndexRowFromPayload(
+    row: Record<string, unknown>,
+    ignoreLegacyRates: boolean,
+    selectLock: ReturnType<DatabaseSync['prepare']> | null,
+    dryRunLocks: Map<string, { unit_price: string; usd: number }> | undefined,
+    parseUnitPrice: (raw: string) => ApiPricing,
+    resolveLocalDateParts: (ts: number) => { localDate: string; localHour: string }
+): IndexedLedgerRow {
+    const event = JSON.parse(String(row.payload)) as LedgerEvent;
+    hydrateIndexedLedgerEvent(event);
+    const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
+    const evEnv = normalizeEventEnvironment(event);
+    let hasRawLock = false;
+    let lockPriceStr: string | null = null;
+    let lockedUsd: number | null = null;
+    if (dryRunLocks) {
+        const dryEntry = event.event_key ? dryRunLocks.get(event.event_key) : undefined;
+        hasRawLock = Boolean(dryEntry);
+        lockPriceStr = dryEntry ? dryEntry.unit_price : null;
+        lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
+        if (!lockPriceStr && !ignoreLegacyRates && event.legacy_event_key) {
+            const lr = dryRunLocks.get(event.legacy_event_key);
+            if (lr?.unit_price) {
+                lockPriceStr = lr.unit_price;
+                if (lockedUsd === null && lr.usd !== null && lr.usd !== undefined) lockedUsd = Number(lr.usd);
+            }
+        }
+    } else {
+        hasRawLock = Boolean(row.unit_price);
+        lockPriceStr = hasRawLock ? String(row.unit_price) : null;
+        lockedUsd = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
+        if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key && selectLock) {
+            const legacyRow = selectLock.get(event.legacy_event_key);
+            if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
+                lockPriceStr = String(legacyRow.unit_price);
+                if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
+                    lockedUsd = Number(legacyRow.usd);
+                }
+            }
+        }
+    }
+    const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
+    const { localDate, localHour } = resolveLocalDateParts(event.timestamp_seconds);
+    const accountEmailLower = event.account_email ? event.account_email.toLowerCase() : '';
+    return { event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock, accountEmailLower, localDate, localHour };
+}
+
+function getOrCreateLedgerCacheMeta(
     cacheKey: string,
     revision: number,
     rateRevision: number,
@@ -705,11 +1073,6 @@ function loadOrBuildLedgerIndex(
         existing.locale === locale
     ) {
         if (existing.tzOffset !== tzOffset) {
-            for (const row of existing.rows) {
-                const { localDate, localHour } = computeRowLocalDateParts(row.event.timestamp_seconds);
-                row.localDate = localDate;
-                row.localHour = localHour;
-            }
             existing.tzOffset = tzOffset;
             existing.baseSummaryCache.clear();
         }
@@ -720,56 +1083,14 @@ function loadOrBuildLedgerIndex(
         return existing;
     }
     aggregateIndexCacheMisses += 1;
-    const priceJsonCache = new Map<string, ApiPricing>();
-    const parseUnitPrice = (raw: string): ApiPricing => {
-        const hit = priceJsonCache.get(raw);
-        if (hit) return hit;
-        const parsed = JSON.parse(raw) as ApiPricing;
-        priceJsonCache.set(raw, parsed);
-        return parsed;
+    const next: CachedLedgerIndex = {
+        revision,
+        rateRevision,
+        ignoreLegacyRates,
+        locale,
+        tzOffset,
+        baseSummaryCache: new Map(),
     };
-    const selectLock = db.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
-    const rows: IndexedLedgerRow[] = [];
-    const useColumnar = ensureEventIndexSynced(db, revision);
-    if (useColumnar) {
-        for (const row of db.prepare(
-            `SELECT ei.event_key,ei.timestamp,ei.account_id,ei.account_email,ei.account_email_lower,ei.account_confidence,
-                    ei.env_kind,ei.env_id,ei.env_label,ei.model,ei.thinking_effort,
-                    ei.input_tokens,ei.output_tokens,ei.cached_tokens,ei.cache_write_tokens,ei.total_tokens,
-                    ei.streaming_duration_seconds,ei.ttft_seconds,ei.source_id,ei.db_file,ei.legacy_event_key,ei.is_synthetic,
-                    l.unit_price,l.usd
-             FROM event_index ei
-             LEFT JOIN rate_locks l ON l.event_key=ei.event_key
-             ORDER BY ei.timestamp, ei.event_key`
-        ).iterate() as Iterable<Record<string, unknown>>) {
-            rows.push(hydrateIndexRowFromColumnar(row, ignoreLegacyRates, selectLock, parseUnitPrice));
-        }
-    } else {
-        for (const row of db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
-            const event = JSON.parse(String(row.payload)) as LedgerEvent;
-            hydrateIndexedLedgerEvent(event);
-            const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
-            const evEnv = normalizeEventEnvironment(event);
-            const hasRawLock = Boolean(row.unit_price);
-            let lockPriceStr: string | null = hasRawLock ? String(row.unit_price) : null;
-            let lockedUsd: number | null = hasRawLock && row.usd !== null && row.usd !== undefined ? Number(row.usd) : null;
-            if (!ignoreLegacyRates && !hasRawLock && event.legacy_event_key) {
-                const legacyRow = selectLock.get(event.legacy_event_key);
-                if (legacyRow && legacyRow.unit_price !== null && legacyRow.unit_price !== undefined) {
-                    lockPriceStr = String(legacyRow.unit_price);
-                    if (lockedUsd === null && legacyRow.usd !== null && legacyRow.usd !== undefined) {
-                        lockedUsd = Number(legacyRow.usd);
-                    }
-                }
-            }
-            const lockedPrice = lockPriceStr ? parseUnitPrice(lockPriceStr) : null;
-            const { localDate, localHour } = computeRowLocalDateParts(event.timestamp_seconds);
-            const accountEmailLower = event.account_email ? event.account_email.toLowerCase() : '';
-            rows.push({ event, evEnv, isSynthetic, lockedPrice, lockedUsd, hasRawLock, accountEmailLower, localDate, localHour });
-        }
-        rows.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
-    }
-    const next: CachedLedgerIndex = { revision, rateRevision, ignoreLegacyRates, locale, tzOffset, rows, baseSummaryCache: new Map() };
     aggregateIndexCache.delete(cacheKey);
     while (aggregateIndexCache.size >= MAX_AGGREGATE_INDEX_CACHE_ENTRIES) {
         const oldestKey = aggregateIndexCache.keys().next().value;
@@ -924,8 +1245,69 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
     const todayDateStr = formatLocalDate(today);
     const resolvedCacheKey = dryRunLocks ? null : resolveAggregateIndexCacheKey(db, options.cacheKey);
     const indexedCache: CachedLedgerIndex | null = resolvedCacheKey
-        ? loadOrBuildLedgerIndex(db, resolvedCacheKey, revision, rateRevision, Boolean(options.ignoreLegacyRates), tzOffset)
+        ? getOrCreateLedgerCacheMeta(resolvedCacheKey, revision, rateRevision, Boolean(options.ignoreLegacyRates), tzOffset)
         : null;
+    const useColumnar = !dryRunLocks && isEventIndexCurrent(db, revision);
+    const priceJsonCache = new Map<string, ApiPricing>();
+    const parseUnitPrice = (raw: string): ApiPricing => {
+        const hit = priceJsonCache.get(raw);
+        if (hit) return hit;
+        const parsed = JSON.parse(raw) as ApiPricing;
+        priceJsonCache.set(raw, parsed);
+        return parsed;
+    };
+    const selectLock = dryRunLocks ? null : db.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
+    const resolveLocalDateParts = createLocalDatePartsResolver();
+    const ignoreLegacyRates = Boolean(options.ignoreLegacyRates);
+
+    function* streamLedgerRows(range?: { startSec: number; endExclusiveSec: number }): Generator<IndexedLedgerRow> {
+        if (range) {
+            if (useColumnar) {
+                const conds = ['ei.is_synthetic=0', 'ei.timestamp>=?', 'ei.timestamp<?'];
+                const params: Array<string | number> = [Math.max(1, range.startSec), range.endExclusiveSec];
+                if (selectedEnvId === 'local') {
+                    conds.push("ei.env_kind='local'");
+                } else if (selectedEnvId !== 'all') {
+                    conds.push("ei.env_kind='ssh' AND ei.env_id=?");
+                    params.push(selectedEnvId);
+                }
+                if (selectedAccountId === 'unattributed') {
+                    conds.push("ei.account_id='' AND ei.account_email=''");
+                } else if (selectedAccountId !== 'all') {
+                    conds.push('(ei.account_id=? OR ei.account_email_lower=?)');
+                    params.push(selectedAccountId, targetEmail || selectedAccountId.toLowerCase());
+                }
+                const stmt = db.prepare(
+                    `SELECT ei.event_key,ei.timestamp,ei.account_id,ei.account_email,ei.account_email_lower,ei.account_confidence,
+                            ei.env_kind,ei.env_id,ei.env_label,ei.model,ei.thinking_effort,
+                            ei.input_tokens,ei.output_tokens,ei.cached_tokens,ei.cache_write_tokens,ei.total_tokens,
+                            ei.streaming_duration_seconds,ei.ttft_seconds,ei.source_id,ei.db_file,ei.legacy_event_key,ei.is_synthetic,
+                            l.unit_price,l.usd
+                     FROM event_index ei
+                     LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+                     WHERE ${conds.join(' AND ')}`
+                );
+                for (const row of stmt.iterate(...params) as Iterable<Record<string, unknown>>) {
+                    yield hydrateIndexRowFromColumnar(row, ignoreLegacyRates, selectLock!, parseUnitPrice, resolveLocalDateParts);
+                }
+                return;
+            }
+            const stmt = dryRunLocks
+                ? db.prepare('SELECT e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL AND e.timestamp>=? AND e.timestamp<?')
+                : db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL AND e.timestamp>=? AND e.timestamp<?');
+            for (const row of stmt.iterate(Math.max(1, range.startSec), range.endExclusiveSec) as Iterable<Record<string, unknown>>) {
+                yield hydrateIndexRowFromPayload(row, ignoreLegacyRates, selectLock, dryRunLocks, parseUnitPrice, resolveLocalDateParts);
+            }
+            return;
+        }
+        // Full-ledger single-pass stream: reading 3 columns (payload + rate_lock) avoids 24-column N-API boxing overhead.
+        const stmt = dryRunLocks
+            ? db.prepare('SELECT e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL')
+            : db.prepare('SELECT e.payload,l.unit_price,l.usd FROM events e LEFT JOIN rate_locks l ON l.event_key=e.event_key LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL');
+        for (const row of stmt.iterate() as Iterable<Record<string, unknown>>) {
+            yield hydrateIndexRowFromPayload(row, ignoreLegacyRates, selectLock, dryRunLocks, parseUnitPrice, resolveLocalDateParts);
+        }
+    }
 
     const getUnmatchedReceipts = (): { count: number; usd: number } => {
         if (indexedCache && !dryRunLocks && indexedCache.unmatchedReceipts) {
@@ -1070,7 +1452,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         : null;
 
     // Fast path: customRange query when base 4-period summary for the same scope/revision is already cached.
-    // Uses binary search over sorted timestamp_seconds so switching custom date ranges touches only the target slice.
+    // Streams only the target time window directly from SQLite indexes (event_index_time or events_time), keeping Worker memory O(1).
     const cachedBase = baseSummaryKey && customRange && indexedCache
         ? indexedCache.baseSummaryCache.get(baseSummaryKey)
         : undefined;
@@ -1091,13 +1473,191 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const customEffortMap = new Map<string, AggModelBucket>();
         const customSpeedTracker = new WeightedSpeedTracker();
 
-        const rows = indexedCache.rows;
-        const startBound = Math.max(1, customRange.startSec);
-        const lo = lowerBoundTimestamp(rows, startBound);
-        const hi = lowerBoundTimestamp(rows, customRange.endExclusiveSec);
+        let usedSqlPushdown = false;
+        let ratesReconciledForCurrentRev = false;
+        if (useColumnar && !dryRunLocks) {
+            try {
+                const recRow = db.prepare("SELECT value FROM ledger_meta WHERE key='rates_reconciled_rev'").get() as { value?: unknown } | undefined;
+                ratesReconciledForCurrentRev = recRow?.value === `${revision}:${rateRevision}`;
+            } catch {
+                ratesReconciledForCurrentRev = false;
+            }
+        }
+        if (useColumnar && !dryRunLocks && ratesReconciledForCurrentRev) {
+            const conds = ['ei.is_synthetic=0', 'ei.timestamp>=?', 'ei.timestamp<?'];
+            const params: Array<string | number> = [Math.max(1, customRange.startSec), customRange.endExclusiveSec];
+            if (liveFileSet && liveFileSet.size > 0) {
+                const liveList = [...liveFileSet];
+                conds.push(`(ei.source_id<>'' OR ei.db_file NOT IN (${liveList.map(() => '?').join(',')}))`);
+                params.push(...liveList);
+            }
+            if (selectedEnvId === 'local') {
+                conds.push("ei.env_kind='local'");
+            } else if (selectedEnvId !== 'all') {
+                conds.push("ei.env_kind='ssh' AND ei.env_id=?");
+                params.push(selectedEnvId);
+            }
+            if (selectedAccountId === 'unattributed') {
+                conds.push("ei.account_id='' AND ei.account_email=''");
+            } else if (selectedAccountId !== 'all') {
+                conds.push('(ei.account_id=? OR ei.account_email_lower=?)');
+                params.push(selectedAccountId, targetEmail || selectedAccountId.toLowerCase());
+            }
+            const whereSql = conds.join(' AND ');
+            // Check whether every row in the target window already has a valid positive rate_lock without cache-write complexity.
+            const needsPerRowPricing = db.prepare(
+                `SELECT 1 AS hit FROM event_index ei
+                 LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+                 WHERE ${whereSql} AND (l.event_key IS NULL OR l.usd <= 0 OR ei.cache_write_tokens > 0)
+                 LIMIT 1`
+            ).get(...params);
+
+            if (!needsPerRowPricing) {
+                usedSqlPushdown = true;
+                const groupedRows = db.prepare(
+                    `SELECT ei.model, ei.thinking_effort, ei.env_kind,
+                            COUNT(*) AS req_cnt,
+                            COALESCE(SUM(ei.input_tokens), 0) AS in_tok,
+                            COALESCE(SUM(ei.output_tokens), 0) AS out_tok,
+                            COALESCE(SUM(ei.cached_tokens), 0) AS ca_tok,
+                            COALESCE(SUM(ei.cache_write_tokens), 0) AS cw_tok,
+                            COALESCE(SUM(ei.total_tokens), 0) AS tot_tok,
+                            COALESCE(SUM(l.usd), 0) AS sum_usd,
+                            COALESCE(SUM(CASE WHEN ei.output_tokens>=10 AND ei.streaming_duration_seconds>=0.1 THEN ei.output_tokens ELSE 0 END), 0) AS spd_out,
+                            COALESCE(SUM(CASE WHEN ei.output_tokens>=10 AND ei.streaming_duration_seconds>=0.1 THEN ei.streaming_duration_seconds ELSE 0 END), 0) AS spd_dur,
+                            COALESCE(SUM(CASE WHEN ei.output_tokens>=10 AND ei.streaming_duration_seconds>=0.1 THEN 1 ELSE 0 END), 0) AS spd_cnt
+                     FROM event_index ei
+                     JOIN rate_locks l ON l.event_key=ei.event_key
+                     WHERE ${whereSql}
+                     GROUP BY ei.model, ei.thinking_effort, ei.env_kind`
+                ).all(...params) as Array<Record<string, unknown>>;
+
+                const mergeBucket = (
+                    map: Map<string, AggModelBucket>,
+                    bucketKey: string,
+                    model: string,
+                    thinkingEffort: ThinkingEffortLevel | undefined,
+                    reqCnt: number,
+                    inTok: number,
+                    outTok: number,
+                    caTok: number,
+                    cwTok: number,
+                    totTok: number,
+                    sumUsd: number,
+                    spdOut: number,
+                    spdDur: number,
+                    spdCnt: number
+                ) => {
+                    let bucket = map.get(bucketKey);
+                    if (!bucket) {
+                        bucket = {
+                            model,
+                            ...(thinkingEffort ? { thinking_effort: thinkingEffort } : {}),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cached_tokens: 0,
+                            cache_write_tokens: 0,
+                            total_tokens: 0,
+                            request_count: 0,
+                            estimated_usd: 0,
+                            unpriced_tokens: 0,
+                            speedTracker: new WeightedSpeedTracker(),
+                        };
+                        map.set(bucketKey, bucket);
+                    }
+                    bucket.input_tokens += inTok;
+                    bucket.output_tokens += outTok;
+                    bucket.cached_tokens += caTok;
+                    bucket.cache_write_tokens += cwTok;
+                    bucket.total_tokens += totTok;
+                    bucket.request_count += reqCnt;
+                    bucket.estimated_usd += sumUsd;
+                    if (spdCnt > 0 && spdDur > 0 && spdOut > 0) {
+                        bucket.speedTracker.addAggregate(spdOut, spdDur, spdCnt);
+                    }
+                };
+
+                for (const g of groupedRows) {
+                    const rawModel = String(g.model ?? '');
+                    const rawEff = typeof g.thinking_effort === 'string' && g.thinking_effort ? g.thinking_effort : undefined;
+                    const effort = normalizeThinkingEffort(rawEff) ?? (rawModel ? extractThinkingEffort(rawModel) : undefined);
+                    const model = resolveDatabaseModelFullName(rawModel, null);
+                    const reqCnt = Number(g.req_cnt ?? 0);
+                    const inTok = Number(g.in_tok ?? 0);
+                    const outTok = Number(g.out_tok ?? 0);
+                    const caTok = Number(g.ca_tok ?? 0);
+                    const cwTok = Number(g.cw_tok ?? 0);
+                    const totTok = Number(g.tot_tok ?? 0);
+                    const sumUsd = Number(g.sum_usd ?? 0);
+                    const spdOut = Number(g.spd_out ?? 0);
+                    const spdDur = Number(g.spd_dur ?? 0);
+                    const spdCnt = Number(g.spd_cnt ?? 0);
+
+                    customResult.totals.input_tokens += inTok;
+                    customResult.totals.output_tokens += outTok;
+                    customResult.totals.cached_tokens += caTok;
+                    customResult.totals.cache_write_tokens = (customResult.totals.cache_write_tokens ?? 0) + cwTok;
+                    customResult.totals.total_tokens += totTok;
+                    customResult.totals.request_count += reqCnt;
+                    customResult.estimated_usd += sumUsd;
+                    if (spdCnt > 0 && spdDur > 0 && spdOut > 0) {
+                        customSpeedTracker.addAggregate(spdOut, spdDur, spdCnt);
+                    }
+                    if (g.env_kind === 'ssh') {
+                        customEnvCounter.sshTokens += totTok;
+                        customEnvCounter.sshRequests += reqCnt;
+                        customEnvCounter.sshUsd += sumUsd;
+                    } else {
+                        customEnvCounter.localTokens += totTok;
+                        customEnvCounter.localRequests += reqCnt;
+                        customEnvCounter.localUsd += sumUsd;
+                    }
+                    mergeBucket(customModelMap, model, model, undefined, reqCnt, inTok, outTok, caTok, cwTok, totTok, sumUsd, spdOut, spdDur, spdCnt);
+                    mergeBucket(customEffortMap, `${model}\0${effort ?? ''}`, model, effort, reqCnt, inTok, outTok, caTok, cwTok, totTok, sumUsd, spdOut, spdDur, spdCnt);
+                }
+
+                if (customDaily) {
+                    const quarterBuckets = db.prepare(
+                        `SELECT CAST(ei.timestamp / 900 AS INTEGER) AS q_bucket,
+                                COUNT(*) AS req_cnt,
+                                COALESCE(SUM(ei.input_tokens), 0) AS in_tok,
+                                COALESCE(SUM(ei.output_tokens), 0) AS out_tok,
+                                COALESCE(SUM(ei.cached_tokens), 0) AS ca_tok,
+                                COALESCE(SUM(ei.cache_write_tokens), 0) AS cw_tok,
+                                COALESCE(SUM(ei.total_tokens), 0) AS tot_tok
+                         FROM event_index ei
+                         WHERE ${whereSql}
+                         GROUP BY q_bucket`
+                    ).all(...params) as Array<Record<string, unknown>>;
+                    const addAggTrend = (map: Map<string, any>, key: string, attribute: string, row: Record<string, unknown>) => {
+                        let value = map.get(key);
+                        if (!value) {
+                            value = { [attribute]: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 };
+                            map.set(key, value);
+                        }
+                        value.input_tokens += Number(row.in_tok ?? 0);
+                        value.output_tokens += Number(row.out_tok ?? 0);
+                        value.cached_tokens += Number(row.ca_tok ?? 0);
+                        value.cache_write_tokens += Number(row.cw_tok ?? 0);
+                        value.total_tokens += Number(row.tot_tok ?? 0);
+                        value.request_count += Number(row.req_cnt ?? 0);
+                    };
+                    for (const qb of quarterBuckets) {
+                        const tsSample = Number(qb.q_bucket ?? 0) * 900;
+                        const { localDate, localHour } = resolveLocalDateParts(tsSample);
+                        if (!localDate) continue;
+                        addAggTrend(customDaily, localDate, 'date', qb);
+                        if (customHourly) {
+                            addAggTrend(customHourly, localHour, 'hour', qb);
+                        }
+                    }
+                }
+            }
+        }
+
         try {
-            for (let i = lo; i < hi; i++) {
-                const rowItem = rows[i]!;
+            if (!usedSqlPushdown) {
+            for (const rowItem of streamLedgerRows({ startSec: customRange.startSec, endExclusiveSec: customRange.endExclusiveSec })) {
                 const event = rowItem.event;
                 if (rowItem.isSynthetic || (!event.source_id && event.db_file && liveFileSet?.has(event.db_file)))
                     continue;
@@ -1138,6 +1698,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                         addTrend(customHourly, rowItem.localHour, 'hour', event);
                     }
                 }
+            }
             }
             if (writeTxOpened) {
                 if (Number.isFinite(changedRateMinSeq)) {
@@ -1234,50 +1795,13 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         };
     }
 
-    const buildDryRowsIterable = (): Iterable<IndexedLedgerRow> => {
-        const list: IndexedLedgerRow[] = [];
-        for (const row of db.prepare('SELECT e.payload FROM events e LEFT JOIN event_aliases a ON a.legacy_key=e.event_key WHERE a.legacy_key IS NULL').iterate()) {
-            const event = JSON.parse(String(row.payload)) as LedgerEvent;
-            hydrateIndexedLedgerEvent(event);
-            const isSynthetic = event.db_file === 'recovered_session.db' || event.db_file === 'recovered_enterprise_session.db';
-            const evEnv = normalizeEventEnvironment(event);
-            const dryEntry = event.event_key ? dryRunLocks?.get(event.event_key) : undefined;
-            const hasRawLock = Boolean(dryEntry);
-            let lockedPrice: ApiPricing | null = dryEntry ? JSON.parse(dryEntry.unit_price) as ApiPricing : null;
-            let lockedUsd = dryEntry && dryEntry.usd !== null && dryEntry.usd !== undefined ? Number(dryEntry.usd) : null;
-            if (!lockedPrice && !options.ignoreLegacyRates && event.legacy_event_key) {
-                const lr = dryRunLocks?.get(event.legacy_event_key);
-                if (lr && lr.unit_price) {
-                    lockedPrice = JSON.parse(lr.unit_price) as ApiPricing;
-                    if (lockedUsd === null && lr.usd !== null && lr.usd !== undefined) lockedUsd = Number(lr.usd);
-                }
-            }
-            const { localDate, localHour } = computeRowLocalDateParts(event.timestamp_seconds);
-            const accountEmailLower = event.account_email ? event.account_email.toLowerCase() : '';
-            list.push({
-                event,
-                evEnv,
-                isSynthetic,
-                lockedPrice,
-                lockedUsd,
-                hasRawLock,
-                accountEmailLower,
-                localDate,
-                localHour,
-            });
-        }
-        list.sort((a, b) => a.event.timestamp_seconds - b.event.timestamp_seconds || (a.event.event_key ?? '').localeCompare(b.event.event_key ?? ''));
-        return list;
-    };
-
-    const rowSource = indexedCache ? indexedCache.rows : buildDryRowsIterable();
     const todayStartSeconds = today.getTime() / 1000;
     const sevenStartSeconds = seven.getTime() / 1000;
     const thirtyStartSeconds = thirty.getTime() / 1000;
     const tomorrowStartSeconds = tomorrow.getTime() / 1000;
 
     try {
-        for (const rowItem of rowSource) {
+        for (const rowItem of streamLedgerRows()) {
             const event = rowItem.event;
             if (rowItem.isSynthetic || (!event.source_id && event.db_file && liveFileSet?.has(event.db_file)))
                 continue;
@@ -1406,6 +1930,13 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 indexedCache.rateRevision = rateRevision;
                 indexedCache.unmatchedReceipts = undefined;
                 indexedCache.baseSummaryCache.clear();
+            }
+        }
+        if (!dryRunLocks && selectedAccountId === 'all' && selectedEnvId === 'all' && (!liveFileSet || liveFileSet.size === 0)) {
+            try {
+                db.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('rates_reconciled_rev',?)").run(`${revision}:${rateRevision}`);
+            } catch {
+                // Read-only connection: leave rates_reconciled_rev unset so SQL pushdown stays safely disabled
             }
         }
     }
@@ -1582,12 +2113,80 @@ export function createModelQueryMatcher(rawQuery: string): (candidate: string, c
     };
 }
 
+const PROCESS_CURSOR_HMAC_FALLBACK = randomBytes(32).toString('hex');
+
+type EncodedEventPageCursor = {
+    k: 'idx' | 'rev';
+    ts: number;
+    seq: number;
+    key: string;
+    total: number;
+    f: string;
+    sig: string;
+};
+
+function resolveCursorHmacKey(db: DatabaseSync): string {
+    try {
+        const row = db.prepare("SELECT value FROM ledger_meta WHERE key='ledger_instance_id'").get() as { value?: unknown } | undefined;
+        if (typeof row?.value === 'string' && row.value.length > 0) {
+            return `gb-cursor-v2:${row.value}`;
+        }
+    } catch {
+        // fallback when ledger_meta is absent (e.g., unit-test fixture without worker init)
+    }
+    return `gb-cursor-v2:${PROCESS_CURSOR_HMAC_FALLBACK}`;
+}
+
+function signEventPageCursor(hmacKey: string, payload: Omit<EncodedEventPageCursor, 'sig'>): string {
+    return createHmac('sha256', hmacKey)
+        .update(JSON.stringify([payload.k, payload.ts, payload.seq, payload.key, payload.total, payload.f]))
+        .digest('base64url')
+        .slice(0, 24);
+}
+
+function encodeEventPageCursor(hmacKey: string, payload: Omit<EncodedEventPageCursor, 'sig'>): string {
+    const cursor: EncodedEventPageCursor = {
+        ...payload,
+        sig: signEventPageCursor(hmacKey, payload),
+    };
+    return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+function decodeEventPageCursor(raw: string): EncodedEventPageCursor {
+    try {
+        const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+        if (
+            (parsed?.k === 'idx' || parsed?.k === 'rev') &&
+            typeof parsed.ts === 'number' && Number.isFinite(parsed.ts) &&
+            typeof parsed.seq === 'number' && Number.isSafeInteger(parsed.seq) && parsed.seq >= 0 &&
+            typeof parsed.key === 'string' &&
+            typeof parsed.total === 'number' && Number.isSafeInteger(parsed.total) && parsed.total >= 0 &&
+            typeof parsed.f === 'string' && parsed.f.length > 0 &&
+            typeof parsed.sig === 'string' && parsed.sig.length > 0
+        ) {
+            return {
+                k: parsed.k,
+                ts: parsed.ts,
+                seq: parsed.seq,
+                key: parsed.key,
+                total: parsed.total,
+                f: parsed.f,
+                sig: parsed.sig,
+            };
+        }
+    } catch {
+        // fall through
+    }
+    throw Error(bt('usage.err.snapshot_expired'));
+}
+
 export function ledgerEventPage(db: DatabaseSync, options: {
     snapshot: LedgerSnapshot;
     period: string;
     query: string;
     offset: number;
     limit: number;
+    cursor?: string;
     targetEmail?: string;
     accountId?: string;
     environmentId?: string;
@@ -1624,8 +2223,14 @@ export function ledgerEventPage(db: DatabaseSync, options: {
         start.setDate(start.getDate() - 29);
     const end = new Date(snapshot.generatedAt * 1000);
     end.setHours(24, 0, 0, 0);
+    const decodedCursor = typeof options.cursor === 'string' && options.cursor.trim().length > 0
+        ? decodeEventPageCursor(options.cursor.trim())
+        : null;
     const currentRevision = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
-    const useColumnarIndex = snapshot.revision === currentRevision && ensureEventIndexSynced(db, currentRevision);
+    const canUseColumnarIndex = snapshot.revision === currentRevision && isEventIndexCurrent(db, currentRevision);
+    const useColumnarIndex = decodedCursor
+        ? (decodedCursor.k === 'idx' && canUseColumnarIndex)
+        : canUseColumnarIndex;
 
     const rawQuery = options.query ?? '';
     const { qLower, qCleanNorm, standaloneEffort, explicitEffort } = parseModelQueryEffort(rawQuery);
@@ -1677,9 +2282,53 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             (f): f is string => typeof f === 'string' && f.trim().length > 0
         )
     )];
+    const effectiveTargetEmail =
+        effectiveAccountId !== 'all' && effectiveAccountId !== 'unattributed'
+            ? (options.targetEmail?.trim().toLowerCase() || effectiveAccountId.toLowerCase())
+            : '';
+    const filterDigest = createHash('sha256')
+        .update(JSON.stringify([
+            snapshot.snapshotId ?? '',
+            snapshot.revision,
+            snapshot.rateRevision,
+            snapshot.generatedAt,
+            options.period,
+            options.period === 'custom'
+                ? [effectiveCustomRange?.startSec ?? 0, effectiveCustomRange?.endExclusiveSec ?? 0]
+                : (options.period === 'all' ? null : [start.getTime(), end.getTime()]),
+            rawQuery,
+            effectiveAccountId,
+            effectiveTargetEmail,
+            effectiveEnvId,
+            effectiveLiveFiles,
+        ]))
+        .digest('hex')
+        .slice(0, 24);
+    const cursorHmacKey = resolveCursorHmacKey(db);
+    if (decodedCursor) {
+        if (decodedCursor.f !== filterDigest) {
+            throw Error(bt('usage.err.snapshot_expired'));
+        }
+        const expectedSig = signEventPageCursor(cursorHmacKey, {
+            k: decodedCursor.k,
+            ts: decodedCursor.ts,
+            seq: decodedCursor.seq,
+            key: decodedCursor.key,
+            total: decodedCursor.total,
+            f: decodedCursor.f,
+        });
+        const actualBuf = Buffer.from(decodedCursor.sig, 'utf8');
+        const expectedBuf = Buffer.from(expectedSig, 'utf8');
+        if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
+            throw Error(bt('usage.err.snapshot_expired'));
+        }
+    }
+    const reusableCursorTotal = decodedCursor ? decodedCursor.total : null;
 
     let total: number;
     let rawPageRows: Array<Record<string, unknown>>;
+    let nextCursor: string | null = null;
+    let hasMore = false;
 
     if (useColumnarIndex) {
         const modelClauseParams: Array<string | number> = [];
@@ -1731,16 +2380,46 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             params.push(effectiveEnvId);
         }
         const where = conditions.join(' AND ');
-        total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_index ei WHERE ${where}`).get(...params)?.count ?? 0);
-        rawPageRows = db.prepare(
-            `SELECT e.payload, l.unit_price, l.usd
-             FROM event_index ei
-             JOIN events e ON e.event_key=ei.event_key
-             LEFT JOIN rate_locks l ON l.event_key=ei.event_key
-             WHERE ${where}
-             ORDER BY ei.timestamp DESC, ei.last_seq DESC, ei.event_key DESC
-             LIMIT ? OFFSET ?`
-        ).all(...params, options.limit, options.offset) as Array<Record<string, unknown>>;
+        total = reusableCursorTotal !== null
+            ? reusableCursorTotal
+            : Number(db.prepare(`SELECT COUNT(*) AS count FROM event_index ei WHERE ${where}`).get(...params)?.count ?? 0);
+        if (decodedCursor) {
+            const pageWhere = `${where} AND (ei.timestamp < ? OR (ei.timestamp = ? AND (ei.last_seq < ? OR (ei.last_seq = ? AND ei.event_key < ?))))`;
+            const fetched = db.prepare(
+                `SELECT e.payload, l.unit_price, l.usd, ei.timestamp AS _cur_ts, ei.last_seq AS _cur_seq, ei.event_key AS _cur_key
+                 FROM event_index ei
+                 JOIN events e ON e.event_key=ei.event_key
+                 LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+                 WHERE ${pageWhere}
+                 ORDER BY ei.timestamp DESC, ei.last_seq DESC, ei.event_key DESC
+                 LIMIT ?`
+            ).all(...params, decodedCursor.ts, decodedCursor.ts, decodedCursor.seq, decodedCursor.seq, decodedCursor.key, options.limit + 1) as Array<Record<string, unknown>>;
+            hasMore = fetched.length > options.limit;
+            rawPageRows = hasMore ? fetched.slice(0, options.limit) : fetched;
+        } else {
+            const fetched = db.prepare(
+                `SELECT e.payload, l.unit_price, l.usd, ei.timestamp AS _cur_ts, ei.last_seq AS _cur_seq, ei.event_key AS _cur_key
+                 FROM event_index ei
+                 JOIN events e ON e.event_key=ei.event_key
+                 LEFT JOIN rate_locks l ON l.event_key=ei.event_key
+                 WHERE ${where}
+                 ORDER BY ei.timestamp DESC, ei.last_seq DESC, ei.event_key DESC
+                 LIMIT ? OFFSET ?`
+            ).all(...params, options.limit + 1, options.offset) as Array<Record<string, unknown>>;
+            hasMore = fetched.length > options.limit;
+            rawPageRows = hasMore ? fetched.slice(0, options.limit) : fetched;
+        }
+        if (hasMore && rawPageRows.length > 0) {
+            const last = rawPageRows[rawPageRows.length - 1]!;
+            nextCursor = encodeEventPageCursor(cursorHmacKey, {
+                k: 'idx',
+                ts: Number(last._cur_ts ?? 0),
+                seq: Number(last._cur_seq ?? 0),
+                key: String(last._cur_key ?? ''),
+                total,
+                f: filterDigest,
+            });
+        }
     } else {
         const likeClauses = likePatterns.map(() => "json_extract(r.payload,'$.model') LIKE ? ESCAPE '\\'").join(' OR ');
         let modelClause: string;
@@ -1763,16 +2442,21 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             }
             modelClause = `(${parts.join(' OR ')})`;
         }
+        const hasAliasCreatedSeq = (db.prepare('PRAGMA table_info(event_aliases)').all() as Array<{ name?: unknown }>)
+            .some(col => col.name === 'created_seq');
         const conditions = [
             'r.seq<=?',
             'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
-            'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key)',
+            hasAliasCreatedSeq
+                ? 'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key AND a.created_seq<=?)'
+                : 'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key)',
             "COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN ('recovered_session.db','recovered_enterprise_session.db')",
             modelClause,
         ];
         const params: Array<string | number> = [
             snapshot.revision,
             snapshot.revision,
+            ...(hasAliasCreatedSeq ? [snapshot.revision] : []),
             ...modelClauseParams,
         ];
         if (effectiveLiveFiles.length > 0) {
@@ -1805,8 +2489,44 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             params.push(effectiveEnvId);
         }
         const where = conditions.join(' AND ');
-        total = Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count);
-        rawPageRows = db.prepare(`SELECT r.payload,l.unit_price,l.usd FROM event_revisions r LEFT JOIN rate_locks l ON l.event_key=r.event_key WHERE ${where} ORDER BY r.timestamp DESC,r.seq DESC LIMIT ? OFFSET ?`).all(...params, options.limit, options.offset) as Array<Record<string, unknown>>;
+        total = reusableCursorTotal !== null
+            ? reusableCursorTotal
+            : Number(db.prepare(`SELECT COUNT(*) AS count FROM event_revisions r WHERE ${where}`).get(...params)?.count ?? 0);
+        if (decodedCursor) {
+            const pageWhere = `${where} AND (r.timestamp < ? OR (r.timestamp = ? AND (r.seq < ? OR (r.seq = ? AND r.event_key < ?))))`;
+            const fetched = db.prepare(
+                `SELECT r.payload,l.unit_price,l.usd,r.timestamp AS _cur_ts,r.seq AS _cur_seq,r.event_key AS _cur_key
+                 FROM event_revisions r
+                 LEFT JOIN rate_locks l ON l.event_key=r.event_key
+                 WHERE ${pageWhere}
+                 ORDER BY r.timestamp DESC,r.seq DESC,r.event_key DESC
+                 LIMIT ?`
+            ).all(...params, decodedCursor.ts, decodedCursor.ts, decodedCursor.seq, decodedCursor.seq, decodedCursor.key, options.limit + 1) as Array<Record<string, unknown>>;
+            hasMore = fetched.length > options.limit;
+            rawPageRows = hasMore ? fetched.slice(0, options.limit) : fetched;
+        } else {
+            const fetched = db.prepare(
+                `SELECT r.payload,l.unit_price,l.usd,r.timestamp AS _cur_ts,r.seq AS _cur_seq,r.event_key AS _cur_key
+                 FROM event_revisions r
+                 LEFT JOIN rate_locks l ON l.event_key=r.event_key
+                 WHERE ${where}
+                 ORDER BY r.timestamp DESC,r.seq DESC,r.event_key DESC
+                 LIMIT ? OFFSET ?`
+            ).all(...params, options.limit + 1, options.offset) as Array<Record<string, unknown>>;
+            hasMore = fetched.length > options.limit;
+            rawPageRows = hasMore ? fetched.slice(0, options.limit) : fetched;
+        }
+        if (hasMore && rawPageRows.length > 0) {
+            const last = rawPageRows[rawPageRows.length - 1]!;
+            nextCursor = encodeEventPageCursor(cursorHmacKey, {
+                k: 'rev',
+                ts: Number(last._cur_ts ?? 0),
+                seq: Number(last._cur_seq ?? 0),
+                key: String(last._cur_key ?? ''),
+                total,
+                f: filterDigest,
+            });
+        }
     }
     const selectLegacyLock = db.prepare('SELECT unit_price, usd FROM rate_locks WHERE event_key=?');
     const rows = rawPageRows.map(row => {
@@ -1867,5 +2587,12 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             priced: cost !== null,
         };
     });
-    return { rows, total, offset: options.offset, limit: options.limit };
+    return {
+        rows,
+        total,
+        offset: options.offset,
+        limit: options.limit,
+        next_cursor: nextCursor,
+        has_more: hasMore,
+    };
 }

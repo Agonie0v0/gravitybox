@@ -239,6 +239,22 @@ const EMPTY_CUSTOM_USAGE_PERIOD: TokenUsagePeriod = {
   unpriced_models: 0,
 };
 
+const MAX_PROJECTED_DATABASE_DIAGNOSTICS = 50;
+
+/**
+ * 投影给 IPC/前端的数据库诊断仅保留非健康（state !== 'read'）条目并设上限，
+ * 避免 400+ 健康库条目在多周期响应与 bootstrap 缓存中反复放大载荷。
+ */
+export function projectDatabaseDiagnostics(
+  diagnostics?: TokenUsageSummary['database_diagnostics']
+): NonNullable<TokenUsageSummary['database_diagnostics']> {
+  if (!Array.isArray(diagnostics) || diagnostics.length === 0) return [];
+  const nonHealthy = diagnostics.filter((item) => item && item.state !== 'read');
+  return nonHealthy.length > MAX_PROJECTED_DATABASE_DIAGNOSTICS
+    ? nonHealthy.slice(0, MAX_PROJECTED_DATABASE_DIAGNOSTICS)
+    : nonHealthy;
+}
+
 export function projectSingleUsagePeriod(
   usage: TokenUsageSummary,
   periodInput: unknown,
@@ -317,6 +333,7 @@ export function projectSingleUsagePeriod(
   const environments = environmentsSnapshot?.environments ?? usage.environments;
   const environmentsRevision = environmentsSnapshot?.environmentsRevision ?? usage.environments_revision;
   const focusedEnvironmentId = environmentsSnapshot?.focusedEnvironmentId ?? usage.focused_environment_id;
+  const projectedDiagnostics = projectDatabaseDiagnostics(usage.database_diagnostics);
   const periodSummary = {
     ...usage,
     totalTokens: p.totals.total_tokens,
@@ -358,7 +375,8 @@ export function projectSingleUsagePeriod(
     availability: usage.availability ?? 'complete',
     unknownTimeRecords: usage.unknown_time_records ?? 0,
     unknownTimeTokens: usage.unknown_time_tokens ?? 0,
-    databaseDiagnostics: usage.database_diagnostics ?? [],
+    databaseDiagnostics: projectedDiagnostics,
+    database_diagnostics: projectedDiagnostics,
     selectedAccountId,
     selected_account_id: selectedAccountId,
     availableAccounts,
@@ -370,7 +388,6 @@ export function projectSingleUsagePeriod(
     ...(environmentBreakdown ? { environmentBreakdown, environment_breakdown: environmentBreakdown } : {}),
     remoteSyncRevision,
     remote_sync_revision: remoteSyncRevision,
-    ...(environments !== undefined ? { environments } : {}),
     ...(environmentsRevision !== undefined ? { environmentsRevision } : {}),
     ...(focusedEnvironmentId !== undefined ? { focusedEnvironmentId } : {}),
     offlineSshHosts,
@@ -391,8 +408,10 @@ export function projectSingleUsagePeriod(
     custom_hourly,
     daily_trends,
     today_hourly,
+    ledger_snapshot: _ledgerSnapshot,
+    environments: _summaryEnvironments,
     ...selectedSummary
-  } = periodSummary;
+  } = periodSummary as typeof periodSummary & { ledger_snapshot?: unknown };
   const safeDailyTrends = Array.isArray(daily_trends) ? daily_trends : [];
   const safeTodayHourly = Array.isArray(today_hourly) ? today_hourly : [];
   const days = periodInput === 'today' ? 1 : periodInput === '7d' ? 7 : periodInput === '30d' ? 30 : null;
@@ -815,6 +834,51 @@ function buildProjectedQuotaPayload(
   };
 }
 
+const VOLATILE_QUOTA_SIGNATURE_KEYS = new Set([
+  'resetCountdown',
+  'reset_countdown',
+  'argonWeeklyResetCountdown',
+  'carbonWeeklyResetCountdown',
+]);
+
+function stripVolatileQuotaSignatureFields(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => stripVolatileQuotaSignatureFields(item));
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(src).sort()) {
+    if (VOLATILE_QUOTA_SIGNATURE_KEYS.has(key)) continue;
+    out[key] = stripVolatileQuotaSignatureFields(src[key]);
+  }
+  return out;
+}
+
+function buildStableQuotaSignature(quota: Record<string, unknown> | null): unknown {
+  if (!quota) return null;
+  return stripVolatileQuotaSignatureFields({
+    subscription_tier: quota.subscription_tier ?? null,
+    last_updated: quota.last_updated ?? null,
+    fiveHourRemaining: quota.fiveHourRemaining ?? null,
+    weeklyRemaining: quota.weeklyRemaining ?? null,
+    reset_time: quota.reset_time ?? null,
+    resetTime: quota.resetTime ?? null,
+    staleGroups: quota.staleGroups ?? null,
+    models: quota.models ?? null,
+    familyWindows: quota.familyWindows ?? null,
+    argonStatus: quota.argonStatus ?? null,
+    carbonStatus: quota.carbonStatus ?? null,
+    standaloneModels: quota.standaloneModels ?? null,
+    projectedQuotaGroups: quota.projectedQuotaGroups ?? null,
+    refreshState: quota.refreshState ?? null,
+    quotaWarnings: quota.quotaWarnings ?? null,
+    quotaWarningCodes: quota.quotaWarningCodes ?? null,
+  });
+}
+
 /**
  * 后端统一主机环境注册表（SSOT）：
  * 聚合本机、在线/近期离线 SSH 与历史归档 SSH 节点，保证 status / status.json / dashboard_summary / usage_summary 同源一致。
@@ -1154,9 +1218,17 @@ export class EnvironmentRegistry {
         lastQuotaObservedAt: n.lastQuotaObservedAt,
         lastUsageSyncedAt: n.lastUsageSyncedAt,
         lastError: n.lastError,
-        quotaLastUpdated: (n.quota as Record<string, unknown> | null)?.last_updated ?? null,
-        fiveHour: (n.quota as Record<string, unknown> | null)?.fiveHourRemaining ?? null,
-        weekly: (n.quota as Record<string, unknown> | null)?.weeklyRemaining ?? null,
+        quota: buildStableQuotaSignature(n.quota),
+      })),
+      remoteSessionsPayload.map(({ payload }) => ({
+        remoteKey: payload.remoteKey ?? null,
+        environmentId: payload.environmentId ?? null,
+        targetId: payload.targetId ?? null,
+        state: payload.state ?? null,
+        matchedLocalAccountId: payload.matchedLocalAccountId ?? null,
+        observedAt: payload.observedAt ?? null,
+        disconnectedAt: payload.disconnectedAt ?? null,
+        quota: buildStableQuotaSignature(payload),
       })),
     ]);
     if (signature !== this.lastSignature) {

@@ -198,7 +198,88 @@ export function buildUsageSummaryCsv(params: {
   return `${UTF8_BOM}${lines.join('\r\n')}\r\n`;
 }
 
-export function buildUsageEventsCsv(params: {
+export const USAGE_EVENTS_CSV_BOM = UTF8_BOM;
+
+export const USAGE_EVENTS_CSV_HEADER = [
+  'timestamp',
+  'period',
+  'environment_id',
+  'environment_label',
+  'account_id',
+  'model_id',
+  'model_name',
+  'thinking_effort',
+  'input_tokens',
+  'cache_read_tokens',
+  'cache_write_tokens',
+  'output_tokens',
+  'total_tokens',
+  'output_tok_per_sec',
+  'estimated_usd',
+  'pricing_status',
+  'trajectory_id',
+].join(',');
+
+export function formatUsageEventCsvRow(params: {
+  row: UsageEventRow;
+  period: string;
+  environmentId: string;
+  accountId: string;
+  maskAccountText?: (value: string) => string;
+}): string {
+  const { row, period, environmentId, accountId, maskAccountText } = params;
+  const rec = row as unknown as Record<string, unknown>;
+  let ts = strField(rec, ['timestamp', 'createdAt', 'created_at', 'timeLabel']);
+  if (!ts) {
+    const rawTs = numFieldOpt(rec, ['timestamp', 'timestamp_seconds', 'timestampMs', 'timestamp_ms', 'createdAtMs', 'created_at_ms', 'time']);
+    if (rawTs !== null && rawTs > 0) {
+      const epochMs = rawTs > 1e11 ? rawTs : rawTs * 1000;
+      ts = new Date(epochMs).toISOString();
+    }
+  }
+  const rowEnv = strField(rec, ['environmentId', 'environment_id']) || environmentId;
+  const rowEnvLabel = strField(rec, ['environmentLabel', 'environment_label', 'hostLabel', 'host_label', 'remoteHostLabel', 'remote_host_label']);
+  const rawAcc = strField(rec, ['accountEmail', 'account_email', 'accountId', 'account_id']) || accountId;
+  const safeAcc = maskAccountText ? maskAccountText(rawAcc) : rawAcc;
+  const modelId = strField(rec, ['modelId', 'model_id', 'model', 'rawModel', 'raw_model']);
+  const modelName = strField(rec, ['displayName', 'display_name', 'model']) || modelId;
+  const effort = strField(rec, ['thinkingEffort', 'thinking_effort']);
+  const inputTokens = intField(rec, ['inputTokens', 'input_tokens', 'promptTokens']);
+  const cacheRead = intField(rec, ['cachedTokens', 'cached_tokens', 'cacheReadTokens', 'cache_read_tokens']);
+  const cacheWrite = intField(rec, ['cacheWriteTokens', 'cache_write_tokens']);
+  const outputTokens = intField(rec, ['outputTokens', 'output_tokens', 'candidatesTokens']);
+  const totalTokens = intField(rec, ['totalTokens', 'total_tokens']);
+  const tps = numFieldOpt(rec, ['outputTps', 'output_tps', 'tokensPerSecond', 'tokens_per_second']);
+  const usd = numFieldOpt(rec, ['estimatedUsd', 'estimated_usd', 'costUsd', 'cost_usd']);
+  let pricingStatus = strField(rec, ['pricingStatus', 'pricing_status']);
+  if (!pricingStatus) {
+    if (rec.priced === false) pricingStatus = 'unpriced';
+    else if (rec.priced === true) pricingStatus = 'priced';
+  }
+  const trajectoryId = strField(rec, ['trajectoryId', 'trajectory_id', 'conversationId', 'conversation_id', 'id']);
+
+  return [
+    escapeCsvCell(ts),
+    escapeCsvCell(period),
+    escapeCsvCell(rowEnv),
+    escapeCsvCell(rowEnvLabel),
+    escapeCsvCell(safeAcc),
+    escapeCsvCell(modelId),
+    escapeCsvCell(modelName),
+    escapeCsvCell(effort),
+    escapeCsvCell(inputTokens, true),
+    escapeCsvCell(cacheRead, true),
+    escapeCsvCell(cacheWrite, true),
+    escapeCsvCell(outputTokens, true),
+    escapeCsvCell(totalTokens, true),
+    escapeCsvCell(formatDecimal(tps, 1), true),
+    escapeCsvCell(formatDecimal(usd, 6), true),
+    escapeCsvCell(pricingStatus),
+    escapeCsvCell(trajectoryId),
+  ].join(',');
+}
+
+export function formatUsageEventsCsvChunk(params: {
   rows: UsageEventRow[];
   period: string;
   environmentId: string;
@@ -206,79 +287,21 @@ export function buildUsageEventsCsv(params: {
   maskAccountText?: (value: string) => string;
 }): string {
   const { rows, period, environmentId, accountId, maskAccountText } = params;
-  const header = [
-    'timestamp',
-    'period',
-    'environment_id',
-    'environment_label',
-    'account_id',
-    'model_id',
-    'model_name',
-    'thinking_effort',
-    'input_tokens',
-    'cache_read_tokens',
-    'cache_write_tokens',
-    'output_tokens',
-    'total_tokens',
-    'output_tok_per_sec',
-    'estimated_usd',
-    'pricing_status',
-    'trajectory_id',
-  ].join(',');
-
-  const lines: string[] = [header];
+  if (rows.length === 0) return '';
+  const lines: string[] = [];
   for (const row of rows) {
-    const rec = row as unknown as Record<string, unknown>;
-    let ts = strField(rec, ['timestamp', 'createdAt', 'created_at', 'timeLabel']);
-    if (!ts) {
-      const rawTs = numFieldOpt(rec, ['timestamp', 'timestamp_seconds', 'timestampMs', 'timestamp_ms', 'createdAtMs', 'created_at_ms', 'time']);
-      if (rawTs !== null && rawTs > 0) {
-        const epochMs = rawTs > 1e11 ? rawTs : rawTs * 1000;
-        ts = new Date(epochMs).toISOString();
-      }
-    }
-    const rowEnv = strField(rec, ['environmentId', 'environment_id']) || environmentId;
-    const rowEnvLabel = strField(rec, ['environmentLabel', 'environment_label', 'hostLabel', 'host_label', 'remoteHostLabel', 'remote_host_label']);
-    const rawAcc = strField(rec, ['accountEmail', 'account_email', 'accountId', 'account_id']) || accountId;
-    const safeAcc = maskAccountText ? maskAccountText(rawAcc) : rawAcc;
-    const modelId = strField(rec, ['modelId', 'model_id', 'model', 'rawModel', 'raw_model']);
-    const modelName = strField(rec, ['displayName', 'display_name', 'model']) || modelId;
-    const effort = strField(rec, ['thinkingEffort', 'thinking_effort']);
-    const inputTokens = intField(rec, ['inputTokens', 'input_tokens', 'promptTokens']);
-    const cacheRead = intField(rec, ['cachedTokens', 'cached_tokens', 'cacheReadTokens', 'cache_read_tokens']);
-    const cacheWrite = intField(rec, ['cacheWriteTokens', 'cache_write_tokens']);
-    const outputTokens = intField(rec, ['outputTokens', 'output_tokens', 'candidatesTokens']);
-    const totalTokens = intField(rec, ['totalTokens', 'total_tokens']);
-    const tps = numFieldOpt(rec, ['outputTps', 'output_tps', 'tokensPerSecond', 'tokens_per_second']);
-    const usd = numFieldOpt(rec, ['estimatedUsd', 'estimated_usd', 'costUsd', 'cost_usd']);
-    let pricingStatus = strField(rec, ['pricingStatus', 'pricing_status']);
-    if (!pricingStatus) {
-      if (rec.priced === false) pricingStatus = 'unpriced';
-      else if (rec.priced === true) pricingStatus = 'priced';
-    }
-    const trajectoryId = strField(rec, ['trajectoryId', 'trajectory_id', 'conversationId', 'conversation_id', 'id']);
-
-    lines.push(
-      [
-        escapeCsvCell(ts),
-        escapeCsvCell(period),
-        escapeCsvCell(rowEnv),
-        escapeCsvCell(rowEnvLabel),
-        escapeCsvCell(safeAcc),
-        escapeCsvCell(modelId),
-        escapeCsvCell(modelName),
-        escapeCsvCell(effort),
-        escapeCsvCell(inputTokens, true),
-        escapeCsvCell(cacheRead, true),
-        escapeCsvCell(cacheWrite, true),
-        escapeCsvCell(outputTokens, true),
-        escapeCsvCell(totalTokens, true),
-        escapeCsvCell(formatDecimal(tps, 1), true),
-        escapeCsvCell(formatDecimal(usd, 6), true),
-        escapeCsvCell(pricingStatus),
-        escapeCsvCell(trajectoryId),
-      ].join(','),
-    );
+    lines.push(formatUsageEventCsvRow({ row, period, environmentId, accountId, maskAccountText }));
   }
-  return `${UTF8_BOM}${lines.join('\r\n')}\r\n`;
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+export function buildUsageEventsCsv(params: {
+  rows: UsageEventRow[];
+  period: string;
+  environmentId: string;
+  accountId: string;
+  maskAccountText?: (value: string) => string;
+}): string {
+  const body = formatUsageEventsCsvChunk(params);
+  return `${UTF8_BOM}${USAGE_EVENTS_CSV_HEADER}\r\n${body}`;
 }
