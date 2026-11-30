@@ -62,7 +62,7 @@ Direct `.dmg` / `-setup.exe` / `.zip` downloads, SmartScreen / Gatekeeper notes,
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox v1.3.0** brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
 
 ### Why Zero-Patch?
 
@@ -263,12 +263,17 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 
 ## Architecture & Build
 
+<details>
+<summary>Architecture overview diagram</summary>
+
 ```mermaid
 flowchart LR
   UI["Desktop UI<br/>macOS: Swift 6 / AppKit · Win: Tauri 2 / React"] <-->|"macOS: UDS · Win: SID-Verified Named Pipe"| Core["Core Engine (Node 22 / TypeScript)<br/>4-Phase Switch · SQLite Ledger · Quota Fusion"]
   Core -->|"Loopback CDP (Zero Binary Mod)"| IDE["Official Antigravity Stable<br/>Telemetry HUD · Runtime i18n"]
   Core -->|"Read-Only SQLite + Trash / Recycle Bin"| Local["Local App Data & Credentials<br/>macOS App Support / Keychain · Win %APPDATA% / CredMan"]
 ```
+
+</details>
 
 <details>
 <summary>Building from source &amp; repository layout (macOS / Windows)</summary>
