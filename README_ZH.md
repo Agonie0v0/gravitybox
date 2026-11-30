@@ -66,21 +66,71 @@
 
 ### 为什么选择零侵入方案
 
-| 维度 | 传统做法 | GravityBox |
-| :--- | :--- | :--- |
-| **应用包** | 解包或改写 `app.asar`（官方每次升级即失效或需重签） | **本机回环 CDP 隔离世界** — 官方应用包零修改 |
-| **配额风控** | 云端接口轮询或协议反代存在账号风控隐患 | **仅读本机/SSH 官方 `language_server`** +「仅手动」零后台刷新 |
-| **集成形态** | 汉化补丁、切号器、配额面板、代理脚本与 HUD 分散维护 | **单个原生应用**（macOS Swift 6 / Windows Tauri 2）一站覆盖五大场景 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="13%">维度</th>
+      <th align="left" width="42%">传统做法</th>
+      <th align="left" width="45%">GravityBox</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>应用包</b></td>
+      <td>解包或改写 <code>app.asar</code>（官方每次升级即失效或需重签）</td>
+      <td><b>本机回环 CDP 隔离世界</b> — 官方应用包零修改</td>
+    </tr>
+    <tr>
+      <td><b>配额风控</b></td>
+      <td>云端接口轮询或协议反代存在账号风控隐患</td>
+      <td><b>仅读本机/SSH 官方 <code>language_server</code></b> +「仅手动」零后台刷新</td>
+    </tr>
+    <tr>
+      <td><b>集成形态</b></td>
+      <td>汉化补丁、切号器、配额面板、代理脚本与 HUD 分散维护</td>
+      <td><b>单个原生应用</b>（macOS Swift 6 / Windows Tauri 2）一站覆盖五大场景</td>
+    </tr>
+  </tbody>
+</table>
 
-| 核心功能 | 能为你解决什么 |
-| :--- | :--- |
-| **对话 HUD** | 在每个聊天输入框下方嵌入随浅/深色主题自适应的三联遥测条（兼容 BTW 侧边提问分栏），实时展示轮次耗时、吐字速率（`tok/s`）、Token 总量、KV 缓存命中率、自动压缩次数与上下文水位。 |
-| **零改包汉化** | 运行时零重启切换简体中文与英文界面（内置 `2.23.0`–`2.36.0` 已验证词典，可选纯数据词典热同步），不改写 `app.asar`；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。 |
-| **双周期配额** | 仅从运行中的本机或 SSH 官方 `language_server` 读取配额（无云端轮询），将 **5 小时** 滚动限额、**每周** 限额与独立高阶池拆分展示，支持 **「仅手动」零后台刷新** 与低配额智能推荐。 |
-| **切号与脱敏** | 支持一键保存当前会话、JSON 批量导入导出、同源 `agy` CLI 凭据同步、`⇧⌘M` / `Ctrl+Shift+M` 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。 |
-| **费用与速率** | 只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（`tok/s`）、**「按模型｜按思考档」** 切换联动环图、双端日历自定义区间与请求明细导出（`#35`）。 |
-| **免 TUN 代理** | 支持关闭、跟随系统或手动配置 `http(s)://` 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。 |
-| **SSH 远程** | 经本机 CDP 直接适配 Antigravity `2.33.0+` SSH 远程窗口（不调用外部 `ssh`），提供双语界面、实时 HUD、`本机 / SSH: <host>` 隔离配额及增量合账分析。 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="16%">核心功能</th>
+      <th align="left" width="84%">能为你解决什么</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>对话 HUD</b></td>
+      <td>在每个聊天输入框下方嵌入随浅/深色主题自适应的三联遥测条（兼容 BTW 侧边提问分栏），实时展示轮次耗时、吐字速率（<code>tok/s</code>）、Token 总量、KV 缓存命中率、自动压缩次数与上下文水位。</td>
+    </tr>
+    <tr>
+      <td><b>零改包汉化</b></td>
+      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.36.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
+    </tr>
+    <tr>
+      <td><b>双周期配额</b></td>
+      <td>仅从运行中的本机或 SSH 官方 <code>language_server</code> 读取配额（无云端轮询），将 <b>5 小时</b> 滚动限额、<b>每周</b> 限额与独立高阶池拆分展示，支持 <b>「仅手动」零后台刷新</b> 与低配额智能推荐。</td>
+    </tr>
+    <tr>
+      <td><b>切号与脱敏</b></td>
+      <td>支持一键保存当前会话、JSON 批量导入导出、同源 <code>agy</code> CLI 凭据同步、<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code> 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。</td>
+    </tr>
+    <tr>
+      <td><b>费用与速率</b></td>
+      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、双端日历自定义区间与请求明细导出（<code>#35</code>）。</td>
+    </tr>
+    <tr>
+      <td><b>免 TUN 代理</b></td>
+      <td>支持关闭、跟随系统或手动配置 <code>http(s)://</code> 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。</td>
+    </tr>
+    <tr>
+      <td><b>SSH 远程</b></td>
+      <td>经本机 CDP 直接适配 Antigravity <code>2.33.0+</code> SSH 远程窗口（不调用外部 <code>ssh</code>），提供双语界面、实时 HUD、<code>本机 / SSH: &lt;host&gt;</code> 隔离配额及增量合账分析。</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 
@@ -252,12 +302,32 @@
 
 ## 安全与隐私
 
-| 安全原则 | 工程实现 |
-| :--- | :--- |
-| **零遥测外联** | 无第三方统计、云端配额直连或协议桥接；**更新检查**、**模型定价同步**与**纯数据词典热同步**均默认关闭且严禁下发可执行代码；配额设为「仅手动」时零后台轮询。 |
-| **不改官方包** | 仅通过本机回环（`127.0.0.1`）CDP 隔离世界与只读 SQLite 运行，绝不解包、篡改或重签名 Antigravity。 |
-| **隔离与保护** | 输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；凭据与状态严格隔离于本机（macOS `0600`/钥匙串；Windows 凭据管理器 2560B 守卫与清零、256-bit Token + SID 鉴权 Named Pipe 及严格 CSP）。 |
-| **脱敏与清理** | 一键脱敏界面昵称、邮箱与弹窗提示（`⇧⌘M` / `Ctrl+Shift+M`），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（`IFileOperation`）并支持还原。详见 [`SECURITY.md`](./SECURITY.md)。 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="16%">安全原则</th>
+      <th align="left" width="84%">工程实现</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>零遥测外联</b></td>
+      <td>无第三方统计、云端配额直连或协议桥接；<b>更新检查</b>、<b>模型定价同步</b>与<b>纯数据词典热同步</b>均默认关闭且严禁下发可执行代码；配额设为「仅手动」时零后台轮询。</td>
+    </tr>
+    <tr>
+      <td><b>不改官方包</b></td>
+      <td>仅通过本机回环（<code>127.0.0.1</code>）CDP 隔离世界与只读 SQLite 运行，绝不解包、篡改或重签名 Antigravity。</td>
+    </tr>
+    <tr>
+      <td><b>隔离与保护</b></td>
+      <td>输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；凭据与状态严格隔离于本机（macOS <code>0600</code>/钥匙串；Windows 凭据管理器 2560B 守卫与清零、256-bit Token + SID 鉴权 Named Pipe 及严格 CSP）。</td>
+    </tr>
+    <tr>
+      <td><b>脱敏与清理</b></td>
+      <td>一键脱敏界面昵称、邮箱与弹窗提示（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（<code>IFileOperation</code>）并支持还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 
