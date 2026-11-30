@@ -47,7 +47,7 @@ test('v1.3.1: test/browser.mjs 缺少测试浏览器时提前给出 setup-test-b
   assert.match(browserSrc, /CHROME_BIN/);
 });
 
-test('v1.3.1: macOS 原生 CSV 导出公式注入防护、自定义日期预设与诊断摘要脱敏契约', async () => {
+test('v1.3.1: macOS 原生 CSV 导出公式注入防护与自定义日期预设契约', async () => {
   if (process.platform !== 'darwin') return;
   const swiftSrc = `
 import Foundation
@@ -106,17 +106,7 @@ import Foundation
     assert(csv.contains(",TOTAL,TOTAL,,3,1000,500,100,400,2000,31.2,42.5,0.123456,ready"))
     assert(!csv.contains("alice@example.invalid"), "隐私遮挡开启时 CSV 不得明文包含邮箱")
 
-    // 3. 诊断错误脱敏：邮箱、URL 凭据、macOS/Linux/Windows 用户目录均须剥离
-    let rawErr = "Failed for bob@example.invalid via http://usr:secret@10.0.0.1:8080 at /Users/alice/Library and C:\\\\Users\\\\Bob\\\\AppData"
-    let safe = AboutPage.sanitizeDiagnosticError(rawErr)
-    assert(!safe.contains("bob@example.invalid"))
-    assert(!safe.contains("secret"))
-    assert(!safe.contains("/Users/alice/"))
-    assert(!safe.contains("\\\\Users\\\\Bob\\\\"))
-    assert(safe.contains("/Users/<redacted>/"))
-    assert(safe.contains("\\\\Users\\\\<redacted>\\\\"))
-
-    // 4. 自定义日期快捷预设（固定日期 2026-03-15 验证本月/上月闰平年/近 90 天）
+    // 3. 自定义日期快捷预设（固定日期 2026-03-15 验证本月/上月闰平年/近 90 天）
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = .current
     let refDate = cal.date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 12))!

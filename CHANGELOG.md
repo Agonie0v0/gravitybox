@@ -12,7 +12,6 @@
 - **双端用量分析 CSV 导出与自定义日期快捷预设（macOS / Windows 同步对齐）**：
   - 用量页与请求明细弹窗的「导出…」统一升级为双格式菜单（**导出为 JSON… / 导出为 CSV…**）；CSV 输出带 UTF-8 BOM 与 CRLF 换行（Excel / Numbers 直开不乱码），完整覆盖当前视图模式（按模型折叠或按思考档拆分）、环境/账号筛选、区间加权 `tok/s`、缓存命中率、估算费用与汇总行，内置 RFC 4180 转义、表格公式注入防护（转义 `=+-@\t\r` 前导符）并与账号隐私遮挡保持一致；Windows Tauri 侧新增受 `state_dir` 边界守卫与原子替换保护的 `save_csv_file` 命令（`native/Usage.swift`、`native/UsageLog.swift`、`windows/app/src/lib/csv.ts`、`windows/app/src-tauri/src/commands.rs`）。
   - 自定义日期区间栏新增 **本月 / 上月 / 近 90 天** 快捷预设胶囊（含命中高亮，零后端协议变动，直接复用现有自定义区间查询与 8 组 LRU 缓存）。
-- **关于页一键「复制脱敏诊断摘要」（macOS / Windows 同步对齐）**：纯本地只读汇总版本/编译架构、OS、目标 Antigravity 版本、连接与后端状态、HUD/双语/词典同步模式、代理模式、在线 SSH 数量、配额刷新周期与最近错误摘要，强制剥离邮箱、URL 凭据、本机路径用户名、代理地址与 SSH 主机名，降低 Issue 排查沟通成本（`native/About.swift`、`windows/app/src/lib/diagnostics.ts`、`windows/app/src/pages/AboutPage.tsx`）。
 - **Windows Scoop Bucket 自动同步模板与文档完善**：新增 `tools/scoop/README.md` 与 `tools/scoop/sync-scoop-bucket.yml.example`（对称于 Homebrew Tap 自动同步并严格纳入 `WINDOWS_ONLY_PATHS` 隔离）；在双语 README、`CONTRIBUTING.md` 与 `tools/install-win.ps1` 补齐 Windows 未签名产物 SmartScreen 放行指引以及 Intel (`x86_64`) Mac 源码构建前置浏览器说明。
 
 ### Changed

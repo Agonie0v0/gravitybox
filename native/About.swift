@@ -16,7 +16,6 @@ final class AboutPage: NSObject {
     let autoUpdateSwitch = DesignSwitch()
     let versionSpecLabel = text("", size: 12.5, weight: .medium, color: .labelColor)
     let revealDataBtn = button(L10n.t("about.reveal_data", fallback: "在访达中显示"), target: nil, action: #selector(revealDataFolder))
-    let copyDiagnosticsBtn = button(L10n.t("about.copy_diagnostics", fallback: "复制诊断摘要"), target: nil, action: #selector(copyDiagnosticSummary))
     let githubReleasesBtn = button("GitHub ↗", target: nil, action: #selector(openReleasesPage))
     private let heroActions = horizontal([], spacing: 8)
 
@@ -34,9 +33,6 @@ final class AboutPage: NSObject {
         releaseNotesBtn.target = self
         revealDataBtn.target = self
         revealDataBtn.controlSize = .small
-        copyDiagnosticsBtn.target = self
-        copyDiagnosticsBtn.controlSize = .small
-        copyDiagnosticsBtn.identifier = NSUserInterfaceItemIdentifier("about-copy-diagnostics-btn")
         githubReleasesBtn.target = self
         githubReleasesBtn.controlSize = .small
 
@@ -161,9 +157,7 @@ final class AboutPage: NSObject {
         let specsInner = vertical([
             specRow(icon: "macwindow", tint: .systemIndigo, key: L10n.t("about.target_app", fallback: "目标应用"), right: versionSpecLabel),
             divider(),
-            specRow(icon: "folder", tint: .systemOrange, key: L10n.t("about.data_dir", fallback: "GravityBox 数据目录"), right: dataRight),
-            divider(),
-            specRow(icon: "stethoscope", tint: .systemTeal, key: L10n.t("about.diagnostics", fallback: "诊断摘要"), right: copyDiagnosticsBtn)
+            specRow(icon: "folder", tint: .systemOrange, key: L10n.t("about.data_dir", fallback: "GravityBox 数据目录"), right: dataRight)
         ], spacing: 11)
         for child in specsInner.arrangedSubviews { fillWidth(child, in: specsInner) }
         let specsCard = group([specsInner], inset: 14)
@@ -448,71 +442,6 @@ final class AboutPage: NSObject {
 
     @objc func revealDataFolder() {
         NSWorkspace.shared.activateFileViewerSelecting([app.state])
-    }
-
-    /// 脱敏单行错误摘要：剥离邮箱、URL 凭据与本机路径用户名并截断长度。
-    static func sanitizeDiagnosticError(_ raw: String) -> String {
-        var text = raw.replacingOccurrences(of: "\r\n", with: " ")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return "none" }
-        text = AccountIdentity.maskEmailsInText(text, knownEmails: [], masked: true)
-        let patterns: [(String, String)] = [
-            ("([a-zA-Z][a-zA-Z0-9+.-]*://)[^\\s/@]+@", "$1***@"),
-            ("(/Users/)[^/\\s]+", "$1<redacted>"),
-            ("(/home/)[^/\\s]+", "$1<redacted>"),
-            ("([A-Za-z]:\\\\Users\\\\)[^\\\\\\s]+", "$1<redacted>")
-        ]
-        for (pattern, replacement) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(text.startIndex..<text.endIndex, in: text)
-                text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
-            }
-        }
-        if text.count > 160 {
-            text = String(text.prefix(157)) + "..."
-        }
-        return text
-    }
-
-    /// 构造严格脱敏的只读诊断摘要（不含账号邮箱/昵称、绝对路径、代理地址、SSH 主机名或任何凭据）。
-    func buildDiagnosticSummary() -> String {
-        let ver = app.updateManager.currentVersion
-        let buildDisplay = resolvedBuildSummary()
-        let buildPart = buildDisplay.isEmpty ? "v\(ver)" : "Build \(buildDisplay)"
-        let antigravityPart = resolvedAntigravityDisplay()
-        let osVer = ProcessInfo.processInfo.operatingSystemVersion
-        let osStr = osVer.patchVersion > 0
-            ? "macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
-            : "macOS \(osVer.majorVersion).\(osVer.minorVersion)"
-        let st = app.statusValue
-        let cfg = app.configuration.value
-        let hudState = (st.hudEnabled ?? cfg.hudEnabled) ? "on" : "off"
-        let i18nState = (st.translationEnabled ?? (st.mode != "paused")) ? "on" : "off"
-        let dictVer = !st.baseVersion.isEmpty ? st.baseVersion : (!st.dictionaryVersion.isEmpty ? st.dictionaryVersion : "unknown")
-        let dictSync = cfg.autoDictionarySyncEnabled ? "auto" : "builtin-only"
-        let proxyMode = cfg.antigravityProxyMode.isEmpty ? "off" : cfg.antigravityProxyMode
-        let refreshLabel = cfg.quotaRefreshMinutes == 0 ? "manual" : "\(cfg.quotaRefreshMinutes)m"
-        let rawErr = !st.connectionError.isEmpty ? st.connectionError : st.dictionaryError
-        let errSummary = Self.sanitizeDiagnosticError(rawErr)
-
-        return [
-            "GravityBox Diagnostics (Redacted)",
-            "- App: GravityBox v\(ver) (\(buildPart)) [macOS \(Self.buildArchLabel)]",
-            "- OS: \(osStr)",
-            "- Target: \(antigravityPart)",
-            "- Connection: \(st.mode) | Backend: \(app.reachable ? "reachable" : "offline") | Windows: \(st.windows)",
-            "- Features: HUD=\(hudState) | i18n=\(i18nState) (\(st.locale)) | Dict=\(dictVer) (\(dictSync))",
-            "- Network: Proxy=\(proxyMode) | SSH Hosts=\(st.activeSshHosts.count) | QuotaRefresh=\(refreshLabel)",
-            "- Last Error: \(errSummary)"
-        ].joined(separator: "\n")
-    }
-
-    @objc func copyDiagnosticSummary() {
-        let summary = buildDiagnosticSummary()
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(summary, forType: .string)
-        app.showMessage(L10n.t("about.diagnostics.copied", fallback: "已复制脱敏诊断摘要"))
     }
 
     @objc func openReleasesPage() {
