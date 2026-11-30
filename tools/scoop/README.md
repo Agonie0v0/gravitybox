@@ -1,0 +1,27 @@
+# GravityBox Windows Scoop Bucket 分发说明
+
+本目录维护 Windows x64 便携版的 Scoop Manifest 模板与自动同步工作流示例（严格隔离于 macOS `sourceDigest` 之外）。
+
+## 1. 本地生成与校验 Manifest
+
+在已构建 `成品/GravityBox-<ver>-win-x64.zip.sha256` 后，可直接渲染并校验：
+
+```bash
+node tools/update-scoop-manifest.mjs \
+  --version 1.3.1 \
+  --sidecar 成品/GravityBox-1.3.1-win-x64.zip.sha256 \
+  --out build/scoop/gravitybox.json
+
+node tools/update-scoop-manifest.mjs \
+  --version 1.3.1 \
+  --sidecar 成品/GravityBox-1.3.1-win-x64.zip.sha256 \
+  --out build/scoop/gravitybox.json \
+  --check
+```
+
+## 2. 启用发布后自动同步至 Scoop Bucket
+
+1. 创建公开仓库 `Enzoo404/scoop-bucket`（包含 `bucket/` 目录）。
+2. 在主仓库配置最小权限 Fine-grained PAT Secret：`SCOOP_BUCKET_TOKEN`（仅授予 `Enzoo404/scoop-bucket` 的 `Contents: Read and write`）。
+3. 将 [sync-scoop-bucket.yml.example](./sync-scoop-bucket.yml.example) 复制至 `.github/workflows/sync-scoop-bucket.yml` 并合入 `main`。
+4. 后续正式 Release 公开且附挂 `GravityBox-<ver>-win-x64.zip.sha256` 时，将自动校验并更新 `bucket/gravitybox.json`。

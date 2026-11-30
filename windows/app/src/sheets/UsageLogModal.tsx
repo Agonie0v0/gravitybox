@@ -14,7 +14,8 @@ import {
   maskEmail,
   thinkingEffortDisplayLabel,
 } from '../lib/format';
-import { backendRequest, pickSaveJsonPath, saveJsonFile } from '../lib/tauri';
+import { buildUsageEventsCsv } from '../lib/csv';
+import { backendRequest, pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
 import { cleanSshHostLabel, normalizeSshEnvironment } from '../lib/ssh';
 import type {
   AvailableAccountUsageOption,
@@ -98,11 +99,31 @@ export function UsageLogModal({
   const [scope, setScope] = useState('');
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [error, setError] = useState('');
   const [pageInput, setPageInput] = useState('1');
   const snapshotIdRef = useRef<string | null>(null);
   const debounceRef = useRef<number | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
   const reqSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [exportMenuOpen]);
   const openRef = useRef<boolean>(open);
   openRef.current = open;
 
@@ -353,17 +374,18 @@ export function UsageLogModal({
     });
   };
 
-  const handleExport = async () => {
+  const handleExport = async (format: 'json' | 'csv') => {
+    setExportMenuOpen(false);
     if (exporting) return;
     const chosenPeriod = activeRequestPeriod;
     const periodSlug =
       chosenPeriod === 'custom' && customRange?.startDate && customRange?.endDate
         ? `custom-${customRange.startDate}-to-${customRange.endDate}`
         : chosenPeriod;
-    const targetPath = await pickSaveJsonPath(
-      t('usage_log.title'),
-      t('usage_log.export.filename', { period: periodSlug }),
-    );
+    const targetPath =
+      format === 'csv'
+        ? await pickSaveCsvPath(t('usage_log.title'), t('usage_log.export.csv_filename', { period: periodSlug }))
+        : await pickSaveJsonPath(t('usage_log.title'), t('usage_log.export.filename', { period: periodSlug }));
     if (!targetPath) return;
     setExporting(true);
     try {
@@ -429,18 +451,29 @@ export function UsageLogModal({
         if (collected.length >= expectedTotal || batch.length < EXPORT_PAGE_SIZE) break;
       }
 
-      await saveJsonFile(targetPath, {
-        period: chosenPeriod,
-        ...(chosenPeriod === 'custom' && customRange
-          ? { startDate: customRange.startDate, endDate: customRange.endDate }
-          : {}),
-        environmentId,
-        accountId,
-        query,
-        scope: exportScope,
-        total: collected.length,
-        rows: collected,
-      });
+      if (format === 'csv') {
+        const csv = buildUsageEventsCsv({
+          rows: collected,
+          period: chosenPeriod,
+          environmentId,
+          accountId,
+          maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
+        });
+        await saveCsvFile(targetPath, csv);
+      } else {
+        await saveJsonFile(targetPath, {
+          period: chosenPeriod,
+          ...(chosenPeriod === 'custom' && customRange
+            ? { startDate: customRange.startDate, endDate: customRange.endDate }
+            : {}),
+          environmentId,
+          accountId,
+          query,
+          scope: exportScope,
+          total: collected.length,
+          rows: collected,
+        });
+      }
       showToast(t('usage_log.export.saved', { count: formatInteger(collected.length, locale), scope: exportScope }));
     } catch (err) {
       showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
@@ -487,15 +520,58 @@ export function UsageLogModal({
               <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
               <span>{t('common.refresh')}</span>
             </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || rows.length === 0}
-              onClick={handleExport}
-            >
-              <Download size={12} />
-              <span>{exporting ? t('usage_log.loading') : t('usage.export_btn')}</span>
-            </button>
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={loading || exporting || rows.length === 0}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+              >
+                <Download size={12} />
+                <span>{exporting ? t('usage_log.loading') : t('usage.export_btn')}</span>
+              </button>
+              {exportMenuOpen && !loading && !exporting && rows.length > 0 && (
+                <div
+                  role="menu"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 4px)',
+                    minWidth: 148,
+                    padding: 4,
+                    borderRadius: 10,
+                    background: 'var(--card-elevated, var(--surface))',
+                    border: '1px solid var(--border)',
+                    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.18)',
+                    zIndex: 40,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-btn gb-btn-ghost gb-btn-sm"
+                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    onClick={() => void handleExport('json')}
+                  >
+                    {t('usage.export.json')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-btn gb-btn-ghost gb-btn-sm"
+                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    onClick={() => void handleExport('csv')}
+                  >
+                    {t('usage.export.csv')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

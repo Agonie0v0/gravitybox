@@ -1,7 +1,8 @@
-import { Box, CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck } from 'lucide-react';
+import { Box, CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck, Stethoscope } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
+import { buildDiagnosticSummary } from '../lib/diagnostics';
 import { openExternalUrl, openFolder } from '../lib/tauri';
 
 const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
@@ -15,25 +16,40 @@ export function AboutPage() {
     appInfo,
     reachable,
     status,
+    sshEnvironments,
     updateCheck,
     checkForUpdates,
     maskText,
     showToast,
   } = useApp();
 
-  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.0');
+  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.1');
   const agVersion = appInfo?.antigravity?.version || (status.appVersion && status.appVersion !== 'fixture' ? status.appVersion : '');
   const targetAppDisplay = agVersion ? `Antigravity ${agVersion}` : t('about.antigravity_stable');
   const stateDir = appInfo?.stateDir ?? '';
   const checkingUpdate = updateCheck.status === 'checking';
 
-  const copyText = async (text: string) => {
+  const copyText = async (text: string, customToast?: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      showToast(locale === 'en' ? 'Copied to clipboard' : '已复制到剪贴板');
+      showToast(customToast ?? (locale === 'en' ? 'Copied to clipboard' : '已复制到剪贴板'));
     } catch {
       // Ignore clipboard error
     }
+  };
+
+  const handleCopyDiagnostics = () => {
+    const summary = buildDiagnosticSummary({
+      version,
+      targetAppDisplay,
+      appInfo,
+      status,
+      config,
+      reachable,
+      locale,
+      sshHostCount: sshEnvironments.length,
+    });
+    void copyText(summary, t('about.diagnostics.copied'));
   };
 
   const handleOpenReleaseUrl = (url?: string | null) => {
@@ -241,6 +257,28 @@ export function AboutPage() {
                 {t('about.reveal_data')}
               </button>
             </div>
+          </div>
+
+          <div className="gb-divider" />
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+              <div
+                className="gb-icon-badge"
+                style={{ background: 'rgba(20, 184, 166, 0.13)', border: '0.5px solid rgba(20, 184, 166, 0.28)', color: '#14b8a6' }}
+              >
+                <Stethoscope size={14} />
+              </div>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>{t('about.diagnostics')}</span>
+            </div>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              onClick={handleCopyDiagnostics}
+            >
+              <Copy size={12} />
+              <span>{t('about.copy_diagnostics')}</span>
+            </button>
           </div>
         </div>
       </div>

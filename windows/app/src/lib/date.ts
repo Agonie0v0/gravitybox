@@ -89,6 +89,27 @@ export function startOfMonthLocal(year: number, monthIndex0: number): Date {
   return new Date(year, monthIndex0, 1, 12, 0, 0, 0);
 }
 
+export type CustomDatePreset = 'this_month' | 'last_month' | 'last_90d';
+
+export function getCustomDatePresetRange(
+  preset: CustomDatePreset,
+  reference: Date = new Date(),
+): { start: string; end: string } {
+  const today = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate(), 12, 0, 0, 0);
+  if (preset === 'this_month') {
+    const firstOfMonth = new Date(today.getFullYear(), today.getMonth(), 1, 12, 0, 0, 0);
+    return { start: formatIsoDay(firstOfMonth), end: formatIsoDay(today) };
+  }
+  if (preset === 'last_month') {
+    const firstOfCurrent = new Date(today.getFullYear(), today.getMonth(), 1, 12, 0, 0, 0);
+    const lastOfPrev = new Date(firstOfCurrent.getFullYear(), firstOfCurrent.getMonth(), 0, 12, 0, 0, 0);
+    const firstOfPrev = new Date(lastOfPrev.getFullYear(), lastOfPrev.getMonth(), 1, 12, 0, 0, 0);
+    return { start: formatIsoDay(firstOfPrev), end: formatIsoDay(lastOfPrev) };
+  }
+  const start90 = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 89, 12, 0, 0, 0);
+  return { start: formatIsoDay(start90), end: formatIsoDay(today) };
+}
+
 export function buildMonthGrid(
   year: number,
   monthIndex0: number,

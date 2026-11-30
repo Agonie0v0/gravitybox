@@ -5,7 +5,8 @@ import { DonutChart, getDonutPalette, type DonutSlice } from '../components/Donu
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { useApp } from '../context/AppContext';
-import { countInclusiveDays } from '../lib/date';
+import { countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
+import { buildUsageSummaryCsv } from '../lib/csv';
 import {
   bucketDailyTrends,
   defaultCustomDateRange,
@@ -28,7 +29,7 @@ import {
   normalizeSshEnvironment,
   sshStateSortOrder,
 } from '../lib/ssh';
-import { pickSaveJsonPath, saveJsonFile } from '../lib/tauri';
+import { pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
 import type {
   AvailableAccountUsageOption,
   UsagePeriodKey,
@@ -88,9 +89,29 @@ export function UsagePage() {
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
   const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
   const fetchSeqRef = useRef(0);
   const stickyHeaderRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     const scroller = stickyHeaderRef.current?.closest('.gb-page-scroll') as HTMLElement | null;
@@ -501,25 +522,50 @@ export function UsagePage() {
     !isCustomInvalid &&
     (!isScoped || scopedQueryKey === currentQueryKey);
 
-  const handleExport = async () => {
+  const handleExport = async (format: 'json' | 'csv') => {
+    setExportMenuOpen(false);
     if (!canExport || !report) return;
     const periodSlug =
       period === 'custom' && customStartDate && customEndDate
         ? `custom-${customStartDate}-to-${customEndDate}`
         : period;
-    const defaultName = t('usage.models.export_filename', { period: periodSlug });
-    const path = await pickSaveJsonPath(t('usage.title'), defaultName);
-    if (!path) return;
     try {
-      const payload =
-        period === 'custom' && !report.customRange && !report.custom_range
-          ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
-          : report;
-      await saveJsonFile(path, payload);
+      if (format === 'csv') {
+        const defaultName = t('usage.models.export_csv_filename', { period: periodSlug });
+        const path = await pickSaveCsvPath(t('usage.title'), defaultName);
+        if (!path) return;
+        const csv = buildUsageSummaryCsv({
+          report,
+          period,
+          startDate: period === 'custom' ? customStartDate : '',
+          endDate: period === 'custom' ? customEndDate : '',
+          environmentId,
+          accountId,
+          effortSplit: showEffortSplit,
+          maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
+        });
+        await saveCsvFile(path, csv);
+      } else {
+        const defaultName = t('usage.models.export_filename', { period: periodSlug });
+        const path = await pickSaveJsonPath(t('usage.title'), defaultName);
+        if (!path) return;
+        const payload =
+          period === 'custom' && !report.customRange && !report.custom_range
+            ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
+            : report;
+        await saveJsonFile(path, payload);
+      }
       showToast(t('usage_log.export.done'));
     } catch (err) {
       showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
     }
+  };
+
+  const applyCustomDatePreset = (preset: CustomDatePreset) => {
+    const range = getCustomDatePresetRange(preset);
+    setOpenDatePicker(null);
+    setCustomStartDate(range.start);
+    setCustomEndDate(range.end);
   };
 
   const cacheWritePart =
@@ -579,15 +625,58 @@ export function UsagePage() {
               <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
               <span>{t('common.refresh')}</span>
             </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!canExport}
-              onClick={handleExport}
-            >
-              <Download size={12} />
-              <span>{t('usage.export_btn')}</span>
-            </button>
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={!canExport}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+              >
+                <Download size={12} />
+                <span>{t('usage.export_btn')}</span>
+              </button>
+              {exportMenuOpen && canExport && (
+                <div
+                  role="menu"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    top: 'calc(100% + 4px)',
+                    minWidth: 148,
+                    padding: 4,
+                    borderRadius: 10,
+                    background: 'var(--card-elevated, var(--surface))',
+                    border: '1px solid var(--border)',
+                    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.18)',
+                    zIndex: 40,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-btn gb-btn-ghost gb-btn-sm"
+                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    onClick={() => void handleExport('json')}
+                  >
+                    {t('usage.export.json')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-btn gb-btn-ghost gb-btn-sm"
+                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    onClick={() => void handleExport('csv')}
+                  >
+                    {t('usage.export.csv')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -791,6 +880,35 @@ export function UsagePage() {
                 : t('usage.custom.invalid_range')}
             </span>
           )}
+          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
+            {(
+              [
+                ['this_month', 'usage.custom.preset.this_month'],
+                ['last_month', 'usage.custom.preset.last_month'],
+                ['last_90d', 'usage.custom.preset.last_90d'],
+              ] as const
+            ).map(([presetKey, labelKey]) => {
+              const range = getCustomDatePresetRange(presetKey);
+              const active = customStartDate === range.start && customEndDate === range.end;
+              return (
+                <button
+                  key={presetKey}
+                  type="button"
+                  className="gb-btn gb-btn-ghost gb-btn-sm"
+                  style={{
+                    height: 22,
+                    padding: '0 8px',
+                    fontSize: 11,
+                    fontWeight: active ? 600 : 500,
+                    color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                  }}
+                  onClick={() => applyCustomDatePreset(presetKey)}
+                >
+                  {t(labelKey)}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
 

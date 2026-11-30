@@ -107,6 +107,7 @@ try {
   }
 
   Write-Host "SHA-256 校验通过 ($($actualHash.Substring(0, 12))...)，正在启动安装器..."
+  Write-Host "提示：开源版安装包未做商业代码签名，如首次弹出 Windows Defender SmartScreen（Windows 已保护你的电脑），点击「更多信息 -> 仍要运行」即可。"
   if ($Silent) {
     $proc = Start-Process -FilePath $exePath -ArgumentList @('/S') -Wait -PassThru
   } else {

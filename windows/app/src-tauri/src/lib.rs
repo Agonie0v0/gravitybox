@@ -305,6 +305,7 @@ pub fn run() {
             commands::sync_tray_language,
             commands::set_window_dark_mode,
             commands::save_json_file,
+            commands::save_csv_file,
             commands::quit_app,
         ])
         .build(tauri::generate_context!())

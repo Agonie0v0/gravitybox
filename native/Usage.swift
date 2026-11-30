@@ -487,11 +487,14 @@ final class UsagePage: NSObject {
     let endDatePicker = DesignDatePicker()
     let customDateSummaryBadge = pillBadge("", color: Design.blue)
     let customDateErrorLabel = text("", size: 11, color: accessibleWarningColor(), wrap: false)
+    let presetThisMonthButton = DesignButton(title: L10n.t("usage.custom.preset.this_month"), target: nil, action: #selector(applyCustomDatePreset(_:)))
+    let presetLastMonthButton = DesignButton(title: L10n.t("usage.custom.preset.last_month"), target: nil, action: #selector(applyCustomDatePreset(_:)))
+    let presetLast90dButton = DesignButton(title: L10n.t("usage.custom.preset.last_90d"), target: nil, action: #selector(applyCustomDatePreset(_:)))
     let historicalEnvNoticeBox = DesignCardBox()
     let historicalEnvNoticeLabel = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
     let historicalEnvBadge = pillBadge(L10n.t("usage.env.historical_badge", fallback: "历史已归档"), color: Design.blue)
     let refreshButton: InlineRefreshButton
-    let exportButton = DesignButton(title: L10n.t("usage.export_btn"), target: nil, action: #selector(exportUsage))
+    let exportButton = DesignButton(title: L10n.t("usage.export_btn"), target: nil, action: #selector(showExportMenu))
 
     // 顶部 4 张 KPI 指标卡
     let totalTokensMetric = metricValue()
@@ -693,15 +696,44 @@ final class UsagePage: NSObject {
         customDateErrorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         customDateErrorLabel.isHidden = true
 
-        let customDateInner = horizontal(
+        let presetButtons: [(DesignButton, Int, String)] = [
+            (presetThisMonthButton, 0, "usage-preset-this-month"),
+            (presetLastMonthButton, 1, "usage-preset-last-month"),
+            (presetLast90dButton, 2, "usage-preset-last-90d")
+        ]
+        for (btn, tag, id) in presetButtons {
+            btn.tag = tag
+            btn.identifier = NSUserInterfaceItemIdentifier(id)
+            btn.bezelStyle = .rounded
+            btn.isBordered = false
+            btn.isQuietAccessory = true
+            btn.controlSize = .small
+            btn.font = .systemFont(ofSize: 11, weight: .medium)
+            btn.contentTintColor = Design.secondary
+            btn.toolTip = nil
+            btn.setContentHuggingPriority(.required, for: .horizontal)
+            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        let presetRow = horizontal([presetThisMonthButton, presetLastMonthButton, presetLast90dButton, flexibleSpace()], spacing: 4)
+        presetRow.alignment = .centerY
+        presetRow.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        presetRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let customDatePrimaryRow = horizontal(
             [startDateLabel, startDatePicker, customRangeArrowView, endDateLabel, endDatePicker, customDateSummaryBadge, customDateErrorLabel, flexibleSpace()],
             spacing: 7
         )
-        customDateInner.setCustomSpacing(10, after: startDatePicker)
-        customDateInner.setCustomSpacing(10, after: customRangeArrowView)
-        customDateInner.setCustomSpacing(10, after: endDatePicker)
-        customDateInner.alignment = .centerY
+        customDatePrimaryRow.setCustomSpacing(10, after: startDatePicker)
+        customDatePrimaryRow.setCustomSpacing(10, after: customRangeArrowView)
+        customDatePrimaryRow.setCustomSpacing(10, after: endDatePicker)
+        customDatePrimaryRow.alignment = .centerY
+        customDatePrimaryRow.detachesHiddenViews = true
+
+        let customDateInner = vertical([customDatePrimaryRow, presetRow], spacing: 6)
+        customDateInner.alignment = .leading
         customDateInner.detachesHiddenViews = true
+        fillWidth(customDatePrimaryRow, in: customDateInner)
+        fillWidth(presetRow, in: customDateInner)
         customDateRow.boxType = .custom
         customDateRow.cornerRadius = 10
         customDateRow.borderWidth = 0.5
@@ -1367,6 +1399,68 @@ final class UsagePage: NSObject {
             customDateSummaryBadge.title = ""
             customDateSummaryBadge.isHidden = true
         }
+        syncCustomDatePresetHighlight()
+    }
+
+    enum CustomDatePreset: Int, CaseIterable {
+        case thisMonth = 0
+        case lastMonth = 1
+        case last90Days = 2
+    }
+
+    static func presetDateRange(_ preset: CustomDatePreset, now: Date = Date()) -> (start: String, end: String) {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let today = cal.startOfDay(for: now)
+        switch preset {
+        case .thisMonth:
+            let comps = cal.dateComponents([.year, .month], from: today)
+            let firstOfMonth = cal.date(from: comps) ?? today
+            return (isoDayString(from: firstOfMonth), isoDayString(from: today))
+        case .lastMonth:
+            let comps = cal.dateComponents([.year, .month], from: today)
+            let firstOfCurrent = cal.date(from: comps) ?? today
+            let lastOfPrev = cal.date(byAdding: .day, value: -1, to: firstOfCurrent) ?? today
+            let prevComps = cal.dateComponents([.year, .month], from: lastOfPrev)
+            let firstOfPrev = cal.date(from: prevComps) ?? lastOfPrev
+            return (isoDayString(from: firstOfPrev), isoDayString(from: lastOfPrev))
+        case .last90Days:
+            let start = cal.date(byAdding: .day, value: -89, to: today) ?? today
+            return (isoDayString(from: start), isoDayString(from: today))
+        }
+    }
+
+    private func syncCustomDatePresetHighlight() {
+        let pairs: [(DesignButton, CustomDatePreset)] = [
+            (presetThisMonthButton, .thisMonth),
+            (presetLastMonthButton, .lastMonth),
+            (presetLast90dButton, .last90Days)
+        ]
+        for (btn, preset) in pairs {
+            let range = Self.presetDateRange(preset)
+            let active = (customStartDate == range.start && customEndDate == range.end)
+            btn.contentTintColor = active ? Design.blue : Design.secondary
+            btn.font = .systemFont(ofSize: 11, weight: active ? .semibold : .medium)
+            btn.needsDisplay = true
+        }
+    }
+
+    @objc func applyCustomDatePreset(_ sender: NSButton) {
+        guard let preset = CustomDatePreset(rawValue: sender.tag) else { return }
+        let range = Self.presetDateRange(preset)
+        customStartDate = range.start
+        customEndDate = range.end
+        startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
+        endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
+        startDatePicker.dismissPopover()
+        endDatePicker.dismissPopover()
+        app.usageCustomStartDate = customStartDate
+        app.usageCustomEndDate = customEndDate
+        syncCustomDateRangeError()
+        guard periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))] == "custom" else { return }
+        lastFallbackRefetchKey = ""
+        renderedSnapshotKey = ""
+        scheduleFilterFetch()
     }
 
     private func syncCustomDateControls() {
@@ -2321,7 +2415,31 @@ final class UsagePage: NSObject {
         )
         logController = controller; controller.show(in: window) { [weak self] in self?.logController = nil }
     }
+    @objc func showExportMenu() {
+        guard !loading, exportButton.isEnabled else { return }
+        let menu = NSMenu()
+        let jsonItem = NSMenuItem(title: L10n.t("usage.export.json"), action: #selector(exportUsageAsJSON), keyEquivalent: "")
+        jsonItem.target = self
+        menu.addItem(jsonItem)
+        let csvItem = NSMenuItem(title: L10n.t("usage.export.csv"), action: #selector(exportUsageAsCSV), keyEquivalent: "")
+        csvItem.target = self
+        menu.addItem(csvItem)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: exportButton.bounds.height + 4), in: exportButton)
+    }
+
     @objc func exportUsage() {
+        performExportUsage(format: .json)
+    }
+
+    @objc func exportUsageAsJSON() {
+        performExportUsage(format: .json)
+    }
+
+    @objc func exportUsageAsCSV() {
+        performExportUsage(format: .csv)
+    }
+
+    func performExportUsage(format: UsageExportFormat) {
         let selected = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
         let identity = UsageQueryIdentity(
             period: selected,
@@ -2346,7 +2464,22 @@ final class UsagePage: NSObject {
         let exportPeriodSlug = (selected == "custom" && !customStartDate.isEmpty && !customEndDate.isEmpty)
             ? "custom-\(customStartDate)-to-\(customEndDate)"
             : selected
-        saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
+        switch format {
+        case .json:
+            saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
+        case .csv:
+            let csv = UsageCsvExporter.buildUsageSummaryCsv(
+                report: snapshot,
+                period: selected,
+                startDate: selected == "custom" ? customStartDate : "",
+                endDate: selected == "custom" ? customEndDate : "",
+                environmentId: selectedEnvironmentId,
+                accountId: selectedAccountId,
+                effortSplit: isEffortSplitMode,
+                maskPrivacy: AccountIdentity.isPrivacyMaskEnabled
+            )
+            saveUsageCSV(csv, name: L10n.t("usage.models.export_csv_filename", ["period": exportPeriodSlug]), window: window, app: app)
+        }
     }
 
 }

@@ -169,6 +169,10 @@ export interface LiveStatus {
   accountsRevision?: string;
   pricingRevision?: string | number;
   runningTasks?: number;
+  windows?: number;
+  connectionError?: string;
+  dictionaryVersion?: string;
+  dictionaryBaseVersion?: string;
   dictionaryError?: string;
   partial?: boolean;
   remoteSessions?: EnvironmentNode[];

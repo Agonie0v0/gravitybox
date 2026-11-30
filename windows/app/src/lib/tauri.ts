@@ -202,6 +202,11 @@ export async function saveJsonFile(path: string, content: unknown): Promise<void
   await invoke('save_json_file', { path, content });
 }
 
+export async function saveCsvFile(path: string, content: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('save_csv_file', { path, content });
+}
+
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('quit_app');
@@ -225,6 +230,16 @@ export async function pickSaveJsonPath(title: string, defaultPath: string): Prom
     title,
     defaultPath,
     filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  return result ?? null;
+}
+
+export async function pickSaveCsvPath(title: string, defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const result = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
   });
   return result ?? null;
 }

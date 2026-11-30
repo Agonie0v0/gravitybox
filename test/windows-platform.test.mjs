@@ -1746,17 +1746,32 @@ test('Windows 便捷安装脚本与 Scoop manifest 契约及 macOS sourceDigest 
   for (const rel of [
     'tools/install-win.ps1',
     'tools/scoop/gravitybox.json.tmpl',
+    'tools/scoop/README.md',
+    'tools/scoop/sync-scoop-bucket.yml.example',
     'tools/update-scoop-manifest.mjs',
+    '.github/workflows/sync-scoop-bucket.yml',
   ]) {
     assert.equal(includeSourceDigestPath(rel), false, `${rel} 必须排除在 macOS sourceDigest 之外`);
   }
 
-  // 2. PowerShell 安全安装脚本必须强制 TLS 1.2、官方来源校验、SHA-256 校验与失败删包
+  // 2. PowerShell 安全安装脚本必须强制 TLS 1.2、官方来源校验、SHA-256 校验、失败删包与 SmartScreen 提醒
   const ps1 = await readFile(new URL('../tools/install-win.ps1', import.meta.url), 'utf8');
   assert.match(ps1, /SecurityProtocolType\]::Tls12/);
   assert.match(ps1, /https:\/\/github\.com\/\$repo\/releases\/download\//);
   assert.match(ps1, /Get-FileHash\s+-Path\s+\$exePath\s+-Algorithm\s+SHA256/);
   assert.match(ps1, /Remove-Item\s+-Path\s+\$exePath\s+-Force/);
+  assert.match(ps1, /SmartScreen/);
+
+  // 2b. Scoop 自动同步工作流模板与 Windows CSV / 诊断模块契约校验
+  const scoopSyncExample = await readFile(new URL('../tools/scoop/sync-scoop-bucket.yml.example', import.meta.url), 'utf8');
+  assert.match(scoopSyncExample, /SCOOP_BUCKET_TOKEN/);
+  assert.match(scoopSyncExample, /update-scoop-manifest\.mjs/);
+  const winCsvSrc = await readFile(new URL('../windows/app/src/lib/csv.ts', import.meta.url), 'utf8');
+  assert.match(winCsvSrc, /UTF8_BOM = '\\uFEFF'/);
+  assert.match(winCsvSrc, /FORMULA_PREFIX_RE/);
+  const winDiagSrc = await readFile(new URL('../windows/app/src/lib/diagnostics.ts', import.meta.url), 'utf8');
+  assert.match(winDiagSrc, /sanitizeDiagnosticError/);
+  assert.match(winDiagSrc, /GravityBox Diagnostics \(Redacted\)/);
 
   // 3. Scoop manifest 渲染与 sidecar 校验
   const repoRoot = fileURLToPath(new URL('../', import.meta.url));

@@ -381,18 +381,18 @@ fn validate_dir_path(raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, String> {
+fn validate_export_save_path(raw: &str, state_dir: &Path, expected_ext: &str) -> Result<PathBuf, String> {
     let p = is_safe_local_windows_path(raw).ok_or_else(|| "保存路径无效".to_string())?;
     if is_path_within_state_dir(&p, state_dir) {
         return Err("不允许将导出文件覆盖写入 GravityBox 数据目录内部".to_string());
     }
-    let is_json = p
+    let ext_ok = p
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("json"))
+        .map(|ext| ext.eq_ignore_ascii_case(expected_ext))
         .unwrap_or(false);
-    if !is_json {
-        return Err("仅允许保存为 .json 文件".to_string());
+    if !ext_ok {
+        return Err(format!("仅允许保存为 .{} 文件", expected_ext));
     }
     if let Ok(meta) = std::fs::symlink_metadata(&p) {
         if meta.file_type().is_symlink() || meta.is_dir() {
@@ -400,6 +400,10 @@ fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, Strin
         }
     }
     Ok(p)
+}
+
+fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, String> {
+    validate_export_save_path(raw, state_dir, "json")
 }
 
 fn open_folder_sync(path: &str) -> Result<(), String> {
@@ -628,6 +632,58 @@ pub async fn save_json_file(
         .map_err(|e| format!("保存 JSON 文件任务失败: {}", e))?
 }
 
+fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let target = validate_export_save_path(path, state_dir, "csv")?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.csv");
+    let tmp = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), stamp));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件写入失败: {}", err));
+    }
+
+    if let Err(err) = atomic_replace_file(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件保存失败: {}", err));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_csv_file(
+    backend: State<'_, Arc<BackendManager>>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || save_csv_file_checked(&path, &content, &state_dir))
+        .await
+        .map_err(|e| format!("保存 CSV 文件任务失败: {}", e))?
+}
+
 #[tauri::command]
 pub fn quit_app(app: AppHandle, backend: State<'_, Arc<BackendManager>>) {
     let mgr = Arc::clone(backend.inner());
@@ -818,5 +874,27 @@ mod tests {
                 "write command must emit backend-data-changed: {write_cmd}"
             );
         }
+    }
+
+    #[test]
+    fn save_csv_file_enforces_extension_and_state_dir_boundary() {
+        let base = std::env::temp_dir().join(format!("gb-csv-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let inside_state = state_dir.join("leak.csv");
+        assert!(save_csv_file_checked(&inside_state.to_string_lossy(), "a,b\n", &state_dir).is_err());
+
+        let wrong_ext = export_dir.join("usage.txt");
+        assert!(save_csv_file_checked(&wrong_ext.to_string_lossy(), "a,b\n", &state_dir).is_err());
+
+        let valid_csv = export_dir.join("usage.csv");
+        save_csv_file_checked(&valid_csv.to_string_lossy(), "\u{FEFF}a,b\r\n1,2\r\n", &state_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&valid_csv).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
