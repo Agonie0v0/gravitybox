@@ -11,7 +11,7 @@
   </p>
 
   <p>
-    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文（中文文档与安装指南）</b></a><br />
+    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文</b></a><br />
     <sub>Antigravity 2.0 零改包中文汉化 · 对话状态栏 HUD · 5h/每周配额与费用分析 · 多账号安全切号 · 免 TUN 代理</sub>
   </p>
 
