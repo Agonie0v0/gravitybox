@@ -6,8 +6,12 @@
   <h1>GravityBox</h1>
 
   <p>
-    <strong>In-IDE Telemetry HUD, Quota Clarity &amp; Multi-Account Companion for Google Antigravity</strong><br />
-    Live TPS &amp; KV Cache Hits · 5h/Weekly Quotas · API Cost &amp; Effort Analytics · Safe Account Switching · 100% Local
+    <strong>Zero-Patch Companion for Google Antigravity — In-IDE Telemetry HUD, Bilingual UI, Quotas, Multi-Account &amp; No-TUN Proxy</strong><br />
+    Live TPS &amp; KV Cache · Zero-Patch English/Chinese UI · 5h/Weekly Quotas · API Cost &amp; Effort Analytics · Safe Account Switcher · 100% Local
+  </p>
+
+  <p>
+    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文（中文文档与安装指南）</b></a>
   </p>
 
   <p>
@@ -20,10 +24,7 @@
   </p>
 
   <p>
-    <b>English</b> · <a href="./README_ZH.md">简体中文</a>
-  </p>
-
-  <p>
+    <a href="#quick-install">Quick Install</a> ·
     <a href="#features">Features</a> ·
     <a href="#in-ide-telemetry-hud">Telemetry HUD</a> ·
     <a href="#console-previews">Console</a> ·
@@ -45,21 +46,45 @@
 
 ---
 
+## Quick Install
+
+- **macOS 14+ (Apple Silicon)** — Homebrew Cask + one-time Gatekeeper clear (ad-hoc signed):
+  ```bash
+  brew install --cask enzoo404/tap/gravitybox
+  xattr -cr /Applications/GravityBox.app
+  ```
+- **Windows 10/11 (x64 · Preview)** — `.sha256`-verified PowerShell installer (requires system WebView2):
+  ```powershell
+  irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+  ```
+
+Direct `.dmg` / `-setup.exe` / `.zip` downloads, SmartScreen / Gatekeeper notes, and Intel (`x86_64`) source builds are in [Platforms &amp; Install](#platforms--install) or [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest).
+
+---
+
 ## Features
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, quota clarity, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, zero-patch bilingual UI, quota clarity, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+
+### Why Zero-Patch?
+
+| Dimension | Typical Workarounds | GravityBox |
+| :--- | :--- | :--- |
+| **Official Bundle** | Unpack or patch `app.asar` (breaks on every Antigravity update) | **Loopback CDP isolated world** — official bundle untouched |
+| **Quota &amp; Risk** | Cloud API polling or reverse proxies carry account risk | **Reads local/SSH `language_server` only** + Manual-Only zero-polling mode |
+| **Footprint** | Juggling separate tools for UI localization, account switching, quota, proxy &amp; HUD | **One native app** (macOS Swift 6 / Windows Tauri 2) covering all five |
 
 | Feature | What It Gives You |
 | :--- | :--- |
 | **In-IDE Telemetry HUD** | Embeds a native-themed 3-capsule toolbar below every chat composer (including BTW side panes) displaying turn duration, `tok/s`, total tokens, KV cache hit rate, compactions, and live context fill—with upward breakdown popovers. |
-| **5h & Weekly Quota Clarity** | Reads real-time **5-Hour**, **Weekly**, and standalone high-tier pools directly from local or SSH `language_server` processes (zero cloud API polling), with **Manual Only** zero-background mode and **Standby Advisor**. |
-| **API Cost, Speed & Effort Analytics** | Read-only SQLite ledger tracks **Est. API Cost** (plus optional live pricing sync), weighted **Output Speed** (`tok/s`), **By Model \| By Effort** breakdowns synced with the cost chart, custom date ranges, and exportable **Request Logs**. |
-| **Safe Account Switching & Masking** | Capture live sessions, batch-import/export JSON, sync `agy` CLI tokens, redact names and emails with one hotkey (`⇧⌘M` / `Ctrl+Shift+M`), and switch cleanly via 4-phase atomic rollback and graceful relaunch. |
-| **SSH Remote & Unified Ledger** | Extends the live HUD, read-only per-host quotas, and incremental usage sync to Antigravity `2.33.0+` SSH remote windows over local CDP—without spawning external `ssh` processes. |
-| **Proxy Forwarding (No TUN) & Storage Trim** | Inject system or manual `http(s)://` proxies into Antigravity without TUN mode (plus shell-override alerts), and move allowlisted runtime caches safely to Trash or Recycle Bin with one-click undo. |
-| **Zero-Patch Bilingual UI** | Optional runtime switching between English and Simplified Chinese (`2.23.0`–`2.36.0` verified dictionaries + opt-in pure-data hot-sync) with zero binary changes—leaving prompts, code, diffs, and terminals untouched. |
+| **Zero-Patch Bilingual UI (English / 简体中文)** | Optional runtime switching between English and Simplified Chinese (`2.23.0`–`2.36.0` verified dictionaries + opt-in pure-data hot-sync) with zero binary changes—leaving prompts, code, diffs, and terminals untouched. |
+| **5h &amp; Weekly Quota Clarity** | Reads real-time **5-Hour**, **Weekly**, and standalone high-tier pools directly from local or SSH `language_server` processes (zero cloud API polling), with **Manual Only** zero-background mode and **Standby Advisor**. |
+| **Safe Account Switching &amp; Masking** | Capture live sessions, batch-import/export JSON, sync `agy` CLI tokens, redact names and emails with one hotkey (`⇧⌘M` / `Ctrl+Shift+M`), and switch cleanly via 4-phase atomic rollback and graceful relaunch. |
+| **API Cost, Speed &amp; Effort Analytics** | Read-only SQLite ledger tracks **Est. API Cost** (plus optional live pricing sync), weighted **Output Speed** (`tok/s`), **By Model \| By Effort** breakdowns synced with the cost chart, custom date ranges, and exportable **Request Logs**. |
+| **Proxy Forwarding (No TUN) &amp; Storage Trim** | Inject system or manual `http(s)://` proxies into Antigravity without TUN mode (plus shell-override alerts), and move allowlisted runtime caches safely to Trash or Recycle Bin with one-click undo. |
+| **SSH Remote &amp; Unified Ledger** | Extends the live HUD, read-only per-host quotas, and incremental usage sync to Antigravity `2.33.0+` SSH remote windows over local CDP—without spawning external `ssh` processes. |
 
 ---
 
