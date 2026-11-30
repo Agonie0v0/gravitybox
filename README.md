@@ -3,7 +3,7 @@
     <img src="assets/master-1024.png" alt="GravityBox Logo" width="80" height="80" />
   </a>
 
-  <h1>GravityBox</h1>
+  <h1>GravityBox — Google Antigravity 2.0 Companion</h1>
 
   <p>
     <strong>Zero-Patch Companion for Google Antigravity — In-IDE Telemetry HUD, Bilingual UI, Quotas, Multi-Account &amp; No-TUN Proxy</strong><br />
@@ -11,7 +11,8 @@
   </p>
 
   <p>
-    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文（中文文档与安装指南）</b></a>
+    <b>English</b> &nbsp;|&nbsp; <a href="./README_ZH.md"><b>简体中文（中文文档与安装指南）</b></a><br />
+    <sub>Antigravity 2.0 零改包中文汉化 · 对话状态栏 HUD · 5h/每周配额与费用分析 · 多账号安全切号 · 免 TUN 代理</sub>
   </p>
 
   <p>
@@ -325,6 +326,41 @@ Antigravity holds live `state.vscdb` SQLite and credential locks while running. 
 <summary><b>Does GravityBox alter Antigravity or change my IDE language?</b></summary>
 
 No. Official binaries are never modified, and GravityBox defaults to your system language—so English systems stay completely in English with the English Telemetry HUD. Opt-in Simplified Chinese switching is available anytime under **Settings → Display Language**.
+
+</details>
+
+<details>
+<summary><b>How does zero-patch localization survive Antigravity 2.0 updates without re-patching <code>app.asar</code>?</b></summary>
+
+GravityBox translates the IDE DOM at runtime inside a loopback (`127.0.0.1`) CDP isolated world, leaving official binaries and `app.asar` completely untouched. Verified dictionaries cover `2.23.0`–`2.36.0`, newer builds automatically fall back to adaptive compatibility mode, and optional pure-data dictionary hot-sync (**Settings → Refresh &amp; Sync**) lets you update UI strings without waiting for a new app release.
+
+</details>
+
+<details>
+<summary><b>Antigravity <code>2.33.0+</code> shows "Debug Port Missing" (<code>--remote-debugging-port=0</code>) — how do I fix it?</b></summary>
+
+Newer Antigravity releases no longer enable the local debug port when launched externally. Open Antigravity directly from **GravityBox** (or enable **Settings → Auto-Open Antigravity on Launch**), or click **Safe Relaunch to Connect** on the Overview banner for a graceful restart without force-killing active work.
+
+</details>
+
+<details>
+<summary><b>How do I configure an HTTP/HTTPS proxy for Antigravity without TUN mode?</b></summary>
+
+Under **Settings → Network Proxy**, choose **Follow System Proxy** or **Manual** (`http(s)://host:port`). GravityBox passes proxy environment variables directly to Antigravity and detects conflicting shell overrides—no system-wide TUN mode required.
+
+</details>
+
+<details>
+<summary><b>Does multi-account switching sync <code>agy</code> CLI tokens or poll cloud quota APIs?</b></summary>
+
+Yes for existing same-origin `agy` CLI OAuth files (while keeping `@google/gemini-cli` credentials strictly isolated). Direct `cloudcode-pa` cloud quota polling is completely retired—all quotas are read exclusively from running local or SSH `language_server` processes, with a true zero-background **Manual Only** mode.
+
+</details>
+
+<details>
+<summary><b>Why do macOS Gatekeeper (<code>xattr -cr</code>) or Windows Defender SmartScreen warn on first launch?</b></summary>
+
+Open-source builds are ad-hoc signed / unsigned rather than commercially notarized. On macOS, run `xattr -cr /Applications/GravityBox.app` once after installation; on Windows, click **More info → Run anyway** in SmartScreen. Every release ships matching `.sha256` checksum files for verification.
 
 </details>
 

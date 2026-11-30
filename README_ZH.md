@@ -3,7 +3,7 @@
     <img src="assets/master-1024.png" alt="GravityBox Logo" width="80" height="80" />
   </a>
 
-  <h1>GravityBox</h1>
+  <h1>GravityBox — Google Antigravity 2.0 伴侣工具箱</h1>
 
   <p>
     <strong>面向 Google Antigravity 的零侵入伴侣工具箱（macOS 原生主线 · Windows x64 Preview）</strong><br />
@@ -325,6 +325,41 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 <summary><b>只想开启输入框 HUD，不汉化 Antigravity 可以吗？</b></summary>
 
 可以。在 **设置 → 显示语言** 中选择 **English** 并保持 **对话状态栏** 开启，Antigravity 将保留原生英文界面并在输入框下方展示英文 HUD。
+
+</details>
+
+<details>
+<summary><b>Antigravity 2.0 升级后，零改包汉化为什么不用重打 <code>app.asar</code> 补丁？</b></summary>
+
+GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.36.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
+
+</details>
+
+<details>
+<summary><b>Antigravity <code>2.33.0+</code> 提示「未开启调试端口」（<code>--remote-debugging-port=0</code>）怎么办？</b></summary>
+
+新版 Antigravity 从外部直接启动时默认不再开启本地调试端口。建议点击 GravityBox 左下角 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若已从外部启动，直接点击总览页横幅的 **「安全重启以连接」** 即可优雅重启重连，绝不在后台强杀进程。
+
+</details>
+
+<details>
+<summary><b>如何不开 TUN 模式，单独给 Antigravity 配置 HTTP/HTTPS 代理？</b></summary>
+
+前往 **设置 → 网络代理**，选择 **跟随系统代理** 或 **手动配置**（`http(s)://主机:端口`）。GravityBox 会直接为 Antigravity 注入代理环境变量并检测 Shell 覆盖冲突，无需开启全局 TUN 模式。
+
+</details>
+
+<details>
+<summary><b>多账号切换支持同步 <code>agy</code> CLI 凭据吗？配额监控会触发云端风控吗？</b></summary>
+
+支持非侵入同步已存在的同源 `agy` CLI 凭据（并与 `@google/gemini-cli` 严格隔离）。同时 GravityBox 已彻底移除 `cloudcode-pa` 云端配额直连，所有配额均只从运行中的本机或 SSH 官方 `language_server` 进程读取，并支持真正的 **「仅手动」零后台刷新**。
+
+</details>
+
+<details>
+<summary><b>首次打开遇到 macOS Gatekeeper 拦截或 Windows SmartScreen 提示怎么处理？</b></summary>
+
+开源发行版未做商业公证或商业代码签名：macOS 安装或更新后执行一次 `xattr -cr /Applications/GravityBox.app` 即可放行；Windows 首次运行若弹出 SmartScreen 提示，点击 **更多信息 → 仍要运行** 即可。所有正式包均附带 `.sha256` 校验文件。
 
 </details>
 
