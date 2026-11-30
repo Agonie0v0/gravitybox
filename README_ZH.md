@@ -49,7 +49,7 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox**（`GravityBox v1.3.0`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、配额监控、等效费用核算、安全切号与双语热适配。
+**GravityBox**（`GravityBox v1.3.1`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、配额监控、等效费用核算、安全切号与双语热适配。
 
 | 核心功能 | 能为你解决什么 |
 | :--- | :--- |
@@ -218,7 +218,7 @@
 | 目标平台 | 前端与隔离机制 | 获取与验收状态 |
 | :--- | :--- | :--- |
 | **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · 钥匙串与 `0600` 文件 | **原生主线**：[GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 提供预构建 `GravityBox-<version>-arm64.dmg` |
-| **macOS 14+ (Intel `x86_64`)** | 同源原生 Swift 6 / AppKit 技术栈 | **本机源码构建**：在源码目录运行 `npm ci && npm run package:mac` |
+| **macOS 14+ (Intel `x86_64`)** | 同源原生 Swift 6 / AppKit 技术栈 | **本机源码构建**：需 Node 22 与 Xcode CLT（未装 Chrome 时先运行 `node tools/setup-test-browser.mjs`），再运行 `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 助手 · SID 鉴权 Named Pipe · 凭据管理器 | **社区预览版**：随社区验收附挂 `-setup.exe` 与便携 `.zip` 至 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)（免编译使用，各版状态见 [`CHANGELOG.md`](./CHANGELOG.md)） |
 
 - **安装获取**：需配合官方正式版 **Antigravity** 使用。
@@ -227,7 +227,7 @@
     brew install --cask enzoo404/tap/gravitybox
     xattr -cr /Applications/GravityBox.app
     ```
-  - **Windows x64 (Preview)**：在 PowerShell 运行带 `.sha256` 校验的一键安装命令（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`；需系统 WebView2 运行时）：
+  - **Windows x64 (Preview)**：在 PowerShell 运行带 `.sha256` 校验的一键安装命令（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`；需系统 WebView2 运行时）。开源版产物未做商业代码签名，首次运行若弹出 Windows Defender SmartScreen（“Windows 已保护你的电脑”），点击 **更多信息 → 仍要运行** 即可：
     ```powershell
     irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
     ```
@@ -259,7 +259,7 @@ flowchart LR
 <details>
 <summary>从源码构建与仓库目录结构（macOS / Windows）</summary>
 
-依赖 **Node.js `>=22.15.0 <23`**，macOS 需 **Xcode Command Line Tools**，Windows 需 **Rust + MSVC + WebView2**（构建 `.exe` 安装包另需 NSIS）。完整研发与发布规范见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`PROJECT.md`](./PROJECT.md)。
+依赖 **Node.js `>=22.15.0 <23`**，macOS 需 **Xcode Command Line Tools**（运行 `verify` / `package:mac` 浏览器回归另需已安装 **Google Chrome** 或先执行 `node tools/setup-test-browser.mjs`），Windows 需 **Rust + MSVC + WebView2**（构建 `.exe` 安装包另需 NSIS）。完整研发与发布规范见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`PROJECT.md`](./PROJECT.md)。
 
 ```bash
 git clone https://github.com/Enzoo404/gravitybox.git && cd gravitybox && npm ci

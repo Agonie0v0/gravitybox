@@ -6,6 +6,23 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-11-30
+
+### Added
+- **双端用量分析 CSV 导出与自定义日期快捷预设（macOS / Windows 同步对齐）**：
+  - 用量页与请求明细弹窗的「导出…」统一升级为双格式菜单（**导出为 JSON… / 导出为 CSV…**）；CSV 输出带 UTF-8 BOM 与 CRLF 换行（Excel / Numbers 直开不乱码），完整覆盖当前视图模式（按模型折叠或按思考档拆分）、环境/账号筛选、区间加权 `tok/s`、缓存命中率、估算费用与汇总行，内置 RFC 4180 转义、表格公式注入防护（转义 `=+-@\t\r` 前导符）并与账号隐私遮挡保持一致；Windows Tauri 侧新增受 `state_dir` 边界守卫与原子替换保护的 `save_csv_file` 命令（`native/Usage.swift`、`native/UsageLog.swift`、`windows/app/src/lib/csv.ts`、`windows/app/src-tauri/src/commands.rs`）。
+  - 自定义日期区间栏新增 **本月 / 上月 / 近 90 天** 快捷预设胶囊（含命中高亮，零后端协议变动，直接复用现有自定义区间查询与 8 组 LRU 缓存）。
+- **关于页一键「复制脱敏诊断摘要」（macOS / Windows 同步对齐）**：纯本地只读汇总版本/编译架构、OS、目标 Antigravity 版本、连接与后端状态、HUD/双语/词典同步模式、代理模式、在线 SSH 数量、配额刷新周期与最近错误摘要，强制剥离邮箱、URL 凭据、本机路径用户名、代理地址与 SSH 主机名，降低 Issue 排查沟通成本（`native/About.swift`、`windows/app/src/lib/diagnostics.ts`、`windows/app/src/pages/AboutPage.tsx`）。
+- **Windows Scoop Bucket 自动同步模板与文档完善**：新增 `tools/scoop/README.md` 与 `tools/scoop/sync-scoop-bucket.yml.example`（对称于 Homebrew Tap 自动同步并严格纳入 `WINDOWS_ONLY_PATHS` 隔离）；在双语 README、`CONTRIBUTING.md` 与 `tools/install-win.ps1` 补齐 Windows 未签名产物 SmartScreen 放行指引以及 Intel (`x86_64`) Mac 源码构建前置浏览器说明。
+
+### Changed
+- **HUD `metrics-engine` 纯结构模块化拆分**：将 5,200+ 行单文件 `src/hud/metrics-engine.ts` 按严格单向依赖拆分为 `src/hud/step-parser.ts`（Protobuf/元数据与子代理引用解析）、`src/hud/context-stages.ts`（多模型与 Orchestrator 上下文阶段分类）、`src/hud/metrics-builder.ts`（指标聚合计算）与瘦身门面 `src/hud/metrics-engine.ts`（完整保留原对外导出签名，零行为变化）。
+
+### Fixed
+- **纯数据词典热同步退让清理与代理联动**：当应用内置词典升版并淘汰本地旧热同步缓存时，启动水合自动清理磁盘残留 `dictionary-cache.json`、重置过时 ETag/SHA-256 并同步落盘干净状态；更新代理配置（`proxy_set`）后自动清除失败冷却，仅在已启用自动同步时按需重调度（未开启时保持零外联）（`src/dictionary-feed.ts`、`src/main.ts`）。
+- **自适应主题 HUD 现代色域对比度守卫与上下文卡片两档自适应宽度**：为 `.hud-theme-probe` 补齐 `--secondary-foreground` 与 `--muted-foreground` 探针采样，确保宿主使用 `hsl(...)` / `oklch(...)` / `color-mix(...)` 等现代 CSS 色值定义低对比度辅助文字时仍能准确触发对比度守卫并回退内置安全色；同时将上下文展开 HUD 卡片由固定 `344px` 优化为按状态两档自适应（常规单模型模式收窄至 `296px` 与会话统计 / Token 用量卡片保持一致节奏，启用 Orchestrator 或多模型阶段列表时自动扩展至 `344px` 并实时重算定位）（`runtime/hud-styles.js`、`runtime/hud-instance.js`）。
+- **无头测试浏览器缺失前置兜底**：`test/browser.mjs` 在派生无头浏览器前增加 `existsSync` 校验，未安装 Chrome 且未执行 `node tools/setup-test-browser.mjs` 时直接输出清晰可执行指引而非原始 `ENOENT`。
+
 ## [1.3.0] - 2026-11-30
 
 ### Added
@@ -252,7 +269,8 @@
 ### Fixed
 - **Native UI**：保持菜单栏状态图标在不同翻译开关状态下的不透明度一致（`b9921e8`，已包含于 1.0.0）。
 
-[Unreleased]: https://github.com/Enzoo404/gravitybox/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/Enzoo404/gravitybox/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/Enzoo404/gravitybox/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/Enzoo404/gravitybox/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/Enzoo404/gravitybox/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/Enzoo404/gravitybox/compare/v1.2.0...v1.2.1

@@ -26,7 +26,7 @@ GravityBox 以 macOS 原生体验（`native/`）为核心主线，同时通过 `
 - **Node.js**：`>=22.15.0 <23`（推荐使用 nvm 或 fnm 管理）；macOS 请使用与构建架构匹配的 Node.js
 - **Swift / Xcode CLI Tools**（macOS）：系统自带 `swiftc`（Xcode Command Line Tools）
 - **Rust / Tauri 2 / NSIS**（Windows 可选）：`cargo` / `rustc`、WebView2 与 MSVC 构建工具（仅打安装程序时需 NSIS）
-- **Google Chrome**：用于运行基于 CDP 的无头浏览器回归套件（`/Applications/Google Chrome.app`）
+- **测试浏览器（macOS 完整门禁 / `package:mac` 必需）**：已安装 **Google Chrome**（`/Applications/Google Chrome.app`），或在干净环境下先执行 `node tools/setup-test-browser.mjs` 下载固定版本 Chrome Headless Shell（也可通过 `CHROME_BIN` 显式指定）
 
 运行以下命令可自动诊断本地环境是否满足要求：
 ```bash

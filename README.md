@@ -49,7 +49,7 @@
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox** (`GravityBox v1.3.0`) brings real-time observability, quota clarity, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox** (`GravityBox v1.3.1`) brings real-time observability, quota clarity, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
 
 | Feature | What It Gives You |
 | :--- | :--- |
@@ -218,7 +218,7 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 | Platform | Stack & Credential Isolation | Distribution Status |
 | :--- | :--- | :--- |
 | **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · Keychain & `0600` files | **Primary Edition**: Prebuilt `GravityBox-<version>-arm64.dmg` on [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) |
-| **macOS 14+ (Intel `x86_64`)** | Same native Swift 6 / AppKit stack | **Local Source Build**: Build and package natively via `npm ci && npm run package:mac` |
+| **macOS 14+ (Intel `x86_64`)** | Same native Swift 6 / AppKit stack | **Local Source Build**: Requires Node 22 & Xcode CLT (run `node tools/setup-test-browser.mjs` first if Chrome is not installed), then `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 helper · SID-verified Named Pipe · Credential Manager | **Community Preview**: Prebuilt `-setup.exe` & portable `.zip` attached to [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) upon community verification (see [`CHANGELOG.md`](./CHANGELOG.md)) |
 
 - **Install**: Requires the official stable **Antigravity** app.
@@ -227,7 +227,7 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
     brew install --cask enzoo404/tap/gravitybox
     xattr -cr /Applications/GravityBox.app
     ```
-  - **Windows x64 (Preview)**: Run the `.sha256`-verified PowerShell installer (or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires the system WebView2 runtime):
+  - **Windows x64 (Preview)**: Run the `.sha256`-verified PowerShell installer (or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires the system WebView2 runtime). Because open-source builds are unsigned, if Windows Defender SmartScreen shows *"Windows protected your PC"* on first launch, click **More info → Run anyway**:
     ```powershell
     irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
     ```
@@ -259,7 +259,7 @@ flowchart LR
 <details>
 <summary>Building from source &amp; repository layout (macOS / Windows)</summary>
 
-Requires **Node.js `>=22.15.0 <23`**, **Xcode Command Line Tools** on macOS, or **Rust + MSVC + WebView2** (plus NSIS for `-setup.exe`) on Windows. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`PROJECT.md`](./PROJECT.md) for full developer docs.
+Requires **Node.js `>=22.15.0 <23`**, **Xcode Command Line Tools** on macOS (plus **Google Chrome** or `node tools/setup-test-browser.mjs` for `verify` / `package:mac` browser E2E), or **Rust + MSVC + WebView2** (plus NSIS for `-setup.exe`) on Windows. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) and [`PROJECT.md`](./PROJECT.md) for full developer docs.
 
 ```bash
 git clone https://github.com/Enzoo404/gravitybox.git && cd gravitybox && npm ci
