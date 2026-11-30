@@ -1,10 +1,12 @@
-import { Box, CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck, Star } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
 import { openExternalUrl, openFolder } from '../lib/tauri';
 
+const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
 const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+const ISSUES_URL = 'https://github.com/Enzoo404/gravitybox/issues';
 
 export function AboutPage() {
   const {
@@ -247,28 +249,44 @@ export function AboutPage() {
 
       {/* Open Source & Privacy Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: '1 1 240px' }}>
             <div
               className="gb-icon-badge"
-              style={{ background: 'var(--blue-soft)', border: '0.5px solid var(--blue-border)', color: 'var(--blue)' }}
+              style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
             >
-              <Box size={14} />
+              <Star size={14} />
             </div>
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>GitHub Releases</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                MIT License · github.com/Enzoo404/gravitybox
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('about.project.title')}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                {t('about.project.subtitle')}
               </div>
             </div>
           </div>
-          <button
-            type="button"
-            className="gb-btn gb-btn-sm"
-            onClick={() => void openExternalUrl(RELEASES_URL)}
-          >
-            <span>GitHub ↗</span>
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              onClick={() => void openExternalUrl(RELEASES_URL)}
+            >
+              <span>Releases</span>
+            </button>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              onClick={() => void openExternalUrl(ISSUES_URL)}
+            >
+              <span>Issues</span>
+            </button>
+            <button
+              type="button"
+              className="gb-btn gb-btn-sm"
+              onClick={() => void openExternalUrl(REPO_URL)}
+            >
+              <span>Star</span>
+            </button>
+          </div>
         </div>
 
         <div className="gb-divider" />

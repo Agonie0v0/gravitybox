@@ -182,6 +182,8 @@
     "about.target_app": "目标应用",
     "about.data_dir": "GravityBox 数据目录",
     "about.antigravity_stable": "Antigravity 正式版",
+    "about.project.title": "GitHub 开源项目",
+    "about.project.subtitle": "MIT 开源免费 · 若对你有帮助，欢迎点亮 Star 或提交反馈",
     "about.status.checking": "正在检查最新版本…",
     "about.status.up_to_date": "已是最新版本",
     "about.status.available": "发现新版本 {tag}",

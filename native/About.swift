@@ -16,7 +16,9 @@ final class AboutPage: NSObject {
     let autoUpdateSwitch = DesignSwitch()
     let versionSpecLabel = text("", size: 12.5, weight: .medium, color: .labelColor)
     let revealDataBtn = button(L10n.t("about.reveal_data", fallback: "在访达中显示"), target: nil, action: #selector(revealDataFolder))
-    let githubReleasesBtn = button("GitHub ↗", target: nil, action: #selector(openReleasesPage))
+    let githubReleasesBtn = button("Releases", target: nil, action: #selector(openReleasesPage))
+    let githubIssuesBtn = button("Issues", target: nil, action: #selector(openIssuesPage))
+    let githubStarBtn = button("Star", target: nil, action: #selector(openRepositoryPage))
     private let heroActions = horizontal([], spacing: 8)
 
     init(app: Assistant) {
@@ -35,6 +37,10 @@ final class AboutPage: NSObject {
         revealDataBtn.controlSize = .small
         githubReleasesBtn.target = self
         githubReleasesBtn.controlSize = .small
+        githubIssuesBtn.target = self
+        githubIssuesBtn.controlSize = .small
+        githubStarBtn.target = self
+        githubStarBtn.controlSize = .small
 
         // 1. Hero & Update Card
         let iconBox = NSBox()
@@ -163,15 +169,20 @@ final class AboutPage: NSObject {
         let specsCard = group([specsInner], inset: 14)
         specsCard.cornerRadius = Design.Radius.card
 
-        // 3. GitHub Releases Card
-        let releasesRow = settingRow(
-            icon: "shippingbox",
-            tint: Design.blue,
-            title: "GitHub Releases",
-            subtitle: "",
-            control: githubReleasesBtn
+        // 3. Open Source Repository Card
+        let projectButtons = horizontal([githubReleasesBtn, githubIssuesBtn, githubStarBtn], spacing: 6)
+        projectButtons.alignment = .centerY
+        projectButtons.setContentHuggingPriority(.required, for: .horizontal)
+        projectButtons.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let projectRow = settingRow(
+            icon: "star.fill",
+            tint: .systemOrange,
+            title: L10n.t("about.project.title", fallback: "GitHub 开源项目"),
+            subtitle: L10n.t("about.project.subtitle", fallback: "MIT 开源免费 · 若对你有帮助，欢迎点亮 Star 或提交反馈"),
+            control: projectButtons
         )
-        let projectCard = group([releasesRow], inset: 14)
+        let projectCard = group([projectRow], inset: 14)
         projectCard.cornerRadius = Design.Radius.card
 
         func sectionGroup(_ title: String, card: NSView) -> NSStackView {
@@ -444,11 +455,22 @@ final class AboutPage: NSObject {
         NSWorkspace.shared.activateFileViewerSelecting([app.state])
     }
 
+    static let repositoryPageURL = URL(string: "https://github.com/Enzoo404/gravitybox")!
+    static let issuesPageURL = URL(string: "https://github.com/Enzoo404/gravitybox/issues")!
+
     @objc func openReleasesPage() {
         if let release = app.updateManager.availableRelease {
             NSWorkspace.shared.open(release.htmlURL)
         } else {
             NSWorkspace.shared.open(AppUpdateManager.releasesPageURL)
         }
+    }
+
+    @objc func openIssuesPage() {
+        NSWorkspace.shared.open(Self.issuesPageURL)
+    }
+
+    @objc func openRepositoryPage() {
+        NSWorkspace.shared.open(Self.repositoryPageURL)
     }
 }

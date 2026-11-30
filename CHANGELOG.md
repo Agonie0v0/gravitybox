@@ -15,6 +15,7 @@
 - **Windows Scoop Bucket 自动同步模板与文档完善**：新增 `tools/scoop/README.md` 与 `tools/scoop/sync-scoop-bucket.yml.example`（对称于 Homebrew Tap 自动同步并严格纳入 `WINDOWS_ONLY_PATHS` 隔离）；在双语 README、`CONTRIBUTING.md` 与 `tools/install-win.ps1` 补齐 Windows 未签名产物 SmartScreen 放行指引以及 Intel (`x86_64`) Mac 源码构建前置浏览器说明。
 
 ### Changed
+- **关于页开源项目卡片升级（macOS / Windows 同步对齐）**：将底部单行 `GitHub Releases` 卡片升级为简洁的开源项目入口（`GitHub 开源项目`），同步提供 `Releases`、`Issues` 与 `Star` 三个静态外链按钮（`native/About.swift`、`windows/app/src/pages/AboutPage.tsx`、`assets/i18n/`）。
 - **HUD `metrics-engine` 纯结构模块化拆分**：将 5,200+ 行单文件 `src/hud/metrics-engine.ts` 按严格单向依赖拆分为 `src/hud/step-parser.ts`（Protobuf/元数据与子代理引用解析）、`src/hud/context-stages.ts`（多模型与 Orchestrator 上下文阶段分类）、`src/hud/metrics-builder.ts`（指标聚合计算）与瘦身门面 `src/hud/metrics-engine.ts`（完整保留原对外导出签名，零行为变化）。
 
 ### Fixed

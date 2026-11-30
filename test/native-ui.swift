@@ -1683,7 +1683,9 @@ import Cocoa
         let aboutArchPill = "macOS · \(AppUpdateManager.releaseArchSuffix)"
         check(!aboutTexts.contains("系统环境") && !aboutTexts.contains("构建与环境") && !aboutTexts.contains("本地数据与隐私原则") && !aboutTexts.contains(aboutArchPill) && !aboutTexts.contains { $0.contains("查看历史发行版本") }, "Simplified About page must omit redundant OS, build, privacy, arch pill and Releases subtitle rows")
         check(aboutPage.revealDataBtn.title == "在访达中显示", "About page revealDataBtn title must be 在访达中显示")
-        check(aboutPage.githubReleasesBtn.title == "GitHub ↗", "About page githubReleasesBtn title must be GitHub ↗")
+        check(aboutPage.githubReleasesBtn.title == "Releases", "About page githubReleasesBtn title must be Releases")
+        check(aboutPage.githubIssuesBtn.title == "Issues", "About page githubIssuesBtn title must be Issues")
+        check(aboutPage.githubStarBtn.title == "Star", "About page githubStarBtn title must be Star")
 
         assistant.updateManager.simulateRelease(nil)
         aboutPage.refreshUpdateState()

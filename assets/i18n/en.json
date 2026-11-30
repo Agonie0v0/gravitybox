@@ -182,6 +182,8 @@
     "about.target_app": "Target App",
     "about.data_dir": "GravityBox Data Directory",
     "about.antigravity_stable": "Antigravity Stable",
+    "about.project.title": "GitHub Repository",
+    "about.project.subtitle": "Free & MIT-licensed · Star or share feedback",
     "about.status.checking": "Checking for latest version…",
     "about.status.up_to_date": "Up to Date",
     "about.status.available": "Update available: {tag}",
