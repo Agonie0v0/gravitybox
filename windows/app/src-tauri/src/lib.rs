@@ -242,6 +242,8 @@ pub fn run() {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         // Hide to system tray when clicking the window X button (matching macOS GravityBox)
                         api.prevent_close();
+                        let _ = tauri::Emitter::emit_to(&handle, "main", "main-window-hidden", ());
+                        commands::cleanup_all_export_streams();
                         if let Some(w) = handle.get_webview_window("main") {
                             let _ = w.hide();
                         }

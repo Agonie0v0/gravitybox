@@ -1,6 +1,7 @@
+import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fileSha256, parseSha256Sidecar, sourceDigest, verifySha256Sidecar } from './release-integrity.mjs';
@@ -50,7 +51,7 @@ export async function findReleaseByTag(api, tag) {
   throw Error('Release 列表超出查询上限，已中止而非假定版本不存在');
 }
 
-export function validateDraft(release, tag) {
+export function validateDraft(release, tag, { requireAllPlatforms = false } = {}) {
   if (!release || release.draft !== true || release.prerelease || release.tag_name !== tag || !Number.isSafeInteger(release.id)) throw Error('只允许发布指定标签的正式版本草稿；已公开版本不可重发');
   const version = tag.slice(1);
   const required = releaseAssetNames(version);
@@ -59,12 +60,15 @@ export function validateDraft(release, tag) {
   const assets = release.assets ?? [];
   const names = assets.map(a => a.name);
   const nameSet = new Set(names);
-  const missingRequired = required.some(name => !nameSet.has(name));
+  const missingRequired = (requireAllPlatforms ? [...allowed] : required).some(name => !nameSet.has(name));
   const hasDuplicates = nameSet.size !== names.length;
   const hasUnexpected = names.some(name => !allowed.has(name));
   const hasOrphanSidecar = optional.some(name => name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(name.slice(0, -'.sha256'.length)));
   const hasMissingOptionalSidecar = optional.some(name => !name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(`${name}.sha256`));
   if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || hasMissingOptionalSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复、缺少 sha256 校验文件或包含非预期文件');
+  if (requireAllPlatforms && assets.some(a => !/^sha256:[0-9a-f]{64}$/.test(a.digest ?? ''))) {
+    throw Error('草稿附件缺少有效的 SHA-256 摘要');
+  }
   return release;
 }
 
@@ -143,14 +147,18 @@ function assetSnapshot(release) {
   return JSON.stringify({ id: release.id, tag: release.tag_name, assets: release.assets.map(a => ({ id: a.id, name: a.name, size: a.size, digest: a.digest, updated_at: a.updated_at })).sort((a, b) => a.name.localeCompare(b.name)) });
 }
 
-export async function publishAcceptedDraft({ api, directory, context, expectedHash }) {
-  const draft = validateDraft(await findReleaseByTag(api, context.tag), context.tag);
-  const hash = await verifyAcceptedFiles(directory, context, expectedHash);
+async function verifyDraftAssetDigests(draft, directory) {
   for (const asset of draft.assets) {
     if (asset.digest !== `sha256:${await fileSha256(join(directory, asset.name))}`) throw Error('GitHub 草稿附件与下载验收文件的摘要不一致或缺失');
   }
+}
+
+export async function publishAcceptedDraft({ api, directory, context, expectedHash }) {
+  const draft = validateDraft(await findReleaseByTag(api, context.tag), context.tag, { requireAllPlatforms: true });
+  const hash = await verifyAcceptedFiles(directory, context, expectedHash);
+  await verifyDraftAssetDigests(draft, directory);
   // Detect replacement/removal while the downloaded files were being verified.
-  const current = validateDraft(await api(`releases/${draft.id}`), context.tag);
+  const current = validateDraft(await api(`releases/${draft.id}`), context.tag, { requireAllPlatforms: true });
   if (assetSnapshot(current) !== assetSnapshot(draft)) throw Error('草稿附件在验收校验期间发生变化，已中止发布');
   const remote = await api(`commits/${encodeURIComponent(context.tag)}`);
   if (remote.sha !== context.commit) throw Error('远端标签提交发生变化，已中止');
@@ -162,6 +170,7 @@ export async function publishAcceptedDraft({ api, directory, context, expectedHa
 async function main() {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const mode = process.argv[2], tag = process.env.RELEASE_TAG ?? '';
+  const requireAllPlatforms = process.argv.slice(3).includes('--require-all-platforms');
   const api = githubClient(process.env.GITHUB_REPOSITORY ?? '', process.env.GH_TOKEN);
   if (!['preflight', 'manifest', 'inspect', 'prepublish', 'publish'].includes(mode)) throw Error('使用 preflight / manifest / inspect / prepublish / publish');
   const expectedHash = ['prepublish', 'publish'].includes(mode) ? requireAcceptance(process.env.ACCEPTANCE_CONFIRMED, process.env.EXPECTED_DMG_SHA256) : undefined;
@@ -172,10 +181,22 @@ async function main() {
   } else if (mode === 'manifest') {
     console.log(JSON.stringify(await writeReleaseManifest(root, context)));
   } else if (mode === 'inspect') {
-    const draft = validateDraft(await findReleaseByTag(api, tag), tag);
+    const draft = validateDraft(await findReleaseByTag(api, tag), tag, { requireAllPlatforms });
+    if (requireAllPlatforms) {
+      const directory = await mkdtemp(join(tmpdir(), 'gravitybox-inspect-'));
+      try {
+        await run('gh', ['release', 'download', tag, '--repo', process.env.GITHUB_REPOSITORY, '--dir', directory]);
+        const [dmgName, sidecarName] = releaseAssetNames(context.version);
+        const sidecar = parseSha256Sidecar(await readFile(join(directory, sidecarName), 'utf8'), dmgName);
+        await verifyAcceptedFiles(directory, context, sidecar.hash);
+        await verifyDraftAssetDigests(draft, directory);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
     console.log(JSON.stringify({ releaseId: draft.id, tag, commit: context.commit, draft: true, assets: draft.assets.map(a => ({ name: a.name, digest: a.digest })) }));
   } else if (mode === 'prepublish') {
-    validateDraft(await findReleaseByTag(api, tag), tag);
+    validateDraft(await findReleaseByTag(api, tag), tag, { requireAllPlatforms: true });
     console.log(`草稿检查通过：${tag}；仍需校验实际下载的附件`);
   } else {
     if (!process.env.RELEASE_DOWNLOAD_DIR) throw Error('缺少草稿附件下载目录');

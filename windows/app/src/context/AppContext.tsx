@@ -463,6 +463,8 @@ export function AppProvider({
     async (_force = false, environmentId?: string): Promise<DashboardSummaryReply | null> => {
       try {
         const scoped = Boolean(environmentId && environmentId !== 'all');
+        const coordinator = usageCacheCoordinatorRef.current;
+        const usageToken = scoped ? null : coordinator.beginDashboardRequest();
         const payload: Record<string, unknown> = { command: 'dashboard_summary' };
         if (scoped) {
           payload.environmentId = environmentId;
@@ -472,8 +474,10 @@ export function AppProvider({
         setReachable(true);
         if (!scoped) {
           setDashboard(res);
-          if (res?.usage?.periods) {
-            setUsageByPeriod((prev) => ({ ...prev, ...res.usage!.periods }));
+          if (usageToken && res?.usage?.periods) {
+            const revision = res.usage.remoteSyncRevision ?? res.remoteSyncRevision ?? remoteSyncRevisionRef.current;
+            const acceptedPeriods = coordinator.commitDashboardPeriods(usageToken, res.usage.periods, revision);
+            if (Object.keys(acceptedPeriods).length) setUsageByPeriod(prev => ({ ...prev, ...acceptedPeriods }));
           }
         }
         return res;
@@ -571,12 +575,8 @@ export function AppProvider({
             return commit.latestCached;
           }
           setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
-          if (period !== 'custom' && isAllEnv && isAllAcc) {
-            if (res?.periods) {
-              setUsageByPeriod((prev) => ({ ...prev, ...commit.acceptedPeriods, [period]: res }));
-            } else if (res) {
-              setUsageByPeriod((prev) => ({ ...prev, [period]: res }));
-            }
+          if (Object.keys(commit.acceptedPeriods).length) {
+            setUsageByPeriod(prev => ({ ...prev, ...commit.acceptedPeriods }));
           }
           return res;
         } catch (err) {

@@ -1,6 +1,7 @@
 import type { FixedUsagePeriodKey, UsagePeriodKey, UsageSummaryReply } from './types';
 
 export interface UsageCacheEntry {
+  seq: number;
   data: UsageSummaryReply;
   fetchedAt: number;
   remoteSyncRevision: string | number;
@@ -15,6 +16,7 @@ export interface UsageFetchToken {
 }
 
 const FIXED_PERIOD_KEYS: readonly FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
+type DashboardUsageToken = Pick<UsageFetchToken, 'seq' | 'forceEpoch'>;
 
 export class UsageCacheCoordinator {
   readonly cache = new Map<string, UsageCacheEntry>();
@@ -69,6 +71,39 @@ export class UsageCacheCoordinator {
     return this.latestSeqByKey.get(token.cacheKey) === token.seq;
   }
 
+  beginDashboardRequest(): DashboardUsageToken {
+    return { seq: ++this.seqCounter, forceEpoch: this.forceEpoch };
+  }
+
+  commitDashboardPeriods(
+    token: DashboardUsageToken,
+    periods: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>,
+    remoteSyncRevision: string | number,
+  ): Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>> {
+    const accepted = this.storeFixedPeriods(token, periods, remoteSyncRevision, Date.now());
+    this.enforceMaxEntries();
+    return accepted;
+  }
+
+  private storeFixedPeriods(
+    token: DashboardUsageToken,
+    periods: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>,
+    remoteSyncRevision: string | number,
+    fetchedAt: number,
+  ): Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>> {
+    const accepted: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>> = {};
+    if (token.forceEpoch !== this.forceEpoch) return accepted;
+    for (const key of FIXED_PERIOD_KEYS) {
+      const data = periods[key];
+      if (!data || token.seq < (this.latestSeqByKey.get(key) ?? 0)) continue;
+      this.latestSeqByKey.set(key, token.seq);
+      this.cache.delete(key);
+      this.cache.set(key, { seq: token.seq, data, fetchedAt, remoteSyncRevision });
+      accepted[key] = data;
+    }
+    return accepted;
+  }
+
   commitSuccess(
     token: UsageFetchToken,
     res: UsageSummaryReply | null,
@@ -92,40 +127,22 @@ export class UsageCacheCoordinator {
     }
     const fetchedAt = opts.fetchedAt ?? Date.now();
     if (token.force) {
-      this.cache.clear();
+      for (const [key, entry] of this.cache) {
+        if (entry.seq <= token.seq) this.cache.delete(key);
+      }
     }
     if (res) {
       this.cache.delete(token.cacheKey);
       this.cache.set(token.cacheKey, {
+        seq: token.seq,
         data: res,
         fetchedAt,
         remoteSyncRevision: opts.remoteSyncRevision,
       });
     }
-    const acceptedPeriods: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>> = {};
-    if (token.period !== 'custom' && opts.isAllEnv && opts.isAllAcc && res?.periods) {
-      for (const fixedKey of FIXED_PERIOD_KEYS) {
-        const item = res.periods[fixedKey];
-        if (!item) continue;
-        const latestSeqForPeriod = this.latestSeqByKey.get(fixedKey) ?? 0;
-        const periodAccepted = token.force || token.seq >= latestSeqForPeriod;
-        if (!periodAccepted) continue;
-        this.latestSeqByKey.set(fixedKey, token.seq);
-        this.cache.delete(fixedKey);
-        this.cache.set(fixedKey, {
-          data: item,
-          fetchedAt,
-          remoteSyncRevision: opts.remoteSyncRevision,
-        });
-        acceptedPeriods[fixedKey] = item;
-      }
-      // Keep the requested cacheKey freshest in LRU order
-      if (this.cache.has(token.cacheKey)) {
-        const entry = this.cache.get(token.cacheKey)!;
-        this.cache.delete(token.cacheKey);
-        this.cache.set(token.cacheKey, entry);
-      }
-    }
+    const acceptedPeriods = token.period !== 'custom' && opts.isAllEnv && opts.isAllAcc && res
+      ? this.storeFixedPeriods(token, { ...res.periods, [token.period]: res }, opts.remoteSyncRevision, fetchedAt)
+      : {};
     this.enforceMaxEntries();
     return { accepted: true, latestCached: res, acceptedPeriods };
   }
@@ -134,7 +151,8 @@ export class UsageCacheCoordinator {
     if (this.inFlight.get(token.cacheKey) === promise) {
       this.inFlight.delete(token.cacheKey);
     }
-    if (!this.cache.has(token.cacheKey) && !this.inFlight.has(token.cacheKey)) {
+    if (!FIXED_PERIOD_KEYS.includes(token.cacheKey as FixedUsagePeriodKey)
+        && !this.cache.has(token.cacheKey) && !this.inFlight.has(token.cacheKey)) {
       this.latestSeqByKey.delete(token.cacheKey);
     }
     const nextCount = Math.max(0, (this.activeCountByPeriod.get(token.period) ?? 1) - 1);
@@ -151,7 +169,7 @@ export class UsageCacheCoordinator {
       const oldest = this.cache.keys().next().value;
       if (oldest === undefined) break;
       this.cache.delete(oldest);
-      if (!this.inFlight.has(oldest)) {
+      if (!FIXED_PERIOD_KEYS.includes(oldest as FixedUsagePeriodKey) && !this.inFlight.has(oldest)) {
         this.latestSeqByKey.delete(oldest);
       }
     }
@@ -159,7 +177,7 @@ export class UsageCacheCoordinator {
     if (this.latestSeqByKey.size > maxSeqEntries) {
       for (const key of this.latestSeqByKey.keys()) {
         if (this.latestSeqByKey.size <= maxSeqEntries) break;
-        if (!this.cache.has(key) && !this.inFlight.has(key)) {
+        if (!FIXED_PERIOD_KEYS.includes(key as FixedUsagePeriodKey) && !this.cache.has(key) && !this.inFlight.has(key)) {
           this.latestSeqByKey.delete(key);
         }
       }

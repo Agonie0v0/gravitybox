@@ -58,14 +58,22 @@ export async function exportUsageEventsStream(
   let writtenCount = 0;
   let headerWritten = false;
 
-  const sessionId = await opts.stream.open(opts.targetPath, opts.format);
-  let committed = false;
-
   const checkCancelled = () => {
     if (opts.signal?.aborted) {
       throw new Error(opts.messages.cancelled || opts.messages.snapshotChanged);
     }
   };
+
+  checkCancelled();
+  const sessionId = await opts.stream.open(opts.targetPath, opts.format);
+  let committed = false;
+  let aborting: Promise<void> | undefined;
+  const abortStream = () => {
+    aborting ??= opts.stream.abort(sessionId).catch(() => {});
+    return aborting;
+  };
+  const onAbort = () => { void abortStream(); };
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
 
   try {
     let page = 0;
@@ -113,39 +121,21 @@ export async function exportUsageEventsStream(
         throw new Error(opts.messages.snapshotChanged);
       }
 
+      const returnedId = typeof pageRes.snapshot_id === 'string' ? pageRes.snapshot_id.trim() : '';
+      const generatedAt = pageRes.generated_at;
+      if (!returnedId || typeof generatedAt !== 'number' || !Number.isSafeInteger(generatedAt) || generatedAt <= 0 ||
+          !Number.isSafeInteger(pageRes.total) || pageRes.total < 0 ||
+          (lockedSnapshotId !== null && returnedId !== lockedSnapshotId) ||
+          (lockedGeneratedAt !== null && generatedAt !== lockedGeneratedAt) ||
+          (lockedTotal !== null && pageRes.total !== lockedTotal)) {
+        throw new Error(opts.messages.snapshotChanged);
+      }
       if (page === 0) {
-        if (pageRes.snapshot_id) {
-          if (lockedSnapshotId && pageRes.snapshot_id !== lockedSnapshotId) {
-            throw new Error(opts.messages.snapshotChanged);
-          }
-          lockedSnapshotId = pageRes.snapshot_id;
-          snapId = pageRes.snapshot_id;
-          opts.onSnapshotId?.(pageRes.snapshot_id);
-        }
-        if (typeof pageRes.generated_at === 'number' && Number.isFinite(pageRes.generated_at)) {
-          lockedGeneratedAt = pageRes.generated_at;
-        }
-        if (typeof pageRes.total !== 'number' || !Number.isSafeInteger(pageRes.total) || pageRes.total < 0) {
-          throw new Error(opts.messages.snapshotChanged);
-        }
+        lockedSnapshotId = returnedId;
+        snapId = returnedId;
+        lockedGeneratedAt = generatedAt;
         lockedTotal = pageRes.total;
-      } else {
-        const snapshotChanged = Boolean(
-          lockedSnapshotId && pageRes.snapshot_id && pageRes.snapshot_id !== lockedSnapshotId,
-        );
-        const generatedChanged = Boolean(
-          lockedGeneratedAt !== null &&
-            typeof pageRes.generated_at === 'number' &&
-            Number.isFinite(pageRes.generated_at) &&
-            pageRes.generated_at !== lockedGeneratedAt,
-        );
-        const totalChanged =
-          typeof pageRes.total !== 'number' ||
-          !Number.isSafeInteger(pageRes.total) ||
-          pageRes.total !== lockedTotal;
-        if (snapshotChanged || generatedChanged || totalChanged) {
-          throw new Error(opts.messages.snapshotChanged);
-        }
+        opts.onSnapshotId?.(returnedId);
       }
 
       if (pageRes.scope) exportScope = pageRes.scope;
@@ -199,7 +189,9 @@ export async function exportUsageEventsStream(
           const parts: string[] = [];
           for (let i = 0; i < batch.length; i += 1) {
             const prefix = writtenCount + i > 0 ? ',\n    ' : '    ';
-            parts.push(`${prefix}${JSON.stringify(batch[i])}`);
+            parts.push(`${prefix}${JSON.stringify(batch[i], (_key, value) =>
+              opts.maskAccountText && typeof value === 'string' ? opts.maskAccountText(value) : value
+            )}`);
           }
           await opts.stream.write(sessionId, parts.join(''));
         }
@@ -227,6 +219,7 @@ export async function exportUsageEventsStream(
 
     checkCancelled();
     await opts.stream.commit(sessionId);
+    checkCancelled();
     committed = true;
 
     return {
@@ -236,8 +229,7 @@ export async function exportUsageEventsStream(
       snapshotId: lockedSnapshotId,
     };
   } finally {
-    if (!committed) {
-      await opts.stream.abort(sessionId).catch(() => {});
-    }
+    opts.signal?.removeEventListener('abort', onAbort);
+    if (!committed) await abortStream();
   }
 }

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile, readFile, mkdir, chmod } from 'node:fs/promises';
-import { existsSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -1014,21 +1015,33 @@ test('1B-18~1B-22: 历史 executor_metadata 单行容错、count 去重、明细
       accounts: [],
       now: 1_760_010_000,
     });
-    // 让 ratesMirrorPath 变成目录以模拟 writeRateLocksJsonMirror 原子改名失败
-    await rm(ratesMirrorPath);
-    await mkdir(ratesMirrorPath);
-    assert.throws(() =>
-      revalueLedger(revDb, revLedger.path, {
-        action: 'apply',
-        confirmed: true,
-        previewId: preview.previewId,
-        prices: newPrices,
-        accounts: [],
-        now: 1_760_010_000,
-      })
-    );
-    // 清理异常目录后验证 receipt 已处于 applied 状态，可顺利执行 restore
-    await rm(ratesMirrorPath, { recursive: true, force: true });
+    // 模拟 SQLite 提交后替换 ratesMirrorPath 时原子改名失败（不篡改提交前镜像校验）
+    const originalRenameSync = fs.renameSync;
+    fs.renameSync = (src, dest) => {
+      if (dest === ratesMirrorPath) {
+        throw Object.assign(new Error('fixture denied mirror rename'), { code: 'EACCES' });
+      }
+      return originalRenameSync(src, dest);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(
+        () =>
+          revalueLedger(revDb, revLedger.path, {
+            action: 'apply',
+            confirmed: true,
+            previewId: preview.previewId,
+            prices: newPrices,
+            accounts: [],
+            now: 1_760_010_000,
+          }),
+        { code: 'EACCES' }
+      );
+    } finally {
+      fs.renameSync = originalRenameSync;
+      syncBuiltinESMExports();
+    }
+    // 恢复文件系统后，通过 SQLite revalue_journal 仍可顺利执行 restore 回滚至 $1.0
     const restored = revalueLedger(revDb, revLedger.path, {
       action: 'restore',
       confirmed: true,

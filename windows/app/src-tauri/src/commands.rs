@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
@@ -692,7 +692,9 @@ struct ExportStreamSession {
     target_path: PathBuf,
     format: String,
     state_dir: PathBuf,
-    last_activity: std::time::Instant,
+    expires_at: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    committing: bool,
 }
 
 const MAX_ACTIVE_EXPORT_STREAMS: usize = 8;
@@ -704,31 +706,48 @@ fn export_stream_registry() -> &'static Mutex<HashMap<String, ExportStreamSessio
     EXPORT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn remove_export_temp(path: &Path) {
+    if !path.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn cancel_export_session(map: &mut HashMap<String, ExportStreamSession>, id: &str) {
+    if let Some(session) = map.get(id) {
+        session.cancelled.store(true, Ordering::Release);
+        // A commit owns the open handle until sync finishes. It also owns cleanup on Windows.
+        if session.committing {
+            return;
+        }
+    }
+    if let Some(session) = map.remove(id) {
+        drop(session.file);
+        remove_export_temp(&session.temp_path);
+    }
+}
+
 pub fn cleanup_all_export_streams() {
     if let Ok(mut map) = export_stream_registry().lock() {
-        for (_, session) in map.drain() {
-            drop(session.file);
-            if !session.temp_path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&session.temp_path);
-            }
+        let ids: Vec<_> = map.keys().cloned().collect();
+        for id in ids {
+            cancel_export_session(&mut map, &id);
         }
     }
 }
 
+fn export_stream_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(EXPORT_STREAM_IDLE_TTL_SECS)
+}
+
 fn evict_stale_export_streams(map: &mut HashMap<String, ExportStreamSession>) {
-    let ttl = std::time::Duration::from_secs(EXPORT_STREAM_IDLE_TTL_SECS);
+    let now = std::time::Instant::now();
     let stale_ids: Vec<String> = map
         .iter()
-        .filter(|(_, sess)| sess.last_activity.elapsed() > ttl)
+        .filter(|(_, sess)| !sess.committing && sess.expires_at <= now)
         .map(|(id, _)| id.clone())
         .collect();
     for id in stale_ids {
-        if let Some(sess) = map.remove(&id) {
-            drop(sess.file);
-            if !sess.temp_path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&sess.temp_path);
-            }
-        }
+        cancel_export_session(map, &id);
     }
 }
 
@@ -765,7 +784,9 @@ fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Res
                 target_path: target.clone(),
                 format: ext.to_string(),
                 state_dir: state_dir.to_path_buf(),
-                last_activity: std::time::Instant::now(),
+                expires_at: export_stream_deadline(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                committing: false,
             },
         );
     }
@@ -804,7 +825,7 @@ fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Res
     if let Some(slot) = map.get_mut(&session_id) {
         slot.file = Some(file);
         slot.temp_path = tmp;
-        slot.last_activity = std::time::Instant::now();
+        slot.expires_at = export_stream_deadline();
     } else {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
@@ -818,79 +839,77 @@ fn write_export_stream_chunk(session_id: &str, chunk: &str) -> Result<(), String
     let mut map = export_stream_registry()
         .lock()
         .map_err(|_| "导出会话锁异常".to_string())?;
+    evict_stale_export_streams(&mut map);
     let write_res = {
         let session = map
             .get_mut(session_id)
             .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
-        session.last_activity = std::time::Instant::now();
         let file = session
             .file
             .as_mut()
             .ok_or_else(|| "导出文件句柄尚未就绪".to_string())?;
+        session.expires_at = export_stream_deadline();
         file.write_all(chunk.as_bytes())
     };
     if let Err(err) = write_res {
-        if let Some(removed) = map.remove(session_id) {
-            drop(removed.file);
-            if !removed.temp_path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&removed.temp_path);
-            }
-        }
+        cancel_export_session(&mut map, session_id);
         return Err(format!("文件写入失败: {}", err));
     }
     Ok(())
 }
 
 fn commit_export_stream_checked(session_id: &str) -> Result<(), String> {
-    let session = {
+    commit_export_stream_with_sync(session_id, std::fs::File::sync_all)
+}
+
+fn commit_export_stream_with_sync(
+    session_id: &str,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let (file, cancelled, temp_path) = {
         let mut map = export_stream_registry()
             .lock()
             .map_err(|_| "导出会话锁异常".to_string())?;
-        map.remove(session_id)
-            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?
+        evict_stale_export_streams(&mut map);
+        let session = map
+            .get_mut(session_id)
+            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
+        let file = session.file.take().ok_or_else(|| "导出文件句柄无效".to_string())?;
+        session.committing = true;
+        (file, Arc::clone(&session.cancelled), session.temp_path.clone())
     };
-    let file = match session.file {
-        Some(f) => f,
-        None => {
-            if !session.temp_path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&session.temp_path);
-            }
-            return Err("导出文件句柄无效".to_string());
-        }
-    };
-    let sync_res = file.sync_all();
+    let sync_result = sync(&file);
     drop(file);
-    if let Err(err) = sync_res {
-        let _ = std::fs::remove_file(&session.temp_path);
-        return Err(format!("文件落盘失败: {}", err));
-    }
-    // Re-validate destination boundary right before atomic replacement to defeat symlink/junction TOCTOU swaps.
-    let validated_target = match validate_export_save_path(
-        &session.target_path.to_string_lossy(),
-        &session.state_dir,
-        &session.format,
-    ) {
-        Ok(t) => t,
-        Err(err) => {
-            let _ = std::fs::remove_file(&session.temp_path);
-            return Err(err);
+
+    let result = (|| {
+        let mut map = export_stream_registry()
+            .lock()
+            .map_err(|_| "导出会话锁异常".to_string())?;
+        let session = map
+            .remove(session_id)
+            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
         }
-    };
-    if let Err(err) = atomic_replace_file(&session.temp_path, &validated_target) {
-        let _ = std::fs::remove_file(&session.temp_path);
-        return Err(format!("文件保存失败: {}", err));
+        sync_result.map_err(|err| format!("文件落盘失败: {}", err))?;
+        let target = validate_export_save_path(
+            &session.target_path.to_string_lossy(),
+            &session.state_dir,
+            &session.format,
+        )?;
+        // Keep the registry lock through replacement to linearize publish against cancellation.
+        atomic_replace_file(&session.temp_path, &target)
+            .map_err(|err| format!("文件保存失败: {}", err))
+    })();
+    if result.is_err() {
+        remove_export_temp(&temp_path);
     }
-    Ok(())
+    result
 }
 
 fn abort_export_stream_checked(session_id: &str) {
     if let Ok(mut map) = export_stream_registry().lock() {
-        if let Some(session) = map.remove(session_id) {
-            drop(session.file);
-            if !session.temp_path.as_os_str().is_empty() {
-                let _ = std::fs::remove_file(&session.temp_path);
-            }
-        }
+        cancel_export_session(&mut map, session_id);
     }
 }
 
@@ -1141,8 +1160,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    static EXPORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn export_stream_writes_atomically_and_cleans_up_on_abort() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
         let base = std::env::temp_dir().join(format!("gb-stream-export-test-{}", std::process::id()));
         let state_dir = base.join("state");
         let export_dir = base.join("exports");
@@ -1187,4 +1209,45 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn export_stream_cancels_while_sync_is_pending_and_evicts_idle_sessions() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-race-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("target.csv");
+        std::fs::write(&target, "original").unwrap();
+        let target_string = target.to_string_lossy();
+        let session = open_export_stream_checked(&target_string, "csv", &state).unwrap();
+        write_export_stream_chunk(&session, "replacement").unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id = session.clone();
+        let commit = std::thread::spawn(move || commit_export_stream_with_sync(&id, |_| {
+            started_tx.send(()).unwrap();
+            continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Ok(())
+        }));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        cleanup_all_export_streams();
+        continue_tx.send(()).unwrap();
+        assert!(commit.join().unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+
+        for operation in [write_export_stream_chunk as fn(&str, &str) -> Result<(), String>,
+            |session, _| commit_export_stream_checked(session)] {
+            let id = open_export_stream_checked(&target_string, "csv", &state).unwrap();
+            {
+                let mut map = export_stream_registry().lock().unwrap();
+                map.get_mut(&id).unwrap().expires_at = std::time::Instant::now();
+            }
+            assert!(operation(&id, "must not be written").is_err());
+            assert!(!export_stream_registry().lock().unwrap().contains_key(&id));
+        }
+        assert!(!std::fs::read_dir(&base).unwrap().filter_map(Result::ok)
+            .any(|item| item.file_name().to_string_lossy().contains(".tmp.")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
 }

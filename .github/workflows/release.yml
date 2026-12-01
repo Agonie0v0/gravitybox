@@ -52,7 +52,7 @@ jobs:
         with:
           node-version: 22
       - name: Inspect Uploaded Draft Metadata
-        run: node tools/release-control.mjs inspect
+        run: node tools/release-control.mjs inspect --require-all-platforms
 
   build-draft:
     name: Verify & Prepare Draft DMG

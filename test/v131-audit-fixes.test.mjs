@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, copyFile, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { UsageLedger } from '../dist/usage-ledger.js';
@@ -889,7 +891,7 @@ test('R2-1: 半小时时区(Kolkata)与30分钟夏令时(Lord Howe)下 SQL 下�
 
   await writeFile(scriptPath, `
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { UsageLedger } from ${JSON.stringify(ledgerUrl)};
 import { aggregateLedger, invalidateAggregateIndexCache, stepEventIndexBackfill } from ${JSON.stringify(aggUrl)};
@@ -1493,6 +1495,21 @@ test('R3-1: 大账本(>50k) revalue apply/restore 遵守有界镜像上限不触
   assert.ok(Math.abs(restored.after - totalRows * 0.002) < 1e-6);
 });
 
+function denyReceiptWrite(reviewsDir, fn) {
+  const original = fs.writeFileSync;
+  fs.writeFileSync = (target, ...args) => {
+    if (typeof target === 'string' && dirname(target) === reviewsDir && /\.json\..+\.tmp$/.test(basename(target))) {
+      throw Object.assign(new Error('fixture denied receipt write'), { code: 'EACCES' });
+    }
+    return original(target, ...args);
+  };
+  syncBuiltinESMExports();
+  try { return fn(); } finally {
+    fs.writeFileSync = original;
+    syncBuiltinESMExports();
+  }
+}
+
 test('R3-2: revalue apply 在 SQLite 提交后遭遇回执目录 EACCES，恢复权限后可经 ledger_meta.revalue_journal 完成撤销与幂等续写', async (t) => {
   const dir = await createSandbox(t, 'gb-r3-journal-');
   const now = Math.floor(Date.now() / 1000);
@@ -1521,18 +1538,12 @@ test('R3-2: revalue apply 在 SQLite 提交后遭遇回执目录 EACCES，恢复
   const dbPath = join(dir, 'usage-ledger-v2.sqlite');
   const reviewsDir = join(dir, 'ledger-reviews');
   const db = new DatabaseSync(dbPath);
-  t.after(async () => {
-    await chmod(reviewsDir, 0o700).catch(() => {});
-    db.close();
-  });
+  t.after(() => db.close());
 
   const pv1 = revalueLedger(db, dbPath, { action: 'preview', mode: 'force_all', prices: newPrices, accountId: 'all', accounts, now });
-  await chmod(reviewsDir, 0o500);
-  t.after(() => chmod(reviewsDir, 0o700).catch(() => {}));
-  // 目录不可写时，SQLite 事务仍提交但写回执失败抛错
-  assert.throws(() => revalueLedger(db, dbPath, { action: 'apply', previewId: pv1.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now }));
-
-  await chmod(reviewsDir, 0o700);
+  assert.throws(() => denyReceiptWrite(reviewsDir, () => revalueLedger(db, dbPath, {
+    action: 'apply', previewId: pv1.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now,
+  })), { code: 'EACCES' });
   // 1) 回执仍无 phase='applied' 时，通过 revalue_journal 必须允许直接 restore 回滚！
   const receiptBeforeRecovery = JSON.parse(await readFile(join(reviewsDir, `${pv1.previewId}.json`), 'utf8'));
   assert.equal(receiptBeforeRecovery.phase, undefined);
@@ -1543,9 +1554,9 @@ test('R3-2: revalue apply 在 SQLite 提交后遭遇回执目录 EACCES，恢复
 
   // 2) 幂等 apply 续写回执测试
   const pv2 = revalueLedger(db, dbPath, { action: 'preview', mode: 'force_all', prices: newPrices, accountId: 'all', accounts, now });
-  await chmod(reviewsDir, 0o500);
-  assert.throws(() => revalueLedger(db, dbPath, { action: 'apply', previewId: pv2.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now }));
-  await chmod(reviewsDir, 0o700);
+  assert.throws(() => denyReceiptWrite(reviewsDir, () => revalueLedger(db, dbPath, {
+    action: 'apply', previewId: pv2.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now,
+  })), { code: 'EACCES' });
   const replayedApply = revalueLedger(db, dbPath, { action: 'apply', previewId: pv2.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now });
   assert.ok(Math.abs(replayedApply.after - 0.01) < 1e-9);
   const receiptAfterReplay = JSON.parse(await readFile(join(reviewsDir, `${pv2.previewId}.json`), 'utf8'));
@@ -1834,15 +1845,20 @@ test('R4-1: apply 写回执遭遇 EACCES 后再连续创建 6 次新 preview，r
   const dbPath = join(dir, 'usage-ledger-v2.sqlite');
   const reviewsDir = join(dir, 'ledger-reviews');
   const db = new DatabaseSync(dbPath);
-  t.after(async () => {
-    await chmod(reviewsDir, 0o700).catch(() => {});
-    db.close();
-  });
+  t.after(() => db.close());
 
+  const mirrorPath = join(dir, 'usage-rate-locks.json');
+  const sourceMirror = JSON.stringify({ version: 1, entries: {} });
+  await writeFile(mirrorPath, sourceMirror);
   const targetPreview = revalueLedger(db, dbPath, { action: 'preview', mode: 'force_all', prices: newPrices, accountId: 'all', accounts, now });
-  await chmod(reviewsDir, 0o500);
-  assert.throws(() => revalueLedger(db, dbPath, { action: 'apply', previewId: targetPreview.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now }));
-  await chmod(reviewsDir, 0o700);
+  const transition = action => revalueLedger(db, dbPath, {
+    action, previewId: targetPreview.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now,
+  });
+  assert.throws(() => denyReceiptWrite(reviewsDir, () => transition('apply')), { code: 'EACCES' });
+  const appliedMirror = await readFile(mirrorPath, 'utf8');
+  assert.notEqual(appliedMirror, sourceMirror);
+  const journal = JSON.parse(db.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get().value);
+  assert.equal(journal.appliedRateDigest, createHash('sha256').update(appliedMirror).digest('hex'));
 
   // 连续生成 6 次新预览（超出最多保留 4 个旧预览的轮转上限）
   for (let i = 0; i < 6; i++) {
@@ -1861,8 +1877,11 @@ test('R4-1: apply 写回执遭遇 EACCES 后再连续创建 6 次新 preview，r
   assert.ok(files.includes(`${targetPreview.previewId}.json`), '受 revalue_journal 保护的回执不得被预览轮转删除');
   assert.ok(files.includes(`${targetPreview.previewId}-before.sqlite`), '受 revalue_journal 保护的撤销备份不得被轮转删除');
 
-  // 随后仍可正常撤销恢复至 $0.001
-  const restored = revalueLedger(db, dbPath, { action: 'restore', previewId: targetPreview.previewId, confirmed: true, prices: newPrices, accountId: 'all', accounts, now });
+  // An interrupted restore still preserves the receipt and can be re-run independently.
+  assert.throws(() => denyReceiptWrite(reviewsDir, () => transition('restore')), { code: 'EACCES' });
+  assert.equal(await readFile(mirrorPath, 'utf8'), sourceMirror);
+  for (let i = 0; i < 6; i++) revalueLedger(db, dbPath, { action: 'preview', prices: newPrices, accounts, now });
+  const restored = transition('restore');
   assert.ok(Math.abs(restored.after - 0.001) < 1e-9);
   const agg = aggregateLedger(db, { prices: oldPrices, accountId: 'all', accounts, now, cacheKey: 'r4-restored' });
   assert.ok(Math.abs(agg.all_time.estimated_usd - 0.001) < 1e-9);
@@ -1926,3 +1945,323 @@ test('R4-2: 无间隙连续前景请求超过饥饿阈值时，队列直接预�
 
 
 
+
+test('revalue rejects external mirror drift without writing, validates recovery digests and cleans same-ID receipt temps', async t => {
+  const dir = await createSandbox(t);
+  const ledger = new UsageLedger(dir);
+  t.after(() => ledger.close());
+  const key = shaKey('mirror-observed');
+  const rate = (input) => ({ model: 'audit-model', input, output: 0, cached: 0 });
+  const old = rate(2), prices = { 'audit-model': rate(4) };
+  const now = Math.floor(Date.now() / 1000);
+  await ledger.save([{ event_key: key, source_id: 'source', model: 'audit-model', input_tokens: 1000,
+    output_tokens: 0, cached_tokens: 0, total_tokens: 1000, timestamp_seconds: now - 30 }], { billingPrices: { 'audit-model': old } });
+  const path = join(dir, 'usage-rate-locks.json');
+  const mirror = usd => JSON.stringify({ version: 1, profiles: [old], entries: { [key]: { p: 0, usd } } });
+  const review = join(dir, 'ledger-reviews');
+  const options = { prices, accounts: [], now };
+  await writeFile(path, mirror(.002));
+  const { previewId } = await ledger.revalue({ ...options, action: 'preview' });
+  const run = action => ledger.revalue({ ...options, action, previewId, confirmed: true });
+  await writeFile(path, mirror(.099));
+  await assert.rejects(run('apply'));
+  assert.equal(await readFile(path, 'utf8'), mirror(.099));
+  assert.equal((await ledger.locks())[key].usd, .002);
+  await writeFile(path, mirror(.002));
+  const receiptPath = join(review, previewId + '.json');
+  const orphan = receiptPath + '.stale.tmp';
+  await writeFile(orphan, 'interrupted receipt');
+  await ledger.revalue({ ...options, action: 'preview' });
+  await assert.rejects(stat(orphan), { code: 'ENOENT' });
+  await run('apply');
+  const applied = await readFile(path);
+  const digest = createHash('sha256').update(applied).digest('hex');
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  const db = new DatabaseSync(ledger.path, { readOnly: true });
+  try {
+    assert.equal(receipt.appliedRateDigest, digest);
+    const journal = JSON.parse(db.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get().value);
+    assert.equal(journal.appliedRateDigest, digest);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  } finally { db.close(); }
+  await writeFile(path, mirror(.123));
+  for (const action of ['apply', 'restore']) await assert.rejects(run(action));
+  assert.equal(await readFile(path, 'utf8'), mirror(.123));
+  await writeFile(path, applied);
+  await writeFile(orphan, 'interrupted restore');
+  await run('restore');
+  await assert.rejects(stat(orphan), { code: 'ENOENT' });
+  assert.equal(await readFile(path, 'utf8'), mirror(.002));
+  await run('restore');
+});
+
+test('legacy fee mirror over 64 MiB preserves the original and reports the bound in both locales', async t => {
+  const { open } = await import('node:fs/promises');
+  const { getActiveLocale, setActiveLocale } = await import('../dist/i18n.js');
+  const dir = await createSandbox(t);
+  const ledger = new UsageLedger(dir);
+  const locale = getActiveLocale();
+  t.after(async () => { setActiveLocale(locale); await ledger.close(); });
+  const now = Math.floor(Date.now() / 1000);
+  await ledger.save([{ event_key: shaKey('oversize'), source_id: 'source', model: 'fixture',
+    input_tokens: 1, output_tokens: 0, cached_tokens: 0, total_tokens: 1, timestamp_seconds: now }]);
+  const path = join(dir, 'usage-rate-locks.json');
+  const length = 64 * 1024 * 1024 + 1;
+  const file = await open(path, 'w');
+  try { await file.truncate(length); } finally { await file.close(); }
+  for (const language of ['en', 'zh-Hans']) {
+    setActiveLocale(language);
+    const ops = { now, accounts: [], prices: {} };
+    const error = e => /64 MiB/.test(e.message) && !/preview|预览/i.test(e.message);
+    await assert.rejects(ledger.aggregate(ops), error);
+    await assert.rejects(ledger.revalue({ ...ops, action: 'preview' }), error);
+  }
+  assert.equal((await stat(path)).size, length);
+});
+
+test('manual refresh observes same-inode restore with only rateRevision rolling back', async t => {
+  const dir = await createSandbox(t);
+  const seeded = new UsageLedger(dir);
+  const now = Math.floor(Date.now() / 1000);
+  const key = shaKey('fee-only-restore');
+  const model = 'gemini-4-neon';
+  const prices = input => ({ [model]: { model, input, output: 0, cached: 0 } });
+  await seeded.save([{ event_key: key, source_id: 'fixture', model, input_tokens: 1000,
+    output_tokens: 0, cached_tokens: 0, total_tokens: 1000, timestamp_seconds: now - 30 }], { billingPrices: prices(2) });
+  await seeded.close();
+  const checkpoint = () => {
+    const db = new DatabaseSync(seeded.path);
+    try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } finally { db.close(); }
+  };
+  checkpoint();
+  const backup = await readFile(seeded.path);
+  const manager = new UsageStatsManager({ stateDir: dir, geminiDir: join(dir, 'empty') });
+  t.after(() => manager.shutdown());
+  await manager.savePricingTable(prices(4));
+  const { previewId } = await manager.previewRevalueHistory();
+  await manager.revalueHistory(true, { previewId });
+  assert.equal((await manager.getUsageSummary(true)).all_time.estimated_usd, .004);
+  const before = await manager.ledger.ledgerState();
+  const inode = (await stat(seeded.path)).ino;
+  await manager.ledger.recycleWorker(5000);
+  checkpoint();
+  await writeFile(seeded.path, backup);
+  assert.equal((await stat(seeded.path)).ino, inode);
+  const after = await manager.ledger.ledgerState();
+  assert.equal(after.instanceId, before.instanceId);
+  assert.equal(after.maxSeq, before.maxSeq);
+  assert.ok(after.rateRevision < before.rateRevision);
+  assert.equal((await manager.getUsageSummary(true)).all_time.estimated_usd, .002);
+});
+
+test('scan cancellation after the final nonempty/empty await never writes an event, cache update, or receipt', async t => {
+  const fs = (await import('node:fs/promises')).default;
+  const dir = await createSandbox(t);
+  const populated = join(dir, 'full.db');
+  const empty = join(dir, 'empty.db');
+  const now = Math.floor(Date.now() / 1000);
+  createConversationDb(populated, { timestampSec: now - 10 });
+  const db = new DatabaseSync(empty);
+  db.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);');
+  db.close();
+  for (const [path, isEmpty] of [[populated, false], [empty, true]]) {
+    const ac = new AbortController();
+    const writes = [];
+    const ctx = {
+      discoveredStats: new Map(), fileCache: new Map(),
+      loadUsageLedger: async () => { if (!isEmpty) ac.abort(); },
+      upsertLedger: () => writes.push('event'),
+      setFileCacheEntry: () => writes.push('cache'),
+      markFileCacheDirty: () => writes.push('dirty'),
+      getLedgerEvent: () => undefined,
+      lookupObservedContext: () => undefined,
+      getAccounts: () => [],
+      resolveObservedAccount: () => undefined,
+    };
+    const originalLstat = fs.lstat;
+    let reads = 0;
+    if (isEmpty) {
+      fs.lstat = async (target, ...rest) => {
+        const result = await originalLstat(target, ...rest);
+        if (target === path && ++reads === 2) ac.abort();
+        return result;
+      };
+      syncBuiltinESMExports();
+    }
+    try {
+      const result = await scanDatabaseEvents(ctx, path, true, ac.signal);
+      assert.equal(ac.signal.aborted, true);
+      assert.equal(result.hasError, true);
+      assert.deepEqual(result.events, []);
+      assert.deepEqual(writes, []);
+      assert.equal(result.sourceReceipt, undefined);
+    } finally {
+      fs.lstat = originalLstat;
+      syncBuiltinESMExports();
+    }
+  }
+});
+
+test('deleting the ledger directory after backfill checks the file never recreates it', async t => {
+  const { Worker } = await import('node:worker_threads');
+  const dir = await createSandbox(t);
+  const ledger = new UsageLedger(dir);
+  await ledger.save([{ event_key: 'backfill-delete', source_id: 'fixture', model: 'fixture', input_tokens: 1, output_tokens: 0,
+    cached_tokens: 0, total_tokens: 1, timestamp_seconds: 1750000000 }]);
+  await ledger.close();
+  const worker = new Worker(`
+    const { workerData } = require('node:worker_threads');
+    const fs = require('node:fs');
+    const stat = fs.lstatSync;
+    fs.lstatSync = (path, ...rest) => {
+      const result = stat(path, ...rest);
+      if (path === workerData.path) fs.rmSync(workerData.dir, { recursive: true, force: true });
+      return result;
+    };
+    require('node:module').syncBuiltinESMExports();
+    import(workerData.module);
+  `, { eval: true, workerData: { path: ledger.path, dir, module: new URL('../dist/usage-ledger-worker.js', import.meta.url).href } });
+  t.after(() => worker.terminate());
+  const reply = await new Promise((resolve, reject) => {
+    worker.once('message', resolve);
+    worker.once('error', reject);
+    worker.postMessage({ id: 'backfill', path: ledger.path, legacyPath: join(dir, 'usage-ledger.json'), operation: 'backfill-index-step' });
+  });
+  assert.deepEqual(reply, { id: 'backfill', ok: true, value: { done: true, processed: 0, ready: false } });
+  await assert.rejects(stat(dir), { code: 'ENOENT' });
+});
+
+test('status environment deltas reject a previous process instance with an identical revision', () => {
+  const old = new EnvironmentRegistry(), restarted = new EnvironmentRegistry();
+  const rev = old.getRevision();
+  assert.equal(restarted.getRevision(), rev);
+  assert.notEqual(old.instanceId, restarted.instanceId);
+  assert.equal(old.matchesStatusRevision(rev, old.instanceId), true);
+  assert.equal(restarted.matchesStatusRevision(rev, old.instanceId), false);
+  assert.equal(restarted.matchesStatusRevision(rev, restarted.instanceId), true);
+  assert.equal(restarted.matchesStatusRevision(rev, undefined), true, 'legacy numeric handshake');
+  assert.equal(restarted.matchesStatusRevision(rev + 1, restarted.instanceId), false);
+});
+
+test('bilingual release README carries current version, browser E2E prerequisite and export-masking guarantee without conflict markers', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const version = pkg.version;
+  assert.ok(typeof version === 'string' && version.length > 0);
+  const expectations = [
+    ['README.md', /request-log exports/],
+    ['README_ZH.md', /请求明细导出/],
+  ];
+  for (const [name, exportPattern] of expectations) {
+    const content = await readFile(new URL(`../${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(content, /^(<<<<<<<|=======|>>>>>>>)/m);
+    assert.ok(content.includes(`**GravityBox v${version}**`), `${name} missing **GravityBox v${version}**`);
+    assert.equal(content.includes('**GravityBox v1.3.0**'), false, `${name} still mentions **GravityBox v1.3.0**`);
+    assert.ok(content.includes('node tools/setup-test-browser.mjs'), `${name} missing setup-test-browser prerequisite`);
+    assert.match(content, exportPattern);
+  }
+});
+
+test('release docs specify single-week timing and manual Scoop dispatch; packaging pins and verifies checkout', async () => {
+  for (const [file, patterns] of [
+    ['CHANGELOG.md', [/10 万条账本索引就绪后的单周热筛选基准为 5–15 ms/]],
+    ['tools/scoop/README.md', [/GITHUB_TOKEN/, /workflow_dispatch/, /PAT/]],
+    ['.github/workflows/package-windows.yml', [/inputs\.ref \|\| github\.ref/, /git rev-parse --verify HEAD/, /Checked-out commit/, /GITHUB_STEP_SUMMARY/]],
+  ]) {
+    const content = await readFile(new URL('../' + file, import.meta.url), 'utf8');
+    for (const pattern of patterns) assert.match(content, pattern);
+  }
+});
+
+async function loadWindowsContract(name, dependency) {
+  const ts = (await import('typescript')).default;
+  const src = await readFile(new URL('../windows/app/src/lib/' + name + '.ts', import.meta.url), 'utf8');
+  const js = ts.transpileModule(dependency ? src.replace("'./csv'", JSON.stringify(dependency)) : src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return 'data:text/javascript;base64,' + Buffer.from(js).toString('base64');
+}
+
+test('Windows aborts a pending commit and rejects missing first/subsequent snapshot metadata', async () => {
+  const { exportUsageEventsStream } = await import(await loadWindowsContract('usage-log-export', await loadWindowsContract('csv')));
+  const email = 'private-fixture@example.invalid';
+  const response = { total: 1, snapshot_id: 'fixture', generated_at: 1750000000, rows: [{ account_email: email, nested: { ownerEmail: email }, total_tokens: 1 }] };
+  const options = {
+    targetPath: 'fixture.json', format: 'json', period: 'all', query: '', defaultScope: 'All',
+    environmentId: 'all', accountId: 'all', initialSnapshotId: 'fixture', pageSize: 1,
+    messages: { snapshotChanged: 'snapshot changed', incomplete: () => 'incomplete', cancelled: 'cancelled' },
+  };
+  let start, finish, cancelled;
+  const started = new Promise(resolve => { start = resolve; });
+  const finished = new Promise(resolve => { finish = resolve; });
+  const abortCalled = new Promise(resolve => { cancelled = resolve; });
+  const ac = new AbortController();
+  let aborts = 0;
+  const run = exportUsageEventsStream({
+    ...options, signal: ac.signal, fetchPage: async () => response,
+    stream: { open: async () => 'id', write: async () => {}, commit: async () => { start(); await finished; },
+      abort: async () => { aborts++; cancelled(); } },
+  });
+  await started;
+  ac.abort();
+  await abortCalled;
+  finish();
+  await assert.rejects(run, /cancelled/);
+  assert.equal(aborts, 1);
+
+  for (const key of ['snapshot_id', 'generated_at']) {
+    for (const missingPage of [0, 1]) {
+      let page = 0, abort = 0;
+      await assert.rejects(exportUsageEventsStream({
+        ...options,
+        fetchPage: async () => ({ ...response, total: 2, ...(page++ === missingPage ? { [key]: undefined } : {}) }),
+        stream: { open: async () => 'id', write: async () => {}, commit: async () => assert.fail('committed missing metadata'),
+          abort: async () => { abort++; } },
+      }), /snapshot changed/);
+      assert.equal(abort, 1);
+    }
+  }
+
+  for (const masked of [true, false]) {
+    let text = '';
+    const out = await exportUsageEventsStream({
+      ...options, fetchPage: async () => response,
+      maskAccountText: masked ? value => value.replaceAll(email, 'masked') : undefined,
+      stream: { open: async () => 'id', write: async (_, chunk) => { text += chunk; }, commit: async () => {},
+        abort: async () => assert.fail('aborted valid stream') },
+    });
+    assert.equal(out.count, 1);
+    const row = JSON.parse(text).rows[0];
+    assert.equal(row.account_email, masked ? 'masked' : email);
+    assert.equal(row.nested.ownerEmail, masked ? 'masked' : email);
+    assert.equal(row.total_tokens, 1);
+  }
+  assert.match(await readFile(new URL('../windows/app/src/sheets/UsageLogModal.tsx', import.meta.url), 'utf8'),
+    /listen\('main-window-hidden',[\s\S]{0,140}exportAbortRef\.current\?\.abort/);
+});
+
+test('Windows rejects stale force and Dashboard period replies, including after fixed-period eviction', async () => {
+  const { UsageCacheCoordinator } = await import(await loadWindowsContract('usage-cache-state'));
+  const coord = new UsageCacheCoordinator({ maxEntries: 4 });
+  const scopes = { isAllEnv: true, isAllAcc: true };
+  const force = coord.beginRequest('today', 'today', true);
+  const dashboard = coord.beginDashboardRequest();
+  const week = coord.beginRequest('7d', '7d', false);
+  const weekRow = { summary: { requestCount: 7 } };
+  const oldRow = { summary: { requestCount: 1 } };
+  coord.commitSuccess(week, weekRow, { ...scopes, remoteSyncRevision: 2 });
+  const custom = coord.beginRequest('custom:fixture', 'custom', false);
+  coord.commitSuccess(custom, weekRow, { ...scopes, remoteSyncRevision: 2 });
+  const forced = coord.commitSuccess(force, { ...oldRow, periods: { '7d': oldRow } }, { ...scopes, remoteSyncRevision: 1 });
+  assert.equal(forced.acceptedPeriods['7d'], undefined);
+  assert.equal(coord.cache.get('7d').data, weekRow);
+  assert.equal(coord.cache.get('custom:fixture').data, weekRow);
+  for (let index = 0; index < 5; index++) {
+    const token = coord.beginRequest('custom:' + index, 'custom', false);
+    coord.commitSuccess(token, oldRow, { ...scopes, remoteSyncRevision: 2 });
+  }
+  assert.equal(coord.cache.has('7d'), false);
+  assert.deepEqual(coord.commitDashboardPeriods(dashboard, { '7d': oldRow }, 1), {});
+  const freshDashboard = coord.beginDashboardRequest();
+  assert.equal(coord.commitDashboardPeriods(freshDashboard, { '7d': weekRow }, 3)['7d'], weekRow);
+  assert.match(await readFile(new URL('../windows/app/src/context/AppContext.tsx', import.meta.url), 'utf8'), /commitDashboardPeriods\(usageToken,/);
+});

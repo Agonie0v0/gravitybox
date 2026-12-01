@@ -24,4 +24,4 @@ node tools/update-scoop-manifest.mjs \
 1. 创建公开仓库 `Enzoo404/scoop-bucket`（包含 `bucket/` 目录）。
 2. 在主仓库配置最小权限 Fine-grained PAT Secret：`SCOOP_BUCKET_TOKEN`（仅授予 `Enzoo404/scoop-bucket` 的 `Contents: Read and write`）。
 3. 将 [sync-scoop-bucket.yml.example](./sync-scoop-bucket.yml.example) 复制至 `.github/workflows/sync-scoop-bucket.yml` 并合入 `main`。
-4. 后续正式 Release 公开且附挂 `GravityBox-<ver>-win-x64.zip.sha256` 时，将自动校验并更新 `bucket/gravitybox.json`。
+4. 正式 Release 附挂 `GravityBox-<ver>-win-x64.zip.sha256` 后，可同步校验并更新 `bucket/gravitybox.json`。默认 `GITHUB_TOKEN` 发布产生的 `release: published` 事件不会触发下游工作流。请从 `main` 手动运行 **Sync Scoop Bucket**（`workflow_dispatch`）并填写标签，或为公开 Release 的工作流配置可触发工作流、具备最小所需权限的自定义 PAT。

@@ -181,7 +181,14 @@ export class UsageLedger {
                 if (!existsSync(this.path)) {
                     return { done: true, processed: 0, ready: false } as unknown as T;
                 }
-                return withProcessLease(this.path + '.lock', runWithTerminateBarrier);
+                try {
+                    return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(this.path)) {
+                        return { done: true, processed: 0, ready: false } as unknown as T;
+                    }
+                    throw error;
+                }
             }
             if (!['load', 'review', 'locks', 'receipts', 'local-source-receipts', 'ledger-state', 'version'].includes(operation)) {
                 await mkdir(this.stateDir, { recursive: true, mode: 0o700 });

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs';
+import { closeSync, copyFileSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { isUnpricedZeroSentinel, safeRollback, type AggregateOptions } from './usage-aggregate.js';
@@ -8,10 +8,11 @@ import { resolveDatabaseModelFullName } from './usage-types.js';
 import { bt } from './i18n.js';
 
 const REVALUE_RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
-function renameFileSyncWithRetry(src: string, dest: string): void {
+function renameFileSyncWithRetry(src: string, dest: string, beforeReplace?: () => void): void {
     const maxRetries = process.platform === 'win32' ? 6 : 0;
     const sleepBuf = maxRetries > 0 ? new Int32Array(new SharedArrayBuffer(4)) : null;
     for (let attempt = 0; ; attempt++) {
+        beforeReplace?.();
         try {
             renameSync(src, dest);
             return;
@@ -32,7 +33,52 @@ function feesDigest(db: DatabaseSync): string {
     return hash.digest('hex');
 }
 function revision(db: DatabaseSync): number { return Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n); }
-export function writeRateLocksJsonMirror(db: DatabaseSync, ratesPath: string): void {
+const MAX_LEGACY_RATES_JSON_BYTES = 64 * 1024 * 1024;
+
+export function readRateMirror(path: string): Buffer | null {
+    let stat;
+    try { stat = lstatSync(path); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+    }
+    const mismatchedFile = () => Error(bt('ledger.err.file_identity_mismatch'));
+    if (!stat.isFile() || stat.isSymbolicLink()) throw mismatchedFile();
+    let fd: number;
+    try { fd = openSync(path, 'r'); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+    }
+    try {
+        const current = fstatSync(fd);
+        if (!current.isFile() || current.dev !== stat.dev || current.ino !== stat.ino) throw mismatchedFile();
+        if (current.size > MAX_LEGACY_RATES_JSON_BYTES) throw Error(bt('ledger.err.legacy_rates_budget'));
+        const bytes = Buffer.allocUnsafe(current.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+            const read = readSync(fd, bytes, offset, bytes.length - offset, offset);
+            if (read === 0) throw mismatchedFile();
+            offset += read;
+        }
+        const after = fstatSync(fd);
+        if (after.size > MAX_LEGACY_RATES_JSON_BYTES) throw Error(bt('ledger.err.legacy_rates_budget'));
+        if (after.size !== current.size || after.mtimeMs !== current.mtimeMs) throw mismatchedFile();
+        return bytes;
+    } finally {
+        closeSync(fd);
+    }
+}
+
+function rateMirrorDigest(bytes: Buffer | null): string | null {
+    return bytes === null ? null : createHash('sha256').update(bytes).digest('hex');
+}
+
+function currentRateMirrorDigest(path: string): string | null {
+    return rateMirrorDigest(readRateMirror(path));
+}
+
+function serializeRateLocks(db: DatabaseSync): Buffer {
     const profiles: unknown[] = [];
     const profileMap = new Map<string, number>();
     const entries: Record<string, { usd: number; p: number }> = Object.create(null);
@@ -46,10 +92,32 @@ export function writeRateLocksJsonMirror(db: DatabaseSync, ratesPath: string): v
         }
         entries[String(row.event_key)] = { usd: Number(row.usd), p: idx };
     }
-    const tmpRates = `${ratesPath}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(tmpRates, JSON.stringify({ version: 1, profiles, entries }) + '\n', { mode: 0o600 });
-    if (process.platform !== 'win32') chmodSync(tmpRates, 0o600);
-    renameFileSyncWithRetry(tmpRates, ratesPath);
+    return Buffer.from(JSON.stringify({ version: 1, profiles, entries }) + '\n');
+}
+
+function replaceFile(path: string, bytes: string | Buffer, beforeReplace?: () => void): void {
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+        writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' });
+        renameFileSyncWithRetry(tmp, path, beforeReplace);
+    } finally {
+        try { unlinkSync(tmp); } catch {}
+    }
+}
+
+export function writeRateLocksJsonMirror(db: DatabaseSync, ratesPath: string): void {
+    replaceFile(ratesPath, serializeRateLocks(db));
+}
+
+function removeReceiptTemps(reviews: string, id?: string): void {
+    try {
+        for (const name of readdirSync(reviews)) {
+            const match = name.match(/^([0-9a-f-]{36})\.json\..+\.tmp$/i);
+            if (match && (!id || match[1] === id)) {
+                try { unlinkSync(join(reviews, name)); } catch {}
+            }
+        }
+    } catch {}
 }
 
 export const MAX_RATE_LOCKS_JSON_MIRROR_ROWS = 50_000;
@@ -72,6 +140,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
     const reviews = join(dirname(path), 'ledger-reviews');
     if (options.action === 'preview') {
         mkdirSync(reviews, { recursive: true, mode: 0o700 });
+        removeReceiptTemps(reviews);
         try {
             let protectedJournalId: string | null = null;
             try {
@@ -128,7 +197,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                 }
             }
             for (const name of entries) {
-                const match = name.match(/^([0-9a-f-]{36})(?:-(?:before|candidate)\.sqlite(?:-wal|-shm)?|-rates-before\.json|\.json\..+\.tmp)$/i);
+                const match = name.match(/^([0-9a-f-]{36})(?:-(?:before|candidate)\.sqlite(?:-wal|-shm)?|-rates-before\.json)$/i);
                 if (match && !knownReceiptIds.has(match[1]!.toLowerCase())) {
                     try { unlinkSync(join(reviews, name)); } catch {}
                 }
@@ -147,12 +216,8 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         try {
             const sourceRevision = revision(db), sourceFeesDigest = feesDigest(db);
             const ratesPath = join(dirname(path), 'usage-rate-locks.json');
-            const ratesStat = existsSync(ratesPath) ? lstatSync(ratesPath) : null;
-            if (ratesStat && ratesStat.size > 64 * 1024 * 1024) {
-                throw Error(bt('ledger.err.legacy_rates_budget'));
-            }
-            const rateBytes = ratesStat ? readFileSync(ratesPath) : null;
-            const rateDigest = rateBytes ? createHash('sha256').update(rateBytes).digest('hex') : null;
+            const rateBytes = readRateMirror(ratesPath);
+            const rateDigest = rateMirrorDigest(rateBytes);
             if (rateBytes) {
                 writeFileSync(ratesBeforeFile, rateBytes, { mode: 0o600 });
             }
@@ -394,119 +459,122 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
     }
     if (!options.confirmed || !options.previewId || !/^[a-f0-9-]{36}$/.test(options.previewId))
         throw Error(bt('revalue.err.confirm_required'));
-    const receiptPath = join(reviews, options.previewId + '.json');
+    const previewId = options.previewId;
+    const receiptPath = join(reviews, previewId + '.json');
     const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
     const ratesPath = join(dirname(path), 'usage-rate-locks.json');
-    let journal: {
-        previewId?: string;
-        phase?: 'applied' | 'restored';
-        sourceRevision?: number;
-        sourceFeesDigest?: string;
-        appliedFeesDigest?: string;
-        completedAt?: string;
-    } | null = null;
+    type Journal = {
+        previewId: string;
+        phase: 'applied' | 'restored';
+        sourceRevision: number;
+        sourceFeesDigest: string;
+        appliedFeesDigest: string;
+        appliedRateDigest?: string | null;
+        completedAt: string;
+    };
+    let journal: Journal | undefined;
     try {
-        const jRow = db.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get() as { value?: unknown } | undefined;
-        if (typeof jRow?.value === 'string' && jRow.value) {
-            journal = JSON.parse(jRow.value);
-        }
-    } catch {
-        journal = null;
-    }
+        const row = db.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get();
+        const saved = typeof row?.value === 'string' ? JSON.parse(row.value) : null;
+        if (saved?.previewId === previewId) journal = saved;
+    } catch {}
 
+    const applying = options.action === 'apply';
+    const phase = applying ? 'applied' : 'restored';
     const currentRev = revision(db);
     const currentFeesDigest = feesDigest(db);
-    if (receipt.schema !== 1 || receipt.sourceRevision !== currentRev || (options.action === 'apply' && receipt.priceDigest !== digest(options.prices)))
+    if (receipt.schema !== 1 || receipt.sourceRevision !== currentRev || (applying && receipt.priceDigest !== digest(options.prices)))
         throw Error(bt('revalue.err.changed_after_preview'));
 
-    const writeReceiptAndMirror = (phase: 'applied' | 'restored', appliedFeesDigestValue: string, completedAtValue: string) => {
-        const tmpReceipt = `${receiptPath}.${process.pid}.${randomUUID()}.tmp`;
-        writeFileSync(tmpReceipt, JSON.stringify({
-            ...receipt,
-            phase,
-            appliedFeesDigest: appliedFeesDigestValue,
-            completedAt: completedAtValue,
-        }, null, 2), { mode: 0o600 });
-        if (process.platform !== 'win32') chmodSync(tmpReceipt, 0o600);
-        renameFileSyncWithRetry(tmpReceipt, receiptPath);
-        if (phase === 'restored') {
-            const beforeRatesPath = join(reviews, options.previewId + '-rates-before.json');
-            if (existsSync(beforeRatesPath)) {
-                const tmpRates = `${ratesPath}.${process.pid}.${randomUUID()}.tmp`;
-                writeFileSync(tmpRates, readFileSync(beforeRatesPath), { mode: 0o600 });
-                if (process.platform !== 'win32') chmodSync(tmpRates, 0o600);
-                renameFileSyncWithRetry(tmpRates, ratesPath);
-            } else if (receipt.rateDigest === null && existsSync(ratesPath)) {
-                unlinkSync(ratesPath);
-            }
-        } else if (existsSync(ratesPath)) {
-            syncRateLocksJsonMirrorBounded(db, ratesPath);
+    const sourceRateDigest: string | null = receipt.rateDigest;
+    const effectivePhase = journal?.phase ?? receipt.phase;
+    const effectiveFeesDigest = journal?.appliedFeesDigest ?? receipt.appliedFeesDigest;
+    const recordedAppliedRateDigest: string | null | undefined = journal?.appliedRateDigest !== undefined
+        ? journal.appliedRateDigest : receipt.appliedRateDigest;
+    const lockCount = () => Number(db.prepare('SELECT COUNT(*) AS n FROM rate_locks').get()?.n ?? 0);
+    // Old completed receipts predate appliedRateDigest. Only infer it from the
+    // verified SQLite rate set, never from the current external mirror.
+    const appliedRateDigest = recordedAppliedRateDigest === undefined && effectivePhase === 'applied'
+        && effectiveFeesDigest === currentFeesDigest && sourceRateDigest !== null
+        && lockCount() <= MAX_RATE_LOCKS_JSON_MIRROR_ROWS
+        ? rateMirrorDigest(serializeRateLocks(db)) : recordedAppliedRateDigest;
+    const diskDigest = currentRateMirrorDigest(ratesPath);
+    const rejectRateDrift = () => Error(applying ? bt('revalue.err.history_changed_after_preview') : bt('revalue.err.rates_changed_after_confirm'));
+    const replay = journal?.phase === phase && journal.appliedFeesDigest === currentFeesDigest;
+    const pendingApply = journal?.phase === 'applied' && receipt.phase !== 'applied';
+    if (replay) {
+        if (diskDigest !== sourceRateDigest && diskDigest !== appliedRateDigest) throw rejectRateDrift();
+    } else if (applying) {
+        if (diskDigest !== sourceRateDigest || receipt.sourceFeesDigest !== currentFeesDigest) throw rejectRateDrift();
+    } else if (
+        effectivePhase !== 'applied' || effectiveFeesDigest !== currentFeesDigest ||
+        (diskDigest !== appliedRateDigest && !((pendingApply || appliedRateDigest === undefined) && diskDigest === sourceRateDigest))
+    ) {
+        throw rejectRateDrift();
+    }
+
+    let mirrorBytes: Buffer | null | undefined;
+    if (!applying && diskDigest !== sourceRateDigest) {
+        mirrorBytes = readRateMirror(join(reviews, previewId + '-rates-before.json'));
+        if (rateMirrorDigest(mirrorBytes) !== sourceRateDigest) throw rejectRateDrift();
+    }
+    const prepareAppliedMirror = () => {
+        if (sourceRateDigest !== null && lockCount() <= MAX_RATE_LOCKS_JSON_MIRROR_ROWS) {
+            mirrorBytes = serializeRateLocks(db);
+            return rateMirrorDigest(mirrorBytes);
         }
+        return sourceRateDigest;
     };
 
-    // Idempotent recovery: if SQLite already committed this exact operation but receipt/mirror write previously failed, replay file side-effects cleanly.
-    if (
-        options.action === 'apply' &&
-        journal?.previewId === options.previewId &&
-        journal.phase === 'applied' &&
-        journal.appliedFeesDigest === currentFeesDigest
-    ) {
-        writeReceiptAndMirror('applied', currentFeesDigest, journal.completedAt ?? new Date().toISOString());
-        return { before: receipt.before, after: receipt.after, previewId: receipt.previewId, backupPath: receipt.backup, message: bt('revalue.msg.applied') };
-    }
-    if (
-        options.action === 'restore' &&
-        journal?.previewId === options.previewId &&
-        journal.phase === 'restored' &&
-        journal.appliedFeesDigest === currentFeesDigest
-    ) {
-        writeReceiptAndMirror('restored', currentFeesDigest, journal.completedAt ?? new Date().toISOString());
-        return { before: receipt.before, after: receipt.before, previewId: receipt.previewId, backupPath: receipt.backup, message: bt('revalue.msg.restored') };
-    }
-
-    const effectivePhase = journal?.previewId === options.previewId ? journal.phase : receipt.phase;
-    const effectiveAppliedDigest = journal?.previewId === options.previewId ? journal.appliedFeesDigest : receipt.appliedFeesDigest;
-    if (options.action === 'restore' && (effectivePhase !== 'applied' || effectiveAppliedDigest !== currentFeesDigest))
-        throw Error(bt('revalue.err.rates_changed_after_confirm'));
-    if (options.action === 'apply' && receipt.sourceFeesDigest !== currentFeesDigest)
-        throw Error(bt('revalue.err.history_changed_after_preview'));
-
-    const selected = options.action === 'restore' ? receipt.backup : receipt.candidate;
-    if (selected !== join(reviews, options.previewId + (options.action === 'restore' ? '-before.sqlite' : '-candidate.sqlite')))
-        throw Error(bt('revalue.err.restore_path_invalid'));
-
-    const targetPhase: 'applied' | 'restored' = options.action === 'restore' ? 'restored' : 'applied';
-    const completedAt = new Date().toISOString();
-    let nextFeesDigest = currentFeesDigest;
-
-    db.exec(`ATTACH DATABASE '${selected.replace(/'/g, "''")}' AS reviewed`);
-    try {
-        db.exec("BEGIN IMMEDIATE; DELETE FROM rate_locks; INSERT INTO rate_locks SELECT * FROM reviewed.rate_locks; INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),0); DELETE FROM ledger_meta WHERE key='rates_reconciled_rev';");
-        nextFeesDigest = feesDigest(db);
-        db.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('revalue_journal',?)").run(
-            JSON.stringify({
-                previewId: options.previewId,
-                phase: targetPhase,
-                sourceRevision: receipt.sourceRevision,
-                sourceFeesDigest: receipt.sourceFeesDigest,
-                appliedFeesDigest: nextFeesDigest,
-                completedAt,
-            })
-        );
-        db.exec('COMMIT;');
-    }
-    catch (error) {
-        safeRollback(db);
-        throw error;
-    }
-    finally {
+    let nextJournal: Journal;
+    if (replay) {
+        nextJournal = { ...journal!, appliedRateDigest: applying && diskDigest === sourceRateDigest
+            ? prepareAppliedMirror() : appliedRateDigest ?? sourceRateDigest };
+        if (applying && appliedRateDigest !== undefined && nextJournal.appliedRateDigest !== appliedRateDigest) throw rejectRateDrift();
+    } else {
+        const selected = applying ? receipt.candidate : receipt.backup;
+        if (selected !== join(reviews, previewId + (applying ? '-candidate.sqlite' : '-before.sqlite')))
+            throw Error(bt('revalue.err.restore_path_invalid'));
+        db.exec(`ATTACH DATABASE '${selected.replace(/'/g, "''")}' AS reviewed`);
         try {
-            db.exec('DETACH DATABASE reviewed');
-        } catch {
-            // 忽略 DETACH 二次异常，避免掩盖原始事务错误
+            db.exec("BEGIN IMMEDIATE; DELETE FROM rate_locks; INSERT INTO rate_locks SELECT * FROM reviewed.rate_locks; INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),0); DELETE FROM ledger_meta WHERE key='rates_reconciled_rev';");
+            nextJournal = {
+                previewId, phase, sourceRevision: currentRev, sourceFeesDigest: receipt.sourceFeesDigest,
+                appliedFeesDigest: feesDigest(db),
+                appliedRateDigest: applying ? prepareAppliedMirror() : appliedRateDigest ?? sourceRateDigest,
+                completedAt: new Date().toISOString(),
+            };
+            if (currentRateMirrorDigest(ratesPath) !== diskDigest) throw rejectRateDrift();
+            db.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('revalue_journal',?)").run(JSON.stringify(nextJournal));
+            db.exec('COMMIT;');
+        } catch (error) {
+            safeRollback(db);
+            throw error;
+        } finally {
+            try { db.exec('DETACH DATABASE reviewed'); } catch {}
         }
     }
-    writeReceiptAndMirror(targetPhase, nextFeesDigest, completedAt);
-    return { before: receipt.before, after: options.action === 'restore' ? receipt.before : receipt.after, previewId: receipt.previewId, backupPath: receipt.backup,
-        message: options.action === 'restore' ? bt('revalue.msg.restored') : bt('revalue.msg.applied') };
+
+    const targetDigest = applying ? nextJournal.appliedRateDigest : sourceRateDigest;
+    const verifyDisk = () => {
+        const current = currentRateMirrorDigest(ratesPath);
+        if (current !== diskDigest && current !== targetDigest) throw rejectRateDrift();
+    };
+    verifyDisk();
+    if (diskDigest !== targetDigest) {
+        if (mirrorBytes) replaceFile(ratesPath, mirrorBytes, verifyDisk);
+        else if (mirrorBytes === null) {
+            try { unlinkSync(ratesPath); }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+        } else {
+            throw rejectRateDrift();
+        }
+    }
+    if (currentRateMirrorDigest(ratesPath) !== targetDigest) throw rejectRateDrift();
+    replaceFile(receiptPath, JSON.stringify({ ...receipt, ...nextJournal }, null, 2));
+    removeReceiptTemps(reviews, previewId);
+    return {
+        before: receipt.before, after: applying ? receipt.after : receipt.before,
+        previewId, backupPath: receipt.backup, message: applying ? bt('revalue.msg.applied') : bt('revalue.msg.restored'),
+    };
 }

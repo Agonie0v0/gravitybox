@@ -638,7 +638,7 @@ test('M2-4: observed > inferred > unknown > legacy 归属合并只升不降，�
   });
 });
 
-test('M2-5: usage-revalue 解除派生 rateDigest 硬校验后预览/应用/回滚全绿，SQLite 内部守卫依然生效', async t => {
+test('M2-5: usage-revalue 拦截外部修改派生镜像且不覆盖，恢复原镜像后预览/应用/回滚全绿，SQLite 内部守卫依然生效', async t => {
   await withTempDir(t, async dir => {
     const ledger = new UsageLedger(dir);
     const now = Math.floor(Date.now() / 1000) - 60;
@@ -667,11 +667,25 @@ test('M2-5: usage-revalue 解除派生 rateDigest 硬校验后预览/应用/回�
     assert.equal(preview.before, 1);
     assert.equal(preview.after, 4);
 
-    // 模拟派生 usage-rate-locks.json 发生重写/格式化（rateDigest 变化，但 SQLite 内部 rate_locks/revisions 未变）
+    // 模拟派生 usage-rate-locks.json 发生重写/格式化：apply 必须拒绝并保留外部文件，待恢复原镜像后再完成 apply/restore
     const ratesJsonPath = join(dir, 'usage-rate-locks.json');
-    const originalMirror = JSON.parse(await readFile(ratesJsonPath, 'utf8'));
-    await writeFile(ratesJsonPath, JSON.stringify(originalMirror, null, 2) + '\n');
+    const originalRaw = await readFile(ratesJsonPath, 'utf8');
+    const reformatted = JSON.stringify(JSON.parse(originalRaw), null, 2) + '\n';
+    await writeFile(ratesJsonPath, reformatted);
+    await assert.rejects(
+      ledger.revalue({
+        action: 'apply',
+        previewId: preview.previewId,
+        confirmed: true,
+        prices: nextPrices,
+        accounts: [],
+        now,
+      }),
+      /变化|changed/i
+    );
+    assert.equal(await readFile(ratesJsonPath, 'utf8'), reformatted);
 
+    await writeFile(ratesJsonPath, originalRaw);
     const applied = await ledger.revalue({
       action: 'apply',
       previewId: preview.previewId,

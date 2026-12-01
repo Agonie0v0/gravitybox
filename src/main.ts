@@ -1741,10 +1741,9 @@ async function run() {
             ...(remoteSessions ? { remoteSessionsOverride: remoteSessions } : {}),
           });
           const snap = controller.snapshot();
-          const environmentsSince = typeof parsed.environmentsSince === 'number' && Number.isFinite(parsed.environmentsSince)
-            ? parsed.environmentsSince
-            : null;
-          const omitEnvironments = environmentsSince !== null && environmentsSince === envSnapshot.environmentsRevision;
+          const omitEnvironments = environmentRegistry.matchesStatusRevision(
+            parsed.environmentsSince, parsed.environmentsInstanceIdSince,
+          );
           if (parsed.includeTasks !== false && parsed.tasksSince !== revision) ipcMetrics.taskPayloadReplies++;
           reply({
             ok: true,
@@ -1755,6 +1754,7 @@ async function run() {
                 environments: envSnapshot.environments,
               }),
               environmentsRevision: envSnapshot.environmentsRevision,
+              environmentsInstanceId: environmentRegistry.instanceId,
               remoteSyncRevision: envSnapshot.remoteSyncRevision,
               focusedEnvironmentId: envSnapshot.focusedEnvironmentId,
               oauthClientConfigured: Boolean(getGoogleClientId() && getGoogleClientSecret()),

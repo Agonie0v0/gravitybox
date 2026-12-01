@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync, lstatSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
@@ -21,7 +22,7 @@ import {
     stepEventIndexBackfill,
     UPSERT_EVENT_INDEX_SQL,
 } from './usage-aggregate.js';
-import { revalueLedger, syncRateLocksJsonMirrorBounded } from './usage-revalue.js';
+import { readRateMirror, revalueLedger, syncRateLocksJsonMirrorBounded } from './usage-revalue.js';
 import {
     registerObservedIdeModels,
     resetAndRegisterRemoteModelMetadata,
@@ -117,7 +118,7 @@ interface LegacyBaselineCache {
 }
 let cachedLegacyBaseline: LegacyBaselineCache | null = null;
 const initializedDbIdentities = new Set<string>();
-const MAX_LEGACY_RATES_JSON_BYTES = 64 * 1024 * 1024;
+
 
 let cachedWorkerRemoteMeta: {
     path: string;
@@ -318,9 +319,9 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
     if (readLedgerMeta(db, 'imported_rates_stamp') === ratesStamp) {
         return;
     }
-    if (ratesStat.size > MAX_LEGACY_RATES_JSON_BYTES)
-        throw Error(bt('ledger.err.legacy_rates_budget'));
-    const rates = JSON.parse(readFileSync(ratesPath, 'utf8'));
+    const bytes = readRateMirror(ratesPath);
+    if (!bytes) return;
+    const rates = JSON.parse(bytes.toString('utf8'));
     if (rates.version !== 1 || !rates.entries || typeof rates.entries !== 'object')
         throw Error(bt('ledger.err.legacy_rates_invalid'));
     const entries = Object.entries<any>(rates.entries);
@@ -354,9 +355,9 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
     }
 }
 
-function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPath: string, legacyEvents: LedgerEvent[]): void {
+function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPath: string, legacyEvents: LedgerEvent[], importRates = true): void {
     const dbIdentity = getDbIdentity(dbPath);
-    ensureImportedLegacyRates(db, dbPath);
+    if (importRates) ensureImportedLegacyRates(db, dbPath);
     const legacyStamp = cachedLegacyBaseline?.path === legacyPath
         ? `${cachedLegacyBaseline.dev}:${cachedLegacyBaseline.ino}:${cachedLegacyBaseline.size}:${cachedLegacyBaseline.mtimeMs}`
         : `len:${legacyEvents.length}`;
@@ -730,17 +731,25 @@ function runRequest(payload: {
         return [...result.values()];
     if (!existsSync(path) && operation === 'purge-forked-clones')
         return { deleted: 0 };
-    if (!existsSync(path) && operation === 'backfill-index-step')
-        return { done: true, processed: 0, ready: false };
+    const backfillOnly = operation === 'backfill-index-step';
+    const noBackfill = { done: true, processed: 0, ready: false };
+    if (backfillOnly && !existsSync(path)) return noBackfill;
     const isReadOnlyOp = ['load', 'locks', 'receipts', 'local-source-receipts', 'ledger-state', 'version'].includes(operation);
-    if (existsSync(path))
-        regular(path);
-    if (!isReadOnlyOp) {
-        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-        if (!existsSync(path))
-            writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+    let db: DatabaseSync;
+    try {
+        if (existsSync(path)) regular(path);
+        if (!isReadOnlyOp && !backfillOnly) {
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+            if (!existsSync(path)) writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+        }
+        // SQLite URI mode=rw omits CREATE even if deletion races this open.
+        const openPath = backfillOnly ? `${pathToFileURL(path).href}?mode=rw` : path;
+        db = new DatabaseSync(openPath, { readOnly: isReadOnlyOp });
+    } catch (error) {
+        if (backfillOnly && ((error as NodeJS.ErrnoException).code === 'ENOENT'
+            || ((error as { errcode?: number }).errcode ?? 0) % 256 === 14)) return noBackfill;
+        throw error;
     }
-    const db = new DatabaseSync(path, { readOnly: isReadOnlyOp });
     try {
         db.exec('PRAGMA busy_timeout=3000;');
         const isEmptyUninitializedDb = (conn: DatabaseSync, uv: number) =>
@@ -1126,7 +1135,7 @@ function runRequest(payload: {
             return { deleted };
         }
         if (operation === 'revalue') {
-            ensureImportedLegacyBaseline(db, path, legacyPath, legacyEvents);
+            ensureImportedLegacyBaseline(db, path, legacyPath, legacyEvents, options?.action === 'preview');
             reconcileDuplicateLegacyAliases(db);
             const revResult = revalueLedger(db, path, options);
             if (options?.action === 'apply' || options?.action === 'restore') {

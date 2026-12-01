@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Copy, Download, Info, RotateCw, Search } from 'lucide-react';
 import { Modal } from '../components/Modal';
@@ -155,6 +156,17 @@ export function UsageLogModal({
       exportAbortRef.current?.abort();
     }
   }, [open]);
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen('main-window-hidden', () => {
+      if (active) exportAbortRef.current?.abort();
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      void unlisten.then(remove => remove?.());
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -397,15 +409,16 @@ export function UsageLogModal({
       chosenPeriod === 'custom' && customRange?.startDate && customRange?.endDate
         ? `custom-${customRange.startDate}-to-${customRange.endDate}`
         : chosenPeriod;
-    const targetPath =
-      format === 'csv'
-        ? await pickSaveCsvPath(t('usage_log.title'), t('usage_log.export.csv_filename', { period: periodSlug }))
-        : await pickSaveJsonPath(t('usage_log.title'), t('usage_log.export.filename', { period: periodSlug }));
-    if (!targetPath) return;
+    if (exportAbortRef.current) return;
     const ac = new AbortController();
     exportAbortRef.current = ac;
     setExporting(true);
     try {
+      const targetPath =
+        format === 'csv'
+          ? await pickSaveCsvPath(t('usage_log.title'), t('usage_log.export.csv_filename', { period: periodSlug }))
+          : await pickSaveJsonPath(t('usage_log.title'), t('usage_log.export.filename', { period: periodSlug }));
+      if (!targetPath || ac.signal.aborted || !openRef.current) return;
       const result = await exportUsageEventsStream({
         format,
         targetPath,

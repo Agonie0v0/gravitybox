@@ -288,43 +288,81 @@ final class UsageStreamingExportWriter {
     private var handle: FileHandle?
     private var headerWritten = false
     private var rowsWritten = 0
-    private var finished = false
-    private var aborted = false
+    private enum State { case open, committing, finished, cancelled }
     private let cancelLock = NSLock()
-    private var cancelRequested = false
+    private var state = State.open
+    private let protectedDirectories: [URL]
+    private let requestedTargetURL: URL
     private let isoFormatter = ISO8601DateFormatter()
 
     func requestCancel() {
         cancelLock.lock()
-        cancelRequested = true
-        cancelLock.unlock()
+        defer { cancelLock.unlock() }
+        if state == .open { state = .cancelled }
     }
 
-    private var isCancelRequested: Bool {
+    private var isOpen: Bool {
         cancelLock.lock()
-        let cancelled = cancelRequested
-        cancelLock.unlock()
-        return cancelled
+        defer { cancelLock.unlock() }
+        return state == .open
     }
 
-    init(targetURL: URL, format: UsageExportFormat) throws {
-        self.targetURL = targetURL
+    private static func closedError() -> NSError {
+        NSError(domain: "GravityBoxExport", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.t("usage_log.export.snapshot_changed")])
+    }
+
+    private static func canonicalPath(_ url: URL) -> URL {
+        let normalized = url.standardizedFileURL
+        // Resolve the existing parent even when the save destination does not exist yet.
+        let parent = normalized.deletingLastPathComponent().resolvingSymlinksInPath()
+        return parent.appendingPathComponent(normalized.lastPathComponent).resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    private static func validate(_ target: URL, outside directories: [URL]) throws -> URL {
+        let canonical = canonicalPath(target)
+        let targetComponents = canonical.pathComponents.map { $0.lowercased() }
+        for dir in directories {
+            let protected = canonicalPath(dir).pathComponents.map { $0.lowercased() }
+            if targetComponents.starts(with: protected) {
+                throw NSError(domain: "GravityBoxExport", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: L10n.t("usage_log.export.protected_path")
+                ])
+            }
+        }
+        return canonical
+    }
+
+    init(targetURL: URL, format: UsageExportFormat, protectedDirectories: [URL]) throws {
+        self.requestedTargetURL = targetURL
+        self.targetURL = try Self.validate(targetURL, outside: protectedDirectories)
+        self.protectedDirectories = protectedDirectories
         self.format = format
-        let parent = targetURL.deletingLastPathComponent()
-        let baseName = targetURL.lastPathComponent.isEmpty ? "export" : targetURL.lastPathComponent
+        let parent = self.targetURL.deletingLastPathComponent()
+        let baseName = self.targetURL.lastPathComponent
         self.tempURL = parent.appendingPathComponent(".\(baseName).tmp.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString)")
         FileManager.default.createFile(atPath: tempURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-        self.handle = try FileHandle(forWritingTo: tempURL)
+        do {
+            self.handle = try FileHandle(forWritingTo: tempURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
     }
 
     private func writeUTF8(_ text: String) throws {
-        guard !finished, !aborted, !isCancelRequested, let handle else { throw NSError(domain: "GravityBoxExport", code: 1, userInfo: [NSLocalizedDescriptionKey: "Export stream is closed"]) }
-        try handle.write(contentsOf: Data(text.utf8))
+        try writeData(Data(text.utf8))
     }
 
     private func writeData(_ data: Data) throws {
-        guard !finished, !aborted, !isCancelRequested, let handle else { throw NSError(domain: "GravityBoxExport", code: 1, userInfo: [NSLocalizedDescriptionKey: "Export stream is closed"]) }
+        guard isOpen, let handle else { throw Self.closedError() }
         try handle.write(contentsOf: data)
+    }
+
+    static func maskExportEmails(_ value: Any) -> Any {
+        if let text = value as? String { return AccountIdentity.maskEmailsInText(text, masked: true) }
+        if let record = value as? [String: Any] { return record.mapValues(maskExportEmails) }
+        if let list = value as? [Any] { return list.map(maskExportEmails) }
+        return value
     }
 
     private static func jsonString(_ value: String) throws -> String {
@@ -403,7 +441,8 @@ final class UsageStreamingExportWriter {
                     chunk.append(contentsOf: ",\n".utf8)
                 }
                 chunk.append(contentsOf: "    ".utf8)
-                let rowData = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+                let exportRow = maskPrivacy ? Self.maskExportEmails(row) : row
+                let rowData = try JSONSerialization.data(withJSONObject: exportRow, options: [.sortedKeys])
                 chunk.append(rowData)
                 rowsWritten += 1
             }
@@ -411,40 +450,52 @@ final class UsageStreamingExportWriter {
         }
     }
 
-    func commit() throws {
-        guard !finished, !aborted, !isCancelRequested else {
-            abort()
-            throw NSError(domain: "GravityBoxExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "Export stream was aborted"])
-        }
+    func commit(beforePublish: (() -> Void)? = nil) throws {
         do {
+            guard isOpen else { throw Self.closedError() }
             if format == .json {
                 try writeUTF8(rowsWritten > 0 ? "\n  ]\n}\n" : "  ]\n}\n")
             }
             try handle?.synchronize()
             try handle?.close()
             handle = nil
-            guard !isCancelRequested else {
-                throw NSError(domain: "GravityBoxExport", code: 2, userInfo: [NSLocalizedDescriptionKey: "Export stream was aborted"])
-            }
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-            _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tempURL, backupItemName: nil, options: [])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
-            finished = true
+            beforePublish?()
+            try publish()
         } catch {
             abort()
             throw error
         }
     }
 
+    private func publish() throws {
+        cancelLock.lock()
+        defer { cancelLock.unlock() }
+        guard state == .open else { throw Self.closedError() }
+        let resolved = try Self.validate(requestedTargetURL, outside: protectedDirectories)
+        guard resolved == targetURL else { throw Self.closedError() }
+        state = .committing
+        do {
+            _ = try FileManager.default.replaceItemAt(
+                targetURL, withItemAt: tempURL, backupItemName: nil, options: [.usingNewMetadataOnly]
+            )
+            state = .finished
+        } catch {
+            state = .cancelled
+            throw error
+        }
+    }
+
     func abort() {
         requestCancel()
-        guard !finished, !aborted else { return }
-        aborted = true
-        finished = true
+        cancelLock.lock()
+        let shouldClean = state == .cancelled
+        cancelLock.unlock()
+        guard shouldClean else { return }
         try? handle?.close()
         handle = nil
         try? FileManager.default.removeItem(at: tempURL)
     }
+
 }
 
 func saveUsageCSV(_ csv: String, name: String, window: NSWindow, app: Assistant, onCompletion: ((Bool) -> Void)? = nil) {
@@ -1263,7 +1314,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             let writer: UsageStreamingExportWriter?
             if let targetURL {
                 do {
-                    let created = try UsageStreamingExportWriter(targetURL: targetURL, format: format)
+                    let defaultState = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/GravityBox")
+                    let created = try UsageStreamingExportWriter(
+                        targetURL: targetURL, format: format, protectedDirectories: [currentApp.state, defaultState]
+                    )
                     writer = created
                     self.activeExportWriter = created
                 } catch {
@@ -1534,7 +1588,9 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                                     "generatedAt": stamp,
                                     "snapshotId": snapshotID ?? "",
                                     "total": exportedCount,
-                                    "rows": collectedForTestHook
+                                    "rows": maskPrivacy && format == .json
+                                        ? collectedForTestHook.map(UsageStreamingExportWriter.maskExportEmails)
+                                        : collectedForTestHook
                                 ]
                                 if chosenCustom, let s = customStartDate, let e = customEndDate {
                                     exportDoc["startDate"] = s

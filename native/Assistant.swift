@@ -167,6 +167,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var remoteQuotaRefreshing = false
     private(set) var environmentsRevision: Int = 0
     private(set) var lastEnvironmentsPayloadRevision: Int = -1
+    private var statusEnvironmentInstanceId: String?
+    private var statusEnvironmentRevision = -1
     private(set) var focusedEnvironmentId: String = "local"
     private(set) var backendEnvironmentNodes: [CanonicalHostEnvironment] = []
     private(set) var hasAuthoritativeEnvironmentsPayload: Bool = false
@@ -1933,8 +1935,15 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let needTasks = taskPollOnly || pendingAccountTaskId != nil || quotaRefreshing
         let includeAccounts = !taskPollOnly && (menuTracking || (contentVisible && currentPage <= 1))
         let previousTaskRev = lastTaskRevision
-        let envSince = (reachable && hasAuthoritativeEnvironmentsPayload && lastEnvironmentsPayloadRevision >= 0) ? lastEnvironmentsPayloadRevision : -1
-        bridge.send(["command": "status","includeTasks":needTasks,"includeAccounts":includeAccounts,"tasksSince":reachable ? lastTaskRevision:-1,"environmentsSince":envSince]) { [weak self] result in guard let self else { return }; self.refreshInFlight = false
+        var request: [String: Any] = [
+            "command": "status", "includeTasks": needTasks, "includeAccounts": includeAccounts,
+            "tasksSince": reachable ? lastTaskRevision : -1,
+            "environmentsSince": reachable && statusEnvironmentInstanceId != nil ? statusEnvironmentRevision : -1
+        ]
+        if reachable, let instance = statusEnvironmentInstanceId {
+            request["environmentsInstanceIdSince"] = instance
+        }
+        bridge.send(request) { [weak self] result in guard let self else { return }; self.refreshInFlight = false
             switch result {
             case .success(let value):
                 self.updateManager.cleanupAfterSuccessfulLaunch()
@@ -1949,6 +1958,10 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 if raw["focusedEnvironmentId"] == nil, let topFocused = value["focusedEnvironmentId"] { raw["focusedEnvironmentId"] = topFocused }
                 self.statusValue=self.mergeStatusSnapshot(raw, previous:self.statusValue)
                 let incomingEnvRev = (raw["environmentsRevision"] as? NSNumber)?.intValue ?? (raw["environmentsRevision"] as? Int)
+                if raw["environments"] != nil {
+                    self.statusEnvironmentInstanceId = raw["environmentsInstanceId"] as? String
+                    self.statusEnvironmentRevision = incomingEnvRev ?? -1
+                }
                 let incomingFocusedEnv = (raw["focusedEnvironmentId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let incomingFocusedKey = (raw["focusedContextKey"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let shouldSyncEnvironments = raw["environments"] != nil

@@ -320,6 +320,13 @@ export async function scanDatabaseEvents(ctx: UsageScanContext, dbPath: string, 
   return lastResult;
 }
 
+function cancelledUsageScan() {
+  return {
+    events: [], generationsScanned: 0, skippedLargeRecords: 0, hasError: true,
+    error: bt('scanner.err.cancelled', undefined, 'Scan cancelled'),
+  };
+}
+
 async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, bypassCache = false, signal?: AbortSignal): Promise<{
   events: GenerationEvent[];
   generationsScanned: number;
@@ -446,21 +453,14 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     };
   }
 
-  if (signal?.aborted) {
-    return {
-      events: [],
-      generationsScanned: 0,
-      skippedLargeRecords: 0,
-      hasError: true,
-      error: bt('scanner.err.cancelled', undefined, 'Scan cancelled'),
-    };
-  }
+  if (signal?.aborted) return cancelledUsageScan();
 
   const events: GenerationEvent[] = [];
   let generationsScanned = 0;
   let skippedLargeRecords = 0;
   if (workerScan.genRows.length === 0) {
     const afterEmpty = await lstat(dbPath).catch(() => null);
+    if (signal?.aborted) return cancelledUsageScan();
     if (!afterEmpty || afterEmpty.dev !== fileStat?.dev || afterEmpty.ino !== fileStat?.ino) {
       const previous = ctx.fileCache.get(dbPath);
       return {
@@ -684,19 +684,12 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       error: bt('scanner.err.changed_across_batches'),
     };
   }
-  if (signal?.aborted) {
-    return {
-      events: [],
-      generationsScanned: 0,
-      skippedLargeRecords: 0,
-      hasError: true,
-      error: bt('scanner.err.cancelled', undefined, 'Scan cancelled'),
-    };
-  }
+  if (signal?.aborted) return cancelledUsageScan();
 
   const observedAt = Date.now();
   for (const event of events) event.source_observed_at = observedAt;
   await ctx.loadUsageLedger();
+  if (signal?.aborted) return cancelledUsageScan();
   for (const event of events) {
     ctx.upsertLedger({ ...event, db_file: basename(dbPath) });
     Object.assign(event, ctx.getLedgerEvent(event.event_key!));

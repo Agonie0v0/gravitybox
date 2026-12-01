@@ -52,7 +52,7 @@ test('v1.3.1: macOS 原生 CSV 导出公式注入防护与自定义日期预设�
   const swiftSrc = `
 import Foundation
 @main struct Runner {
-  static func main() {
+  static func main() throws {
     // 1. CSV 公式注入防护与 RFC 4180 转义
     assert(UsageCsvExporter.escapeCell("=CMD|' /C calc'!A0") == "'=CMD|' /C calc'!A0")
     assert(UsageCsvExporter.escapeCell("+1+2") == "'+1+2")
@@ -116,6 +116,79 @@ import Foundation
     assert(lastM.start == "2026-02-01" && lastM.end == "2026-02-28")
     let last90 = UsagePage.presetDateRange(.last90Days, now: refDate)
     assert(last90.start == "2025-12-16" && last90.end == "2026-03-15")
+    let fm = FileManager.default
+    let fixture = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    let state = fixture.appendingPathComponent("state")
+    let outside = fixture.appendingPathComponent("exports")
+    try fm.createDirectory(at: state, withIntermediateDirectories: true)
+    try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+    let alias = fixture.appendingPathComponent("alias")
+    try fm.createSymbolicLink(at: alias, withDestinationURL: state)
+    let existing = state.appendingPathComponent("fixture.json")
+    try Data("original".utf8).write(to: existing)
+    for unsafeURL in [existing, alias.appendingPathComponent("new.json")] {
+      do {
+        _ = try UsageStreamingExportWriter(targetURL: unsafeURL, format: .json, protectedDirectories: [state])
+        preconditionFailure("protected destination was accepted")
+      } catch {
+        assert((error as NSError).code == 3)
+      }
+    }
+    try fm.removeItem(at: alias)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: outside)
+    let redirected = try UsageStreamingExportWriter(targetURL: alias.appendingPathComponent("new.json"), format: .json, protectedDirectories: [state])
+    try redirected.writeHeaderIfNeeded(period: "all", startDate: nil, endDate: nil, query: "", environmentId: "", accountId: "", scope: "", generatedAt: 1, snapshotId: "fixture", total: 0)
+    try fm.removeItem(at: alias)
+    try fm.createSymbolicLink(at: alias, withDestinationURL: state)
+    do {
+      try redirected.commit()
+      preconditionFailure("the replacement must revalidate the directory")
+    } catch {
+      assert((error as NSError).code == 3)
+      assert(!fm.fileExists(atPath: redirected.tempURL.path))
+      assert(!fm.fileExists(atPath: state.appendingPathComponent("new.json").path))
+    }
+
+    let cancelled = outside.appendingPathComponent("cancelled.json")
+    try Data("unchanged".utf8).write(to: cancelled)
+    let blocked = try UsageStreamingExportWriter(targetURL: cancelled, format: .json, protectedDirectories: [state])
+    let publishReached = DispatchSemaphore(value: 0)
+    let cancellationDone = DispatchSemaphore(value: 0)
+    let cancelledQueue = DispatchQueue(label: "test.native.export-cancel")
+    cancelledQueue.async {
+      guard publishReached.wait(timeout: .now() + 5) == .success else { return }
+      blocked.requestCancel()
+      cancellationDone.signal()
+    }
+    do {
+      try blocked.commit {
+        publishReached.signal()
+        assert(cancellationDone.wait(timeout: .now() + 5) == .success)
+      }
+      preconditionFailure("the cancelled stream reached file replacement")
+    } catch {
+      assert((error as NSError).code == 2)
+    }
+    let cancelledContents = try String(contentsOf: cancelled, encoding: .utf8)
+    assert(cancelledContents == "unchanged")
+    assert(!fm.fileExists(atPath: blocked.tempURL.path))
+
+    let email = "private-fixture@example.invalid"
+    for masked in [true, false] {
+      let target = outside.appendingPathComponent(masked ? "masked.json" : "raw.json")
+      let writer = try UsageStreamingExportWriter(targetURL: target, format: .json, protectedDirectories: [state])
+      try writer.writeHeaderIfNeeded(period: "all", startDate: nil, endDate: nil, query: "", environmentId: "", accountId: "", scope: "", generatedAt: 1, snapshotId: "fixture", total: 1)
+      try writer.appendRows([["account_email": email, "nested": ["email": email], "total_tokens": 1]], period: "all", environmentId: "", accountId: "", maskPrivacy: masked)
+      try writer.commit()
+      let data = try Data(contentsOf: target)
+      let doc = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+      let row = (doc["rows"] as! [[String: Any]])[0]
+      assert((row["account_email"] as? String == email) == !masked)
+      assert(((row["nested"] as? [String: String])?["email"] == email) == !masked)
+      let attrs = try fm.attributesOfItem(atPath: target.path)
+      assert((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+      assert(!fm.fileExists(atPath: writer.tempURL.path))
+    }
     print("OK_V131_NATIVE")
   }
 }
@@ -139,7 +212,7 @@ import Foundation
       return;
     }
     await execFileAsync('/usr/bin/swiftc', [...finalArgs, runnerFile], { cwd: repoRoot, timeout: 60000 });
-    const { stdout } = await execFileAsync(outBin, [], { timeout: 10000 });
+    const { stdout } = await execFileAsync(outBin, [dir], { timeout: 10000 });
     assert.match(stdout, /OK_V131_NATIVE/);
   } finally {
     await rm(dir, { recursive: true, force: true });

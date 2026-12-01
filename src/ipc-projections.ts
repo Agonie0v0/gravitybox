@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   computeAccountRevision,
   isFreeSubscriptionTier,
@@ -884,11 +885,17 @@ function buildStableQuotaSignature(quota: Record<string, unknown> | null): unkno
  * 聚合本机、在线/近期离线 SSH 与历史归档 SSH 节点，保证 status / status.json / dashboard_summary / usage_summary 同源一致。
  */
 export class EnvironmentRegistry {
+  readonly instanceId = randomUUID();
   private revision = 0;
   private lastSignature = '';
 
   getRevision(): number {
     return this.revision;
+  }
+
+  matchesStatusRevision(revision: unknown, instanceId: unknown): boolean {
+    // Clients using the original numeric-only negotiation may still request deltas.
+    return revision === this.revision && (instanceId === undefined || instanceId === this.instanceId);
   }
 
   buildSnapshot(input: EnvironmentRegistryBuildInput): EnvironmentRegistrySnapshot {

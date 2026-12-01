@@ -137,6 +137,7 @@ export class UsageStatsManager {
   private loadedLedgerFileIdentity: string | null = null;
   private loadedLedgerInstanceId: string | null = null;
   private loadedLedgerMaxSeq = 0;
+  private loadedLedgerRateRevision = 0;
   private loadedLedgerEventsCount = 0;
   private pendingForkedClonePurges = new Map<string, Set<number>>();
   private largeLedger = false;
@@ -415,6 +416,7 @@ export class UsageStatsManager {
       this.rateLocksRevision++;
       this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
+      this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
       return result;
     });
   }
@@ -424,6 +426,7 @@ export class UsageStatsManager {
       const result = await this.ledger.revalue({ action: 'restore', previewId, confirmed, prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
       this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.rateLocksRevision++; this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
+      this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
       return result;
     });
   }
@@ -676,6 +679,7 @@ export class UsageStatsManager {
     this.loadedLedgerFileIdentity = fileIdentity;
     this.loadedLedgerInstanceId = null;
     this.loadedLedgerMaxSeq = 0;
+    this.loadedLedgerRateRevision = 0;
     this.loadedLedgerEventsCount = 0;
   }
 
@@ -694,6 +698,7 @@ export class UsageStatsManager {
       const revisionRegressed = Boolean(
         this.usageLedgerLoaded &&
         (state.maxSeq < this.loadedLedgerMaxSeq ||
+          state.rateRevision < this.loadedLedgerRateRevision ||
           (!this.largeLedger && state.eventsCount < this.loadedLedgerEventsCount))
       );
       if (identityChanged || revisionRegressed) {
@@ -703,6 +708,7 @@ export class UsageStatsManager {
         this.loadedLedgerFileIdentity = fileIdentity;
         if (state.instanceId) this.loadedLedgerInstanceId = state.instanceId;
         this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
         this.loadedLedgerEventsCount = state.eventsCount;
       }
       this.committedLocalSourceReceipts.clear();
@@ -1003,6 +1009,7 @@ export class UsageStatsManager {
         const state = await this.ledger.ledgerState();
         this.loadedLedgerInstanceId = state.instanceId;
         this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
         this.loadedLedgerEventsCount = state.eventsCount;
         this.committedLocalSourceReceipts.clear();
         for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
@@ -1025,6 +1032,7 @@ export class UsageStatsManager {
         const state = await this.ledger.ledgerState();
         this.loadedLedgerInstanceId = state.instanceId;
         this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
         this.loadedLedgerEventsCount = state.eventsCount;
         this.committedLocalSourceReceipts.clear();
         for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
@@ -1577,6 +1585,7 @@ export class UsageStatsManager {
           const st = await this.ledger.ledgerState();
           if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
           this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerRateRevision = st.rateRevision;
           this.loadedLedgerEventsCount = st.eventsCount;
         } catch {}
       } catch {
@@ -1625,6 +1634,7 @@ export class UsageStatsManager {
           const st = await this.ledger.ledgerState();
           if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
           this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerRateRevision = st.rateRevision;
           this.loadedLedgerEventsCount = st.eventsCount;
         } catch {}
         this.usageLedgerDirty = this.pendingLedgerEvents.size > 0 || this.pendingLocalSourceReceipts.size > 0;

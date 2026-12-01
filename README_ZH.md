@@ -1,9 +1,9 @@
 <div align="center">
   <a href="https://github.com/Enzoo404/gravitybox">
-    <img src="assets/master-1024.png" alt="GravityBox Logo" width="80" height="80" />
+    <img src="assets/master-1024.png" alt="GravityBox Logo" width="64" height="64" />
   </a>
 
-  <h1>GravityBox</h1>
+  <h1>GravityBox — Google Antigravity 2.0 伴侣工具箱</h1>
 
   <p>
     <strong>面向 Google Antigravity 的零侵入伴侣工具箱（macOS 原生主线 · Windows x64 Preview）</strong><br />
@@ -16,10 +16,8 @@
 
   <p>
     <a href="https://github.com/Enzoo404/gravitybox/releases/latest"><img src="https://img.shields.io/github/v/release/Enzoo404/gravitybox?style=flat-square&color=2563EB" alt="Latest Release"></a>
-    <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
-    <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
-    <img src="https://img.shields.io/badge/macOS-14%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon">
-    <img src="https://img.shields.io/badge/Windows-10%2F11%20%C2%B7%20x64%20Preview-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Windows 10/11 x64 Preview">
+    <a href="https://github.com/Enzoo404/gravitybox/releases"><img src="https://img.shields.io/github/downloads/Enzoo404/gravitybox/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads"></a>
+    <a href="#平台与安装"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
   </p>
 
@@ -33,8 +31,6 @@
     <a href="#架构与源码构建">源码构建</a>
   </p>
 </div>
-
-<br />
 
 <div align="center">
   <picture>
@@ -66,25 +62,75 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox**（`GravityBox v1.3.1`）是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
+**GravityBox v1.3.1** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
 
 ### 为什么选择零侵入方案
 
-| 维度 | 传统做法 | GravityBox |
-| :--- | :--- | :--- |
-| **官方应用包** | 解包或改写 `app.asar`（官方每次升级即失效或需重签） | **本机回环 CDP 隔离世界** — 官方应用包零修改 |
-| **配额与风控** | 云端接口轮询或协议反代存在账号风控隐患 | **仅读本机/SSH 官方 `language_server`** +「仅手动」零后台刷新 |
-| **工具碎片化** | 汉化补丁、切号器、配额面板、代理脚本与 HUD 分散维护 | **单个原生应用**（macOS Swift 6 / Windows Tauri 2）一站覆盖五大场景 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="13%">维度</th>
+      <th align="left" width="42%">传统做法</th>
+      <th align="left" width="45%">GravityBox</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>应用包</b></td>
+      <td>解包或改写 <code>app.asar</code>（官方每次升级即失效或需重签）</td>
+      <td><b>本机回环 CDP 隔离世界</b> — 官方应用包零修改</td>
+    </tr>
+    <tr>
+      <td><b>配额风控</b></td>
+      <td>云端接口轮询或协议反代存在账号风控隐患</td>
+      <td><b>仅读本机/SSH 官方 <code>language_server</code></b> +「仅手动」零后台刷新</td>
+    </tr>
+    <tr>
+      <td><b>集成形态</b></td>
+      <td>汉化补丁、切号器、配额面板、代理脚本与 HUD 分散维护</td>
+      <td><b>单个原生应用</b>（macOS Swift 6 / Windows Tauri 2）一站覆盖五大场景</td>
+    </tr>
+  </tbody>
+</table>
 
-| 核心功能 | 能为你解决什么 |
-| :--- | :--- |
-| **对话状态栏 (HUD)** | 在每个聊天输入框下方嵌入随浅/深色主题自适应的三联遥测条（兼容 BTW 侧边提问分栏），实时展示轮次耗时、吐字速率（`tok/s`）、Token 总量、KV 缓存命中率、自动压缩次数与上下文水位。 |
-| **零改包双语适配** | 运行时零重启切换简体中文与英文界面（内置 `2.23.0`–`2.36.0` 已验证词典，可选纯数据词典热同步），不改写 `app.asar`；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。 |
-| **双周期与多池配额** | 仅从运行中的本机或 SSH 官方 `language_server` 读取配额（无云端轮询），将 **5 小时** 滚动限额、**每周** 限额与独立高阶池拆分展示，支持 **「仅手动」零后台刷新** 与低配额智能推荐。 |
-| **安全切号与隐私遮挡** | 支持一键保存当前会话、JSON 批量导入导出、同源 `agy` CLI 凭据同步、`⇧⌘M` / `Ctrl+Shift+M` 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。 |
-| **成本、速率与思考档分析** | 只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（`tok/s`）、**「按模型｜按思考档」** 切换联动环图、双端日历自定义区间与请求明细导出（`#35`）。 |
-| **免 TUN 代理与安全清理** | 支持关闭、跟随系统或手动配置 `http(s)://` 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。 |
-| **SSH 远程与统一账本** | 经本机 CDP 直接适配 Antigravity `2.33.0+` SSH 远程窗口（不调用外部 `ssh`），提供双语界面、实时 HUD、`本机 / SSH: <host>` 隔离配额及增量合账分析。 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="16%">核心功能</th>
+      <th align="left" width="84%">能为你解决什么</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>对话 HUD</b></td>
+      <td>在每个聊天输入框下方嵌入随浅/深色主题自适应的三联遥测条（兼容 BTW 侧边提问分栏），实时展示轮次耗时、吐字速率（<code>tok/s</code>）、Token 总量、KV 缓存命中率、自动压缩次数与上下文水位。</td>
+    </tr>
+    <tr>
+      <td><b>零改包汉化</b></td>
+      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.36.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
+    </tr>
+    <tr>
+      <td><b>双周期配额</b></td>
+      <td>仅从运行中的本机或 SSH 官方 <code>language_server</code> 读取配额（无云端轮询），将 <b>5 小时</b> 滚动限额、<b>每周</b> 限额与独立高阶池拆分展示，支持 <b>「仅手动」零后台刷新</b> 与低配额智能推荐。</td>
+    </tr>
+    <tr>
+      <td><b>切号与脱敏</b></td>
+      <td>支持一键保存当前会话、JSON 批量导入导出、同源 <code>agy</code> CLI 凭据同步、<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code> 一键界面脱敏（覆盖卡片/弹窗/报错/Toast），以及四阶段原子切号、删号快照清理与无强杀安全重启。</td>
+    </tr>
+    <tr>
+      <td><b>费用与速率</b></td>
+      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、双端日历自定义区间与请求明细导出（<code>#35</code>）。</td>
+    </tr>
+    <tr>
+      <td><b>免 TUN 代理</b></td>
+      <td>支持关闭、跟随系统或手动配置 <code>http(s)://</code> 代理（含 Shell 覆盖冲突检测）；按白名单清理无状态缓存至 macOS 废纸篓或 Windows 回收站并支持一键还原。</td>
+    </tr>
+    <tr>
+      <td><b>SSH 远程</b></td>
+      <td>经本机 CDP 直接适配 Antigravity <code>2.33.0+</code> SSH 远程窗口（不调用外部 <code>ssh</code>），提供双语界面、实时 HUD、<code>本机 / SSH: &lt;host&gt;</code> 隔离配额及增量合账分析。</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 
@@ -246,16 +292,9 @@
 | **macOS 14+ (Intel `x86_64`)** | 同源原生 Swift 6 / AppKit 技术栈 | **本机源码构建**：需 Node 22 与 Xcode CLT（未装 Chrome 时先运行 `node tools/setup-test-browser.mjs`），再运行 `npm ci && npm run package:mac` |
 | **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 助手 · SID 鉴权 Named Pipe · 凭据管理器 | **社区预览版**：随社区验收附挂 `-setup.exe` 与便携 `.zip` 至 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)（免编译使用，各版状态见 [`CHANGELOG.md`](./CHANGELOG.md)） |
 
-- **安装获取**：需配合官方正式版 **Antigravity** 使用。
-  - **macOS (Apple Silicon)**：通过 Homebrew Cask 一键安装（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg` 拖入 **Applications**），首次打开若被 Gatekeeper 拦截，执行一次放行命令即可（开源版采用本地签名）：
-    ```bash
-    brew install --cask enzoo404/tap/gravitybox
-    xattr -cr /Applications/GravityBox.app
-    ```
-  - **Windows x64 (Preview)**：在 PowerShell 运行带 `.sha256` 校验的一键安装命令（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`；需系统 WebView2 运行时）。开源版产物未做商业代码签名，首次运行若弹出 Windows Defender SmartScreen（“Windows 已保护你的电脑”），点击 **更多信息 → 仍要运行** 即可：
-    ```powershell
-    irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
-    ```
+- **安装获取**：需配合官方正式版 **Antigravity** 使用（一键安装命令见 [快速安装](#快速安装)）。
+  - **macOS (Apple Silicon)**：通过 Homebrew Cask 安装，或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg` 拖入 **Applications**，首次打开若被 Gatekeeper 拦截，执行一次 `xattr -cr /Applications/GravityBox.app` 放行即可（开源版采用本地签名）。
+  - **Windows x64 (Preview)**：运行带 `.sha256` 校验的一键脚本，或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`（需系统 WebView2 运行时）。开源版未做商业代码签名，首次弹出 Windows Defender SmartScreen（“Windows 已保护你的电脑”）时点击 **更多信息 → 仍要运行** 即可。
 - **启动连接**：打开 **GravityBox** 后点击 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若 `2.33.0+` 从外部直接启动且未开调试端口，点击横幅 **「安全重启以连接」** 即可优雅重连。
 - **升级与卸载**：升级自动保留本地数据（macOS 位于 `~/Library/Application Support/GravityBox`，Windows 位于 `%APPDATA%\GravityBox`）；卸载直接退出并移除应用即可（官方 Antigravity 从未被修改）。
 
@@ -263,16 +302,39 @@
 
 ## 安全与隐私
 
-| 安全原则 | 工程实现 |
-| :--- | :--- |
-| **零遥测与默认关闭外联** | 无第三方统计、云端配额直连或协议桥接；**更新检查**、**模型定价同步**与**纯数据词典热同步**均默认关闭且严禁下发可执行代码；配额设为「仅手动」时零后台轮询。 |
-| **零修改官方包** | 仅通过本机回环（`127.0.0.1`）CDP 隔离世界与只读 SQLite 运行，绝不解包、篡改或重签名 Antigravity。 |
-| **内容保护与本机隔离** | 输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；凭据与状态严格隔离于本机（macOS `0600`/钥匙串；Windows 凭据管理器 2560B 守卫与清零、256-bit Token + SID 鉴权 Named Pipe 及严格 CSP）。 |
-| **隐私遮挡与非破坏性清理** | 一键脱敏界面昵称、邮箱与弹窗提示（`⇧⌘M` / `Ctrl+Shift+M`），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（`IFileOperation`）并支持还原。详见 [`SECURITY.md`](./SECURITY.md)。 |
+<table>
+  <thead>
+    <tr>
+      <th align="left" width="16%">安全原则</th>
+      <th align="left" width="84%">工程实现</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><b>零遥测外联</b></td>
+      <td>无第三方统计、云端配额直连或协议桥接；<b>更新检查</b>、<b>模型定价同步</b>与<b>纯数据词典热同步</b>均默认关闭且严禁下发可执行代码；配额设为「仅手动」时零后台轮询。</td>
+    </tr>
+    <tr>
+      <td><b>不改官方包</b></td>
+      <td>仅通过本机回环（<code>127.0.0.1</code>）CDP 隔离世界与只读 SQLite 运行，绝不解包、篡改或重签名 Antigravity。</td>
+    </tr>
+    <tr>
+      <td><b>隔离与保护</b></td>
+      <td>输入框、对话正文、代码块、Diff、CSV 视口、LSP 引用、Notebook 与终端输出受保护；凭据与状态严格隔离于本机（macOS <code>0600</code>/钥匙串；Windows 凭据管理器 2560B 守卫与清零、256-bit Token + SID 鉴权 Named Pipe 及严格 CSP）。</td>
+    </tr>
+    <tr>
+      <td><b>脱敏与清理</b></td>
+      <td>一键脱敏界面昵称、邮箱、弹窗提示与请求明细导出（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（<code>IFileOperation</code>）并支持还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
+    </tr>
+  </tbody>
+</table>
 
 ---
 
 ## 架构与源码构建
+
+<details>
+<summary>查看系统架构图</summary>
 
 ```mermaid
 flowchart LR
@@ -281,8 +343,15 @@ flowchart LR
   Core -->|"只读快照 + 废纸篓 / 回收站还原"| Local["本机数据与凭据<br/>macOS App Support / Keychain · Win %APPDATA% / 凭据管理器"]
 ```
 
+</details>
+
 <details>
 <summary>从源码构建与仓库目录结构（macOS / Windows）</summary>
+
+<p>
+  <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci.yml?branch=main&style=flat-square&logo=github&label=macOS%20CI" alt="macOS CI Status"></a>
+  <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
+</p>
 
 依赖 **Node.js `>=22.15.0 <23`**，macOS 需 **Xcode Command Line Tools**（运行 `verify` / `package:mac` 浏览器回归另需已安装 **Google Chrome** 或先执行 `node tools/setup-test-browser.mjs`），Windows 需 **Rust + MSVC + WebView2**（构建 `.exe` 安装包另需 NSIS）。完整研发与发布规范见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`PROJECT.md`](./PROJECT.md)。
 
@@ -328,6 +397,41 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 
 </details>
 
+<details>
+<summary><b>Antigravity 2.0 升级后，零改包汉化为什么不用重打 <code>app.asar</code> 补丁？</b></summary>
+
+GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.36.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
+
+</details>
+
+<details>
+<summary><b>Antigravity <code>2.33.0+</code> 提示「未开启调试端口」（<code>--remote-debugging-port=0</code>）怎么办？</b></summary>
+
+新版 Antigravity 从外部直接启动时默认不再开启本地调试端口。建议点击 GravityBox 左下角 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若已从外部启动，直接点击总览页横幅的 **「安全重启以连接」** 即可优雅重启重连，绝不在后台强杀进程。
+
+</details>
+
+<details>
+<summary><b>如何不开 TUN 模式，单独给 Antigravity 配置 HTTP/HTTPS 代理？</b></summary>
+
+前往 **设置 → 网络代理**，选择 **跟随系统代理** 或 **手动配置**（`http(s)://主机:端口`）。GravityBox 会直接为 Antigravity 注入代理环境变量并检测 Shell 覆盖冲突，无需开启全局 TUN 模式。
+
+</details>
+
+<details>
+<summary><b>多账号切换支持同步 <code>agy</code> CLI 凭据吗？配额监控会触发云端风控吗？</b></summary>
+
+支持非侵入同步已存在的同源 `agy` CLI 凭据（并与 `@google/gemini-cli` 严格隔离）。同时 GravityBox 已彻底移除 `cloudcode-pa` 云端配额直连，所有配额均只从运行中的本机或 SSH 官方 `language_server` 进程读取，并支持真正的 **「仅手动」零后台刷新**。
+
+</details>
+
+<details>
+<summary><b>首次打开遇到 macOS Gatekeeper 拦截或 Windows SmartScreen 提示怎么处理？</b></summary>
+
+开源发行版未做商业公证或商业代码签名：macOS 安装或更新后执行一次 `xattr -cr /Applications/GravityBox.app` 即可放行；Windows 首次运行若弹出 SmartScreen 提示，点击 **更多信息 → 仍要运行** 即可。所有正式包均附带 `.sha256` 校验文件。
+
+</details>
+
 ---
 
 ## 参与贡献、致谢与开源协议
@@ -335,12 +439,6 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 请阅读 [`CONTRIBUTING.md`](./CONTRIBUTING.md)、[`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)、[`SECURITY.md`](./SECURITY.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)，欢迎在 [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues) 提交讨论。
 
 **致谢**：贡献者 `@Agonie0v0`、`@lvyandev` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
-
-<div align="center">
-  <a href="https://star-history.com/#Enzoo404/gravitybox&Date">
-    <img src="https://api.star-history.com/svg?repos=Enzoo404/gravitybox&type=Date" alt="Star History Chart" width="680" />
-  </a>
-</div>
 
 <p align="center">
   <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 第三方许可见 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · 与 Google、Apple 或 Microsoft 官方无从属或背书关系。</sub>
