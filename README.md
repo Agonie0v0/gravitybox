@@ -36,7 +36,7 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hero-dark.png" />
     <img src="assets/screenshots/en-hero.png" alt="GravityBox Native Console and Menu Bar Floating Panel" width="100%" />
   </picture>
-  <sub><em>macOS native console &amp; menu bar panel (Swift 6 / AppKit, Light &amp; Dark) — Windows x64 ships a feature-parity Tauri 2 / React console &amp; tray panel · <a href="#install--platforms">Install: Homebrew / Scoop / Releases ↓</a></em></sub>
+  <sub><em>macOS native console &amp; menu bar panel (Swift 6 / AppKit, Light &amp; Dark) — Windows x64 ships a feature-parity Tauri 2 / React console &amp; tray panel</em><br /><a href="#install--platforms">Install: Homebrew · Scoop · Releases ↓</a></sub>
 </div>
 
 ---
@@ -221,13 +221,13 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 
 Requires the official stable **Antigravity** app (see [`CHANGELOG.md`](./CHANGELOG.md) for per-release Windows verification status).
 
-**macOS 14+ (Apple Silicon)** — Homebrew Cask (or `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)):
+**macOS 14+ (Apple Silicon)** — Homebrew Cask (or `arm64.dmg` on [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); run `xattr -cr` once to clear Gatekeeper):
 ```bash
 brew install --cask enzoo404/tap/gravitybox
-xattr -cr /Applications/GravityBox.app   # one-time Gatekeeper clear (ad-hoc signed)
+xattr -cr /Applications/GravityBox.app
 ```
 
-**Windows 10/11 (x64 · Preview)** — Scoop portable package (or `-setup.exe` / `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires system WebView2):
+**Windows 10/11 (x64 · Preview)** — Scoop (or `-setup.exe` / `.zip` on [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires WebView2):
 ```powershell
 scoop bucket add enzoo404 https://github.com/Enzoo404/scoop-bucket
 scoop install gravitybox
