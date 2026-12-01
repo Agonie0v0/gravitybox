@@ -263,6 +263,13 @@ export class UsageStatsManager {
     await this.ensureSyncStateLoaded();
     return now >= this.nextAutoSyncAt;
   }
+  resetRemotePricingFailureCooldown(): boolean {
+    if (!this.lastCheckSuccess && this.lastCheckAt > this.lastRemoteSyncAt && this.nextAutoSyncAt > 0) {
+      this.nextAutoSyncAt = 0;
+      return true;
+    }
+    return false;
+  }
   getLastPricingCheckAt(): number { return Math.max(this.lastCheckAt, this.lastRemoteSyncAt); }
   setOnPricingUpdated(hook: ((info: { version?: string; healedCount?: number }) => void) | undefined) {
     this.onPricingUpdatedHook = hook;
@@ -371,6 +378,55 @@ export class UsageStatsManager {
           }
         }
       }
+    }
+  }
+
+  private touchCustomSummaryCacheOrder(cacheKey: string): void {
+    if (!cacheKey.includes('|custom:')) return;
+    this.customSummaryKeysOrder = this.customSummaryKeysOrder.filter(k => k !== cacheKey);
+    this.customSummaryKeysOrder.push(cacheKey);
+  }
+
+  private buildLargeLedgerAggregationKey(
+    revision: string,
+    pricingWindowSig: string,
+    rawPricing: Record<string, ApiPricingEntry>,
+    accKey: string,
+    envKey: string,
+    skippedLargeRecords: number,
+    customKey: string
+  ): string {
+    return JSON.stringify([
+      revision,
+      this.calendarKey(),
+      pricingWindowSig,
+      rawPricing,
+      accKey,
+      envKey,
+      this.knownAccounts,
+      this.remoteSyncRevision,
+      this.onlineRemoteEnvSig,
+      skippedLargeRecords,
+      customKey,
+    ]);
+  }
+
+  private async syncLoadedLedgerWatermarks(): Promise<void> {
+    if (!this.usageLedgerLoaded || !this.loadedLedgerInstanceId) return;
+    try {
+      const state = await this.ledger.ledgerState();
+      if (!state.exists || state.instanceId !== this.loadedLedgerInstanceId) return;
+      if (
+        state.maxSeq >= this.loadedLedgerMaxSeq &&
+        state.rateRevision >= this.loadedLedgerRateRevision &&
+        (this.largeLedger || state.eventsCount >= this.loadedLedgerEventsCount)
+      ) {
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
+        this.loadedLedgerEventsCount = state.eventsCount;
+      }
+    } catch {
+      // ignore transient watermark refresh failures
     }
   }
 
@@ -544,6 +600,7 @@ export class UsageStatsManager {
     for (const key of removeKeys) {
       this.pendingRemovedLockKeys.delete(key);
     }
+    await this.syncLoadedLedgerWatermarks();
   }
 
   private lockedCost(event: GenerationEvent, price: ApiPricing | null): number | null {
@@ -1373,6 +1430,7 @@ export class UsageStatsManager {
         this.clearSummaryCache();
         this.lastSmallScanCache = null;
       }
+      await this.syncLoadedLedgerWatermarks();
       return { ...res, revision: this.remoteSyncRevision };
     });
   }
@@ -2482,6 +2540,7 @@ export class UsageStatsManager {
       cachedByAcc.data.failed_databases_count === 0 &&
       (cachedByAcc.data.remote_sync_revision ?? 0) === this.remoteSyncRevision
     ) {
+      this.touchCustomSummaryCacheOrder(cacheKey);
       return cachedByAcc.data;
     }
 
@@ -2815,7 +2874,15 @@ export class UsageStatsManager {
       const revision = await this.ledger.version();
       const nowSecForLarge = Math.floor(Date.now() / 1000);
       const pricingWindowSig = computeActivePricingWindowSignature(rawPricing, nowSecForLarge);
-      const aggregateKey = JSON.stringify([revision, this.calendarKey(), pricingWindowSig, rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]);
+      const aggregateKey = this.buildLargeLedgerAggregationKey(
+        revision,
+        pricingWindowSig,
+        rawPricing,
+        accKey,
+        envKey,
+        skippedLargeRecords,
+        customKey
+      );
       const prior = this.cachedSummariesByAccount.get(cacheKey)?.data;
       const existingSnapshot = prior?.snapshot_id ? this.snapshots.get(prior.snapshot_id) : undefined;
       const effectiveDbCount = reuseRecentLargeScan ? this.lastLargeLedgerScanMeta!.dbPathsCount : dbPaths.length;
@@ -2866,7 +2933,20 @@ export class UsageStatsManager {
       this.snapshots.set(id, { summary: result, ledger: aggregated.ledger_snapshot, events: [], prices: {}, rawPricing,
         expires: Date.now() + 600000, pins: previous?.pins ?? 0 });
       const ledgerVersion = JSON.stringify([aggregated.ledger_snapshot.revision, aggregated.ledger_snapshot.rateRevision]);
-      this.lastAggregationKeysByAccount.set(cacheKey, JSON.stringify([ledgerVersion, this.calendarKey(), rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]));
+      const postPricingWindowSig = computeActivePricingWindowSignature(rawPricing, Math.floor(Date.now() / 1000));
+      this.lastAggregationKeysByAccount.set(
+        cacheKey,
+        this.buildLargeLedgerAggregationKey(
+          ledgerVersion,
+          postPricingWindowSig,
+          rawPricing,
+          accKey,
+          envKey,
+          skippedLargeRecords,
+          customKey
+        )
+      );
+      await this.syncLoadedLedgerWatermarks();
       this.setSummaryCacheEntry(cacheKey, result, Date.now() + (failedDatabasesCount > 0 ? 2000 : 30000), customRange);
       this.periodKey = this.calendarKey();
       this.clearLedgerEventsMap();

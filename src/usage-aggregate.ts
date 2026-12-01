@@ -625,9 +625,9 @@ export function stepEventIndexBackfill(
     db: DatabaseSync,
     revision: number,
     options?: { batchSize?: number; timeBudgetMs?: number }
-): { done: boolean; processed: number; ready: boolean } {
+): { done: boolean; processed: number; ready: boolean; progressed: boolean } {
     if (isEventIndexCurrent(db, revision)) {
-        return { done: true, processed: 0, ready: true };
+        return { done: true, processed: 0, ready: true, progressed: true };
     }
     const maxBatchRows = Math.max(100, Math.min(20_000, Math.floor(options?.batchSize ?? 2000)));
     const timeBudgetMs = options?.timeBudgetMs ?? 25;
@@ -640,7 +640,7 @@ export function stepEventIndexBackfill(
     try {
         ensureEventIndexSchema(db);
         if (isEventIndexCurrent(db, revision)) {
-            return { done: true, processed: 0, ready: true };
+            return { done: true, processed: 0, ready: true, progressed: true };
         }
         const getMeta = db.prepare('SELECT value FROM ledger_meta WHERE key=?');
         const putMeta = db.prepare('INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)');
@@ -731,12 +731,12 @@ export function stepEventIndexBackfill(
                     putMeta.run('event_index_backfill_target_events_n', String(eventsCount));
                     putMeta.run('event_index_backfill_verify_retry', '0');
                     db.exec('COMMIT');
-                    return { done: false, processed, ready: false };
+                    return { done: false, processed, ready: false, progressed: true };
                 }
 
                 putMeta.run('event_index_backfill_cursor', cursor);
                 db.exec('COMMIT');
-                return { done: false, processed, ready: false };
+                return { done: false, processed, ready: false, progressed: true };
             } catch (err) {
                 safeRollback(db);
                 throw err;
@@ -806,7 +806,7 @@ export function stepEventIndexBackfill(
                 safeRollback(db);
                 throw err;
             }
-            return { done: false, processed, ready: false };
+            return { done: false, processed, ready: false, progressed: true };
         }
 
         // phase === 'verify_extra'
@@ -863,7 +863,7 @@ export function stepEventIndexBackfill(
                 putMeta.run('event_index_backfill_index_n', '0');
                 putMeta.run('event_index_backfill_verify_retry', '0');
                 db.exec('COMMIT');
-                return { done: false, processed, ready: false };
+                return { done: false, processed, ready: false, progressed: true };
             }
             if (exhausted) {
                 const latestRev = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? revision);
@@ -877,9 +877,10 @@ export function stepEventIndexBackfill(
                 ) {
                     markEventIndexSynced(db, latestRev);
                     db.exec('COMMIT');
-                    return { done: true, processed, ready: true };
+                    return { done: true, processed, ready: true, progressed: true };
                 }
-                if (verifyRetry === 0) {
+                const maxVerifyRetries = activeN === indexN ? 3 : 1;
+                if (verifyRetry < maxVerifyRetries) {
                     putMeta.run('event_index_backfill_phase', 'verify_missing');
                     putMeta.run('event_index_backfill_cursor', '');
                     putMeta.run('event_index_backfill_active_n', '0');
@@ -887,7 +888,7 @@ export function stepEventIndexBackfill(
                     putMeta.run('event_index_backfill_target_rev', String(latestRev));
                     putMeta.run('event_index_backfill_target_aliases', String(aliasCount));
                     putMeta.run('event_index_backfill_target_events_n', String(eventsCount));
-                    putMeta.run('event_index_backfill_verify_retry', '1');
+                    putMeta.run('event_index_backfill_verify_retry', String(verifyRetry + 1));
                 } else {
                     db.exec('DELETE FROM event_index');
                     putMeta.run('event_index_backfill_phase', 'fill');
@@ -897,33 +898,34 @@ export function stepEventIndexBackfill(
                     putMeta.run('event_index_backfill_verify_retry', '0');
                 }
                 db.exec('COMMIT');
-                return { done: false, processed, ready: false };
+                return { done: false, processed, ready: false, progressed: true };
             }
             putMeta.run('event_index_backfill_cursor', cursor);
             putMeta.run('event_index_backfill_index_n', String(indexN));
             db.exec('COMMIT');
-            return { done: false, processed, ready: false };
+            return { done: false, processed, ready: false, progressed: true };
         } catch (err) {
             safeRollback(db);
             throw err;
         }
     } catch {
         // Read-only connection or transient lock: safely leave compatible query path active
-        return { done: false, processed, ready: false };
+        return { done: false, processed, ready: false, progressed: false };
     }
 }
 
 export function ensureEventIndexSynced(db: DatabaseSync, revision: number): boolean {
     if (isEventIndexCurrent(db, revision)) return true;
     try {
-        while (true) {
+        for (let iter = 0; iter < 100_000; iter++) {
             const step = stepEventIndexBackfill(db, revision, {
                 batchSize: 10_000,
                 timeBudgetMs: Number.POSITIVE_INFINITY,
             });
             if (step.ready) return true;
-            if (step.done || step.processed === 0) return isEventIndexCurrent(db, revision);
+            if (step.done || !step.progressed) return isEventIndexCurrent(db, revision);
         }
+        return isEventIndexCurrent(db, revision);
     } catch {
         // Read-only connection or transient lock: safely fall back to events table scan
         return false;

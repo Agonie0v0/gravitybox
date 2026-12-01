@@ -18,6 +18,12 @@ export interface UsageFetchToken {
 const FIXED_PERIOD_KEYS: readonly FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 type DashboardUsageToken = Pick<UsageFetchToken, 'seq' | 'forceEpoch'>;
 
+function stripNestedPeriods(reply: UsageSummaryReply): UsageSummaryReply {
+  if (!reply || !('periods' in reply) || reply.periods === undefined) return reply;
+  const { periods: _periods, ...rest } = reply;
+  return rest;
+}
+
 export class UsageCacheCoordinator {
   readonly cache = new Map<string, UsageCacheEntry>();
   readonly inFlight = new Map<string, Promise<UsageSummaryReply | null>>();
@@ -96,10 +102,11 @@ export class UsageCacheCoordinator {
     for (const key of FIXED_PERIOD_KEYS) {
       const data = periods[key];
       if (!data || token.seq < (this.latestSeqByKey.get(key) ?? 0)) continue;
+      const sanitized = stripNestedPeriods(data);
       this.latestSeqByKey.set(key, token.seq);
       this.cache.delete(key);
-      this.cache.set(key, { seq: token.seq, data, fetchedAt, remoteSyncRevision });
-      accepted[key] = data;
+      this.cache.set(key, { seq: token.seq, data: sanitized, fetchedAt, remoteSyncRevision });
+      accepted[key] = sanitized;
     }
     return accepted;
   }
@@ -131,20 +138,25 @@ export class UsageCacheCoordinator {
         if (entry.seq <= token.seq) this.cache.delete(key);
       }
     }
-    if (res) {
+    const sanitizedRes = res ? stripNestedPeriods(res) : null;
+    if (sanitizedRes) {
       this.cache.delete(token.cacheKey);
       this.cache.set(token.cacheKey, {
         seq: token.seq,
-        data: res,
+        data: sanitizedRes,
         fetchedAt,
         remoteSyncRevision: opts.remoteSyncRevision,
       });
     }
     const acceptedPeriods = token.period !== 'custom' && opts.isAllEnv && opts.isAllAcc && res
-      ? this.storeFixedPeriods(token, { ...res.periods, [token.period]: res }, opts.remoteSyncRevision, fetchedAt)
+      ? this.storeFixedPeriods(token, { ...res.periods, [token.period]: sanitizedRes ?? res }, opts.remoteSyncRevision, fetchedAt)
       : {};
     this.enforceMaxEntries();
-    return { accepted: true, latestCached: res, acceptedPeriods };
+    return { accepted: true, latestCached: sanitizedRes, acceptedPeriods };
+  }
+
+  invalidate(): void {
+    this.cache.clear();
   }
 
   finishRequest(token: UsageFetchToken, promise: Promise<UsageSummaryReply | null>): boolean {

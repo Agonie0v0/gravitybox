@@ -38,8 +38,28 @@ function familyRank(key: string): number {
   const l = key.toLowerCase();
   if (l.startsWith('gemini-')) return 0;
   if (l.startsWith('claude-')) return 1;
-  if (l.startsWith('gpt-') || /^o[1-9]/.test(l)) return 2;
+  if (l.startsWith('gpt-') || /^o[1-9]\d*/.test(l)) return 2;
   return 3;
+}
+
+function seriesRank(key: string, brand: number): number {
+  const l = key.toLowerCase();
+  if (brand === 0) {
+    if (l.includes('flash-lite')) return 3;
+    if (l.includes('flash')) return 2;
+    if (l.includes('pro')) return 1;
+    return 0;
+  }
+  if (brand === 1) {
+    if (l.includes('sonnet')) return 1;
+    if (l.includes('haiku')) return 2;
+    return 0;
+  }
+  if (brand === 2) {
+    if (l.includes('mini') || l.includes('nano') || l.includes('oss')) return 1;
+    return 0;
+  }
+  return 0;
 }
 
 function extractVersionTuple(key: string): number[] {
@@ -59,6 +79,9 @@ function compareFamilyAndVersion(a: string, b: string): number {
     const diff = (vb[i] ?? 0) - (va[i] ?? 0);
     if (diff !== 0) return diff;
   }
+  const sa = seriesRank(a, fa);
+  const sb = seriesRank(b, fb);
+  if (sa !== sb) return sa - sb;
   return a.localeCompare(b);
 }
 
@@ -128,14 +151,16 @@ export function PricingSyncModal({
 
   const sortCurrentOrOther = (list: string[]) =>
     [...list].sort((a, b) => {
+      const oa = catalogState[a]?.hostOrder;
+      const ob = catalogState[b]?.hostOrder;
+      if (oa !== undefined && ob !== undefined) {
+        return oa !== ob ? oa - ob : compareFamilyAndVersion(a, b);
+      }
+      if (oa !== undefined) return -1;
+      if (ob !== undefined) return 1;
       const ra = availabilityRank(catalogState[a]?.availability);
       const rb = availabilityRank(catalogState[b]?.availability);
       if (ra !== rb) return ra - rb;
-      const oa = catalogState[a]?.hostOrder;
-      const ob = catalogState[b]?.hostOrder;
-      if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
-      if (oa !== undefined && ob === undefined) return -1;
-      if (oa === undefined && ob !== undefined) return 1;
       return compareFamilyAndVersion(a, b);
     });
 
@@ -201,7 +226,7 @@ export function PricingSyncModal({
       entry.provenance?.state ||
       entry.state ||
       cat?.state ||
-      'confirmed';
+      'historical';
     const checkedAt = entry.provenance?.checkedAt || '';
     const validUntil = entry.provenance?.validUntil || '';
     const sourceUrl = entry.provenance?.sourceUrl || '';

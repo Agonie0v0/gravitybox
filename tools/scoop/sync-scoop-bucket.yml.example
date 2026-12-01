@@ -59,17 +59,45 @@ jobs:
         with:
           node-version: 22
 
-      - name: Download Published Windows ZIP SHA-256 Sidecar
+      - name: Verify Published Release State & Download Windows Assets
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
+          ZIP_NAME="GravityBox-${VERSION}-win-x64.zip"
+          REL_JSON=$(gh api "repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}")
+          node -e '
+            const rel = JSON.parse(process.argv[1]);
+            if (rel.draft !== false || rel.prerelease !== false) {
+              console.error("仅允许同步已公开正式版 Release（拒绝 draft 或 prerelease）");
+              process.exit(1);
+            }
+          ' "$REL_JSON"
           DL_DIR="$RUNNER_TEMP/gravitybox-scoop-assets"
           mkdir -p "$DL_DIR"
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
-            --pattern "GravityBox-${VERSION}-win-x64.zip.sha256" \
+            --pattern "release-manifest-win.json" \
+            --pattern "${ZIP_NAME}.sha256" \
             --dir "$DL_DIR"
+          node -e '
+            const fs = require("node:fs");
+            const rel = JSON.parse(process.argv[1]);
+            const zipName = process.argv[2];
+            const sidecar = fs.readFileSync(process.argv[3], "utf8").trim().split(/\s+/)[0].toLowerCase();
+            const zipAsset = (rel.assets || []).find(a => a.name === zipName);
+            if (!zipAsset) {
+              console.error("Release 缺少目标 ZIP 资产: " + zipName);
+              process.exit(1);
+            }
+            if (typeof zipAsset.digest === "string" && zipAsset.digest.startsWith("sha256:")) {
+              const apiHash = zipAsset.digest.slice(7).toLowerCase();
+              if (apiHash !== sidecar) {
+                console.error(`SHA-256 与 Release 资产摘要不一致: sidecar=${sidecar}, api=${apiHash}`);
+                process.exit(1);
+              }
+            }
+          ' "$REL_JSON" "$ZIP_NAME" "$DL_DIR/${ZIP_NAME}.sha256"
           echo "DL_DIR=$DL_DIR" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
@@ -87,11 +115,13 @@ jobs:
           mkdir -p bucket-repo/bucket
           node main-repo/tools/update-scoop-manifest.mjs \
             --version "$VERSION" \
+            --manifest "$DL_DIR/release-manifest-win.json" \
             --sidecar "$DL_DIR/GravityBox-${VERSION}-win-x64.zip.sha256" \
             --out bucket-repo/bucket/gravitybox.json \
             --allow-version-mismatch
           node main-repo/tools/update-scoop-manifest.mjs \
             --version "$VERSION" \
+            --manifest "$DL_DIR/release-manifest-win.json" \
             --sidecar "$DL_DIR/GravityBox-${VERSION}-win-x64.zip.sha256" \
             --out bucket-repo/bucket/gravitybox.json \
             --allow-version-mismatch \

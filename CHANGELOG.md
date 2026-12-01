@@ -6,7 +6,7 @@
 
 ## [Unreleased]
 
-## [1.3.1] - 2026-11-30
+## [1.3.1] - 2026-12-01
 
 ### Added
 - **双端用量分析 CSV 导出与自定义日期快捷预设（macOS / Windows 同步对齐）**：
@@ -36,6 +36,7 @@
 - **纯数据词典热同步退让清理与代理联动**：当应用内置词典升版并淘汰本地旧热同步缓存时，启动水合自动清理磁盘残留 `dictionary-cache.json`、重置过时 ETag/SHA-256 并同步落盘干净状态；更新代理配置（`proxy_set`）后自动清除失败冷却，仅在已启用自动同步时按需重调度（未开启时保持零外联）（`src/dictionary-feed.ts`、`src/main.ts`）。
 - **自适应主题 HUD 现代色域对比度守卫与上下文卡片两档自适应宽度**：为 `.hud-theme-probe` 补齐 `--secondary-foreground` 与 `--muted-foreground` 探针采样，确保宿主使用 `hsl(...)` / `oklch(...)` / `color-mix(...)` 等现代 CSS 色值定义低对比度辅助文字时仍能准确触发对比度守卫并回退内置安全色；同时将上下文展开 HUD 卡片由固定 `344px` 优化为按状态两档自适应（常规单模型模式收窄至 `296px` 与会话统计 / Token 用量卡片保持一致节奏，启用 Orchestrator 或多模型阶段列表时自动扩展至 `344px` 并实时重算定位）（`runtime/hud-styles.js`、`runtime/hud-instance.js`）。
 - **无头测试浏览器缺失前置兜底**：`test/browser.mjs` 在派生无头浏览器前增加 `existsSync` 校验，未安装 Chrome 且未执行 `node tools/setup-test-browser.mjs` 时直接输出清晰可执行指引而非原始 `ENOENT`。
+- **发版前全量收口与定价同步加固**：同步 `2026-12-01` 官方定价目录并加固价格巡检（过渡宽限期防回滚、未合入告警兜底与规范化去重）；修复 `purge-forked-clones` 旧别名清理与 `deleteSelfAlias` 索引补写、`ensureEventIndexSynced` 空库/整批次边界、大账本缓存复用键及 `UsageLedger` 后台补建关闭竞态；补全 `EnvironmentRegistry` 稳定签名（`quotaGroups` / `familyModelQuota`）、HUD 次要前景 `fail-closed` 对比度与 `hsl()` 解析；完善双端隐私导出对历史无邮箱账号与公式注入的脱敏拦截、Windows 维护弹窗快照与导出流限流/锁分离、Win32 助手敏感结构体零 `Debug` + `Drop` 清零，以及 Homebrew / Scoop 同步工作流正式版与清单交叉校验守卫。
 
 ## [1.3.0] - 2026-11-30
 

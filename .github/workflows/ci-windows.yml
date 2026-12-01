@@ -13,6 +13,7 @@ on:
       - 'CONTRIBUTING.md'
       - 'PROJECT.md'
       - 'SECURITY.md'
+      - 'AGENTS.md'
       - 'docs/**'
       - 'assets/screenshots/**'
       - 'assets/model-icons/sources.json'
@@ -29,6 +30,7 @@ on:
       - 'test/native-ui.*'
       - '.github/workflows/release.yml'
       - '.github/workflows/publish-release.yml'
+      - '.github/workflows/sync-homebrew-tap.yml'
       - '.github/workflows/dictionary-cdn-purge.yml'
       - '.github/workflows/pricing-watch.yml'
   pull_request:
@@ -43,6 +45,7 @@ on:
       - 'CONTRIBUTING.md'
       - 'PROJECT.md'
       - 'SECURITY.md'
+      - 'AGENTS.md'
       - 'docs/**'
       - 'assets/screenshots/**'
       - 'assets/model-icons/sources.json'
@@ -59,6 +62,7 @@ on:
       - 'test/native-ui.*'
       - '.github/workflows/release.yml'
       - '.github/workflows/publish-release.yml'
+      - '.github/workflows/sync-homebrew-tap.yml'
       - '.github/workflows/dictionary-cdn-purge.yml'
       - '.github/workflows/pricing-watch.yml'
   workflow_dispatch:

@@ -114,7 +114,13 @@ export class UsageLedger {
     }
 
     private dispatchBackfillStep(): void {
-        if (this.closed || this.backfillQueued || !this.backfillPending || !existsSync(this.path)) return;
+        if (this.closed || this.backfillQueued || !this.backfillPending) return;
+        if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+            this.backfillPending = false;
+            this.backfillDeferredSinceMs = null;
+            this.cancelIdleBackfill();
+            return;
+        }
         this.cancelIdleBackfill();
         this.backfillQueued = true;
         this.backfillDeferredSinceMs = null;
@@ -122,6 +128,11 @@ export class UsageLedger {
             .then(step => {
                 this.backfillQueued = false;
                 if (this.closed) return;
+                if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    this.backfillDeferredSinceMs = null;
+                    return;
+                }
                 if (step.ready) {
                     this.backfillPending = false;
                     this.backfillDeferredSinceMs = null;
@@ -133,13 +144,16 @@ export class UsageLedger {
                 this.backfillRetryDelayMs = 300;
                 if (!step.done && step.processed > 0) {
                     this.scheduleIdleBackfill(40);
-                } else if (this.backfillPending && existsSync(this.path)) {
+                } else if (this.backfillPending && existsSync(this.stateDir) && existsSync(this.path)) {
                     this.scheduleIdleBackfill(250);
                 }
             })
             .catch(() => {
                 this.backfillQueued = false;
-                if (this.closed || !this.backfillPending || !existsSync(this.path)) return;
+                if (this.closed || !this.backfillPending || !existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    return;
+                }
                 this.backfillFailureCount += 1;
                 if (this.backfillFailureCount <= 5) {
                     const backoff = Math.min(5000, this.backfillRetryDelayMs * 2);
@@ -151,10 +165,15 @@ export class UsageLedger {
 
     private scheduleIdleBackfill(delayMs = 300): void {
         if (this.closed || !this.backfillPending || this.backfillQueued) return;
+        if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+            this.backfillPending = false;
+            this.cancelIdleBackfill();
+            return;
+        }
         this.cancelIdleBackfill();
         this.backfillTimer = setTimeout(() => {
             this.backfillTimer = null;
-            if (this.closed || this.inflight || this.backfillQueued || !this.backfillPending || !existsSync(this.path)) return;
+            if (this.closed || this.inflight || this.backfillQueued || !this.backfillPending || !existsSync(this.stateDir) || !existsSync(this.path)) return;
             this.dispatchBackfillStep();
         }, delayMs);
         this.backfillTimer.unref?.();
@@ -178,14 +197,16 @@ export class UsageLedger {
         const execute = async (): Promise<T> => {
             if (operation === 'backfill-index-step') {
                 this.backfillDeferredSinceMs = null;
-                if (!existsSync(this.path)) {
-                    return { done: true, processed: 0, ready: false } as unknown as T;
+                if (this.closed || !existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
                 }
                 try {
                     return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
                 } catch (error) {
-                    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && !existsSync(this.path)) {
-                        return { done: true, processed: 0, ready: false } as unknown as T;
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (!existsSync(this.stateDir) || !existsSync(this.path))) {
+                        this.backfillPending = false;
+                        return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
                     }
                     throw error;
                 }
@@ -306,6 +327,7 @@ export class UsageLedger {
         done: boolean;
         processed: number;
         ready: boolean;
+        progressed?: boolean;
     }> { return this.request('backfill-index-step', undefined, options); }
     events(options: {
         snapshot: LedgerSnapshot;

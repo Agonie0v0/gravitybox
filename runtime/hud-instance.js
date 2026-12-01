@@ -225,8 +225,48 @@ function parseUnitOrPercent(token, percentScale = 1) {
   return Number.isFinite(num) ? num : NaN;
 }
 
+function parseHueDegrees(token) {
+  const trimmed = String(token || '').trim().toLowerCase();
+  if (!trimmed) return NaN;
+  const match = trimmed.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i);
+  if (!match) return NaN;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val)) return NaN;
+  const unit = match[2] || 'deg';
+  if (unit === 'rad') return (val * 180) / Math.PI;
+  if (unit === 'grad') return val * 0.9;
+  if (unit === 'turn') return val * 360;
+  return val;
+}
+
+function hslToRgbBytes(hDeg, sUnit, lUnit) {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  const s = clampUnit(sUnit);
+  const l = clampUnit(lUnit);
+  if (s === 0) {
+    const gray = clampColorByte(l * 255);
+    return { r: gray, g: gray, b: gray };
+  }
+  const hueToRgb = (p, q, t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return {
+    r: clampColorByte(hueToRgb(p, q, h + 1 / 3) * 255),
+    g: clampColorByte(hueToRgb(p, q, h) * 255),
+    b: clampColorByte(hueToRgb(p, q, h - 1 / 3) * 255),
+  };
+}
+
 /**
- * 解析 CSS 颜色字符串（Hex / rgb / rgba / color(srgb...) / color(srgb-linear...) / oklab / oklch）
+ * 解析 CSS 颜色字符串（Hex / rgb / rgba / hsl / hsla / color(srgb...) / color(srgb-linear...) / oklab / oklch）
  * @param {string} raw
  * @returns {{ r: number, g: number, b: number, a: number } | null}
  */
@@ -279,6 +319,26 @@ export function parseCssColor(raw) {
     const b = parseRgbChannelToken(channels[2]);
     const a = parseColorAlphaToken(alphaToken);
     if (![r, g, b, a].every(Number.isFinite)) return null;
+    return { r, g, b, a };
+  }
+
+  const hslMatch = s.match(/^hsla?\(\s*([^)]+)\s*\)$/);
+  if (hslMatch) {
+    const body = hslMatch[1].trim();
+    const slashParts = body.split('/');
+    if (slashParts.length > 2) return null;
+    const hslPart = slashParts[0].trim();
+    const alphaToken = slashParts.length === 2 ? slashParts[1] : undefined;
+    const channels = hslPart.includes(',')
+      ? hslPart.split(',').map((t) => t.trim())
+      : hslPart.split(/\s+/);
+    if (channels.length !== 3 && !(channels.length === 4 && alphaToken === undefined)) return null;
+    const hDeg = parseHueDegrees(channels[0]);
+    const sUnit = parseUnitOrPercent(channels[1], 1);
+    const lUnit = parseUnitOrPercent(channels[2], 1);
+    const a = parseColorAlphaToken(channels.length === 4 ? channels[3] : alphaToken);
+    if (![hDeg, sUnit, lUnit, a].every(Number.isFinite)) return null;
+    const { r, g, b } = hslToRgbBytes(hDeg, sUnit, lUnit);
     return { r, g, b, a };
   }
 
@@ -1260,11 +1320,12 @@ export class HudInstance {
     if (rawSecFg) {
       let secRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
       if (!secRgba || secRgba.a <= 0) secRgba = parseCssColor(rawSecFg);
-      if (secRgba && secRgba.a > 0) {
-        const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
-        if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
-          return false;
-        }
+      if (!secRgba || secRgba.a <= 0) {
+        return false;
+      }
+      const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
+      if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
+        return false;
       }
     }
 
@@ -1272,11 +1333,12 @@ export class HudInstance {
     if (rawMutedFg) {
       let mutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
       if (!mutedRgba || mutedRgba.a <= 0) mutedRgba = parseCssColor(rawMutedFg);
-      if (mutedRgba && mutedRgba.a > 0) {
-        const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
-        if (computeContrastRatio(cardRgba, resolvedMuted) < 2.0) {
-          return false;
-        }
+      if (!mutedRgba || mutedRgba.a <= 0) {
+        return false;
+      }
+      const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
+      if (computeContrastRatio(cardRgba, resolvedMuted) < 2.0) {
+        return false;
       }
     }
     return true;
@@ -3074,9 +3136,7 @@ export class HudInstance {
     if (popContextForWidth) {
       popContextForWidth.setAttribute('data-layout-width', nextContextWide ? 'wide' : 'compact');
     }
-    if (contextWidthChanged && this.activePopoverId === 'context') {
-      this.repositionActivePopover(true);
-    }
+    const shouldForcePopoverReposition = contextWidthChanged && this.activePopoverId === 'context';
 
     // 7. 同步多语言无障碍标签 (aria-label) 与可核查精确整数摘要 (data-exact-summary)
     const toolbarEl = q('.hud-container');
@@ -3226,7 +3286,7 @@ export class HudInstance {
       for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-peak']) setTxt(sel, '—');
       setTxt('#val-turn-dur', hasObservedDur ? durationText(observedSec, locale) : '—');
     }
-    if (this.activePopoverId) this.repositionActivePopover(false);
+    if (this.activePopoverId) this.repositionActivePopover(shouldForcePopoverReposition);
   }
 
   renderModelStagesList(listEl, stages, isDark) {
@@ -3734,6 +3794,9 @@ export class HudInstance {
     if (!capsule || !popover) return;
 
     const standardWidth = this.resolvePopoverWidth(id);
+    if (id === 'context' && popover.style && popover.style.width !== `${standardWidth}px`) {
+      popover.style.width = `${standardWidth}px`;
+    }
     const calcFn =
       typeof computeUpwardPopoverPosition === 'function'
         ? computeUpwardPopoverPosition

@@ -298,21 +298,25 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             let before = 0;
             let after = 0;
             let unknown = 0;
-            const backupDb = new DatabaseSync(backup, { readOnly: true });
-            const candidateDb = new DatabaseSync(candidate);
+            let backupDb: DatabaseSync | null = null;
+            let candidateDb: DatabaseSync | null = null;
             try {
-                const selectBackupLock = backupDb.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
-                const upsertCandidateLock = candidateDb.prepare(
+                const openedBackupDb = new DatabaseSync(backup, { readOnly: true });
+                backupDb = openedBackupDb;
+                const openedCandidateDb = new DatabaseSync(candidate);
+                candidateDb = openedCandidateDb;
+                const selectBackupLock = openedBackupDb.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
+                const upsertCandidateLock = openedCandidateDb.prepare(
                     'INSERT INTO rate_locks(event_key,unit_price,usd) VALUES(?,?,?) ON CONFLICT(event_key) DO UPDATE SET unit_price=excluded.unit_price,usd=excluded.usd'
                 );
-                const deleteCandidateLock = candidateDb.prepare('DELETE FROM rate_locks WHERE event_key=?');
+                const deleteCandidateLock = openedCandidateDb.prepare('DELETE FROM rate_locks WHERE event_key=?');
 
-                candidateDb.exec('PRAGMA synchronous=OFF; BEGIN IMMEDIATE;');
+                openedCandidateDb.exec('PRAGMA synchronous=OFF; BEGIN IMMEDIATE;');
                 let pendingCandidateOps = 0;
                 const flushCandidateBatchIfNeeded = () => {
                     pendingCandidateOps++;
                     if (pendingCandidateOps >= 5000) {
-                        candidateDb.exec('COMMIT; BEGIN IMMEDIATE;');
+                        openedCandidateDb.exec('COMMIT; BEGIN IMMEDIATE;');
                         pendingCandidateOps = 0;
                     }
                 };
@@ -394,11 +398,11 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                 }
                 candidateDb.exec('COMMIT; PRAGMA synchronous=FULL;');
             } catch (err) {
-                safeRollback(candidateDb);
+                if (candidateDb) safeRollback(candidateDb);
                 throw err;
             } finally {
-                backupDb.close();
-                candidateDb.close();
+                try { backupDb?.close(); } catch {}
+                try { candidateDb?.close(); } catch {}
             }
 
             // Compute exact changedCount & top-100 diff samples cleanly inside SQLite (O(1) JS memory).

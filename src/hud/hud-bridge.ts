@@ -172,12 +172,13 @@ export class CdpHudBridge implements ICdpHudBridge {
       return null;
     }
     let minDelay = Number.POSITIVE_INFINITY;
+    const floorMs = Math.min(50, this.basePollIntervalMs);
     if (hasLocal && !this.localPollInFlight) {
       const localInterval = anyLocalActive
         ? Math.min(this.basePollIntervalMs, 300)
         : Math.max(this.basePollIntervalMs, 1000);
       const remaining = this.lastLocalPollStartedAt > 0
-        ? Math.max(50, this.lastLocalPollStartedAt + localInterval - now)
+        ? Math.max(floorMs, this.lastLocalPollStartedAt + localInterval - now)
         : localInterval;
       minDelay = Math.min(minDelay, remaining);
     }
@@ -188,12 +189,11 @@ export class CdpHudBridge implements ICdpHudBridge {
         : REMOTE_IDLE_POLL_INTERVAL_MS;
       const lastStarted = this.lastRemotePollStartedAtByTarget.get(targetId) ?? 0;
       const remaining = lastStarted > 0
-        ? Math.max(50, lastStarted + remoteInterval - now)
+        ? Math.max(floorMs, lastStarted + remoteInterval - now)
         : remoteInterval;
       minDelay = Math.min(minDelay, remaining);
     }
     if (!Number.isFinite(minDelay)) return null;
-    const floorMs = Math.min(50, this.basePollIntervalMs);
     return Math.max(floorMs, Math.min(REMOTE_IDLE_POLL_INTERVAL_MS, Math.ceil(minDelay)));
   }
 

@@ -368,3 +368,84 @@ test('[02] Windows 汇总和流式明细 JSON/CSV 最终文件隐去完整账号
   assert.ok(!shortRedacted.includes('"1"'));
   assert.equal(csv.redactUsageExport(report), report);
 });
+
+test('[08] 隐私导出兜底脱敏无 email 历史账号、保留全部账号哨兵，并拦截换行与特殊空白公式注入', async t => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const ts = (await import('typescript')).default;
+  const dir = await mkdtemp(join(tmpdir(), 'gb-csv-closure-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText).toString('base64')}`;
+  const csv = await import(moduleUrl(await readFile(new URL('../windows/app/src/lib/csv.ts', import.meta.url), 'utf8')));
+
+  const allSentinel = { id: 'all', label: '全部账号', type: 'all' };
+  const legacyNoEmail = { id: '9', label: 'XY', type: 'account' };
+  const mask = csv.createUsageExportMask([allSentinel, legacyNoEmail], 'all');
+  const redacted = csv.redactUsageExport({
+    availableAccounts: [allSentinel, legacyNoEmail],
+    note: '全部账号概览',
+  }, mask);
+  assert.equal(redacted.note, '全部账号概览');
+  assert.equal(redacted.availableAccounts[0].label, '全部账号');
+  assert.equal(redacted.availableAccounts[1].id, '•••');
+  assert.equal(redacted.availableAccounts[1].label, '•••');
+
+  assert.equal(csv.escapeCsvCell('\n=1+1'), '"\'\n=1+1"');
+  assert.ok(csv.escapeCsvCell('\n=1+1').startsWith('"\''));
+  assert.ok(csv.escapeCsvCell('\u00A0=CMD()').startsWith('\''));
+  assert.equal(csv.escapeCsvCell(-42.5, true), '-42.5');
+});
+
+test('[09] Windows 用量缓存剥离嵌套 periods 并支持失效，Scoop 清单交叉校验 manifest，且 Rust 敏感结构体安全红线就绪', async t => {
+  const { mkdtemp, writeFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const ts = (await import('typescript')).default;
+  const cacheSrc = await readFile(new URL('../windows/app/src/lib/usage-cache-state.ts', import.meta.url), 'utf8');
+  const cacheModUrl = `data:text/javascript;base64,${Buffer.from(ts.transpileModule(cacheSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText).toString('base64')}`;
+  const { UsageCacheCoordinator } = await import(cacheModUrl);
+  const coord = new UsageCacheCoordinator({ maxEntries: 8, ttlMs: 15_000 });
+  const tok = coord.beginRequest('today', 'today', false);
+  const reply = { summary: { totalTokens: 10 }, periods: { today: { summary: { totalTokens: 10 } }, '7d': { summary: { totalTokens: 20 } } } };
+  const committed = coord.commitSuccess(tok, reply, { isAllEnv: true, isAllAcc: true, remoteSyncRevision: 1 });
+  assert.equal(committed.accepted, true);
+  assert.equal('periods' in committed.latestCached, false);
+  assert.equal('periods' in committed.acceptedPeriods['7d'], false);
+  coord.invalidate();
+  assert.equal(coord.getFreshCache('today', 1), null);
+
+  const dir = await mkdtemp(join(tmpdir(), 'gb-scoop-manifest-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { updateScoopManifest } = await import('../tools/update-scoop-manifest.mjs');
+  const hash = 'a'.repeat(64);
+  const manifestPath = join(dir, 'release-manifest-win.json');
+  const sidecarPath = join(dir, 'GravityBox-1.3.1-win-x64.zip.sha256');
+  const outPath = join(dir, 'gravitybox.json');
+  await writeFile(manifestPath, JSON.stringify({
+    schema: 1, version: '1.3.1', commit: 'b'.repeat(40), windowsDigest: 'c'.repeat(64),
+    assets: { zip: { name: 'GravityBox-1.3.1-win-x64.zip', sha256: hash } },
+  }));
+  await writeFile(sidecarPath, `${hash} *GravityBox-1.3.1-win-x64.zip\n`);
+  const res = await updateScoopManifest({ version: '1.3.1', manifestPath, sidecarPath, outPath });
+  assert.equal(res.sha256, hash);
+  assert.ok(res.sources.includes('release-manifest-win.json'));
+  await writeFile(manifestPath, JSON.stringify({
+    schema: 1, version: '1.3.1', commit: 'b'.repeat(40), windowsDigest: 'c'.repeat(64),
+    assets: { zip: { name: 'GravityBox-1.3.1-win-x64.zip', sha256: 'd'.repeat(64) } },
+  }));
+  await assert.rejects(updateScoopManifest({ version: '1.3.1', manifestPath, sidecarPath, outPath }), /交叉校验不一致/);
+
+  const ps1 = await readFile(new URL('../tools/install-win.ps1', import.meta.url), 'utf8');
+  assert.match(ps1, /\$release\.draft\s*-or\s*\$release\.prerelease/);
+
+  const netRs = await readFile(new URL('../windows/win-helper/src/network.rs', import.meta.url), 'utf8');
+  const procRs = await readFile(new URL('../windows/win-helper/src/process.rs', import.meta.url), 'utf8');
+  assert.doesNotMatch(netRs, /#\[derive\([^\]]*Debug[^\]]*\)\]\s*(?:#\[[^\]]*\]\s*)*pub struct (?:LanguageServerProcess|LsInspectResponse)/);
+  assert.doesNotMatch(procRs, /#\[derive\([^\]]*Debug[^\]]*\)\]\s*pub struct EnvCsrfScan/);
+  assert.match(procRs, /impl Drop for EnvCsrfScan/);
+});

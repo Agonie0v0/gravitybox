@@ -2496,7 +2496,7 @@ final class UsagePage: NSObject {
                 endDate: selected == "custom" ? customEndDate : "",
                 environmentId: selectedEnvironmentId,
                 accountId: selectedAccountId,
-                effortSplit: isEffortSplitMode,
+                effortSplit: hasThinkingEffortVariants && isEffortSplitMode,
                 maskPrivacy: privacy != nil,
                 privacy: privacy
             )

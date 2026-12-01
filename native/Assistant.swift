@@ -1949,6 +1949,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self.updateManager.cleanupAfterSuccessfulLaunch()
                 let prevRemoteSyncRevision = self.statusValue.remoteSyncRevision
                 let prevEnvironmentsRevision = self.environmentsRevision
+                let prevEnvironmentInstanceId = self.statusEnvironmentInstanceId
                 let prevFocusedContextKey = self.statusValue.focusedContextKey
                 self.reachable = true; self.recoveryAttempts = 0; self.autoRestartAttempts = 0
                 var raw=value["status"] as? [String:Any] ?? [:]
@@ -1972,7 +1973,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 if shouldSyncEnvironments {
                     self.syncEnvironmentsFromPayload(raw, notifyUI: true, notifyMenuPanel: false)
                 }
-                if self.statusValue.remoteSyncRevision > prevRemoteSyncRevision || self.environmentsRevision > prevEnvironmentsRevision {
+                if self.statusValue.remoteSyncRevision != prevRemoteSyncRevision
+                    || self.environmentsRevision != prevEnvironmentsRevision
+                    || self.statusEnvironmentInstanceId != prevEnvironmentInstanceId {
                     self.usageLastFetchTimeByPeriod.removeAll()
                 }
                 var taskRevAdvanced = false
@@ -2010,6 +2013,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 self.handlePricingRevisionIfChanged()
             case .failure:
                 self.reachable = false
+                self.statusEnvironmentInstanceId = nil
+                self.statusEnvironmentRevision = -1
                 self.failPendingQuotaRefresh(L10n.t("assistant.service_disconnected_keep_quota", fallback: "本机服务连接中断，保留上次配额"))
                 if !self.bridge.isOwnedProcessRunning && !self.bridge.isRestarting && !self.selfHealingPending && self.recoveryAttempts < 3 && Date() >= self.nextRecoveryAt {
                     self.recoveryAttempts += 1; self.nextRecoveryAt = Date().addingTimeInterval(Double(self.recoveryAttempts * 10))
@@ -2162,9 +2167,14 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                     let taskChanged = self.statusValue.taskRevision != rawTaskRev
                     let prevRemoteSyncRevision = self.statusValue.remoteSyncRevision
                     let prevEnvironmentsRevision = self.environmentsRevision
+                    let prevEnvironmentInstanceId = self.statusEnvironmentInstanceId
                     self.reachable = true
                     self.recoveryAttempts = 0
                     self.statusValue = self.mergeStatusSnapshot(raw, previous: self.statusValue)
+                    let incomingEnvInstanceId = (raw["environmentsInstanceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let incomingEnvInstanceId, !incomingEnvInstanceId.isEmpty {
+                        self.statusEnvironmentInstanceId = incomingEnvInstanceId
+                    }
                     if raw["environments"] != nil
                         || raw["environmentsRevision"] != nil
                         || raw["focusedEnvironmentId"] != nil
@@ -2172,7 +2182,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                         || raw["focusedContextKey"] != nil {
                         self.syncEnvironmentsFromPayload(raw, notifyUI: true, notifyMenuPanel: false)
                     }
-                    if self.statusValue.remoteSyncRevision > prevRemoteSyncRevision || self.environmentsRevision > prevEnvironmentsRevision {
+                    if self.statusValue.remoteSyncRevision != prevRemoteSyncRevision
+                        || self.environmentsRevision != prevEnvironmentsRevision
+                        || self.statusEnvironmentInstanceId != prevEnvironmentInstanceId {
                         self.usageLastFetchTimeByPeriod.removeAll()
                     }
                     self.handlePricingRevisionIfChanged()
@@ -2431,19 +2443,26 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     func syncUsageEnvironmentsFromReport(_ report: [String: Any]) {
         let summary = report["summary"] as? [String: Any]
+        let incomingInstanceId = ((report["environmentsInstanceId"] as? String) ?? (summary?["environmentsInstanceId"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let instanceChanged = incomingInstanceId.map { !$0.isEmpty && $0 != statusEnvironmentInstanceId } ?? false
         let incomingRev = (report["environmentsRevision"] as? NSNumber)?.intValue ?? (report["environmentsRevision"] as? Int)
-        let shouldApplyNodes = incomingRev.map { $0 >= environmentsRevision } ?? !hasAuthoritativeEnvironmentsPayload
+        let shouldApplyNodes = instanceChanged
+            || (incomingRev.map { $0 >= environmentsRevision } ?? !hasAuthoritativeEnvironmentsPayload)
         if shouldApplyNodes,
            let envNodes = (report["environments"] as? [[String: Any]]) ?? (summary?["environments"] as? [[String: Any]]),
            !envNodes.isEmpty {
             hasAuthoritativeEnvironmentsPayload = true
             backendEnvironmentNodes = SshEnvironmentResolver.parseEnvironments(from: envNodes)
+            if instanceChanged, let incomingInstanceId {
+                statusEnvironmentInstanceId = incomingInstanceId
+            }
             if let rev = incomingRev {
-                lastEnvironmentsPayloadRevision = max(lastEnvironmentsPayloadRevision, rev)
+                lastEnvironmentsPayloadRevision = instanceChanged ? rev : max(lastEnvironmentsPayloadRevision, rev)
             }
         }
         if let rev = incomingRev {
-            environmentsRevision = max(environmentsRevision, rev)
+            environmentsRevision = instanceChanged ? rev : max(environmentsRevision, rev)
         }
         let avail = (report["availableEnvironments"] as? [[String: Any]])
             ?? (report["available_environments"] as? [[String: Any]])

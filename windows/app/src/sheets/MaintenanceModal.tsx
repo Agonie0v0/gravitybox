@@ -435,24 +435,45 @@ export function MaintenanceModal({
       ? t('maintenance.simple.scope_history_empty', { days: retentionDays })
       : t('maintenance.simple.scope_history_empty_inactive');
 
-  const snapshotTarget = latestRestorable ?? snapshots[0] ?? null;
+  const snapshotTarget = useMemo(() => {
+    const base = latestRestorable ?? snapshots[0] ?? null;
+    if (!base) return null;
+    return snapshots.find((item) => item.id === base.id) ?? base;
+  }, [latestRestorable, snapshots]);
   const snapshotDetailItems = useMemo<MaintenanceEntry[]>(() => {
     if (!snapshotTarget) return [];
     const rawItems = Array.isArray(snapshotTarget.items) ? snapshotTarget.items : [];
+    const itemTitles = Array.isArray(snapshotTarget.itemTitles) ? snapshotTarget.itemTitles : [];
     if (rawItems.length > 0) {
-      const visible = rawItems.slice(0, 6).map((item, idx) => ({
-        id: `${snapshotTarget.id}-${idx}-${item.name}`,
-        name: item.name,
-        title: item.name,
-        subtitle:
-          typeof item.fileCount === 'number' && item.fileCount > 0
-            ? t('maintenance.popover.files_count', { count: formatInteger(item.fileCount, locale) })
-            : undefined,
-        bytes: Number(item.bytes ?? 0),
-      }));
+      const visible = rawItems.slice(0, 6).map((item, idx) => {
+        if (typeof item === 'string') {
+          const title = (itemTitles[idx] && itemTitles[idx].trim()) ? itemTitles[idx].trim() : item;
+          return {
+            id: `${snapshotTarget.id}-${idx}-${item}`,
+            name: item,
+            title,
+            subtitle: undefined,
+            bytes: -1,
+          };
+        }
+        const title = (itemTitles[idx] && itemTitles[idx].trim()) ? itemTitles[idx].trim() : item.name;
+        return {
+          id: `${snapshotTarget.id}-${idx}-${item.name}`,
+          name: item.name,
+          title,
+          subtitle:
+            typeof item.fileCount === 'number' && item.fileCount > 0
+              ? t('maintenance.popover.files_count', { count: formatInteger(item.fileCount, locale) })
+              : undefined,
+          bytes: typeof item.bytes === 'number' && Number.isFinite(item.bytes) ? item.bytes : -1,
+        };
+      });
       if (rawItems.length > 6) {
         const rest = rawItems.slice(6);
-        const restBytes = rest.reduce((s, x) => s + Number(x.bytes ?? 0), 0);
+        const hasAnyByteSize = rest.some((x) => typeof x !== 'string' && typeof x?.bytes === 'number');
+        const restBytes = hasAnyByteSize
+          ? rest.reduce((s, x) => s + (typeof x === 'string' ? 0 : Number(x?.bytes ?? 0)), 0)
+          : -1;
         visible.push({
           id: `${snapshotTarget.id}-more`,
           name: '__more__',
@@ -699,7 +720,7 @@ export function MaintenanceModal({
                     : t('maintenance.recovery.recent'),
                   files: formatInteger(
                     snapshotTarget.fileCount ??
-                      snapshotTarget.items?.reduce((s, x) => s + (x.fileCount ?? 0), 0) ??
+                      snapshotTarget.items?.reduce((s, x) => s + (typeof x === 'string' ? 0 : (x.fileCount ?? 0)), 0) ??
                       0,
                     locale,
                   ),
@@ -743,9 +764,11 @@ export function MaintenanceModal({
                           </div>
                         )}
                       </div>
-                      <span className="tabular" style={{ color: 'var(--text-secondary)', flexShrink: 0 }}>
-                        {formatBytes(item.bytes)}
-                      </span>
+                      {item.bytes >= 0 && (
+                        <span className="tabular" style={{ color: 'var(--text-secondary)', flexShrink: 0 }}>
+                          {formatBytes(item.bytes)}
+                        </span>
+                      )}
                     </div>
                   );
                 })}

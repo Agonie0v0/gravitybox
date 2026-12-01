@@ -51,6 +51,9 @@ $release = Invoke-RestMethod -Uri $apiUrl -Headers $apiHeaders -TimeoutSec 30
 if (-not $release -or -not $release.assets) {
   throw '未能获取有效的 GitHub Release 资产列表，请稍后重试或前往 GitHub Releases 手动下载。'
 }
+if ($release.draft -or $release.prerelease) {
+  throw "仅允许安装已公开正式版（拒绝草稿或预发布版本 $($release.tag_name)）。"
+}
 
 $exePattern = if ($normalizedVersion) {
   "^GravityBox-$([regex]::Escape($normalizedVersion))-win-x64-setup\.exe$"
@@ -84,8 +87,8 @@ try {
   $shaPath = Join-Path $tempDir $shaAsset.name
 
   Write-Host "正在下载 $($exeAsset.name)..."
-  Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $exePath -Headers $downloadHeaders -UseBasicParsing
-  Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaPath -Headers $downloadHeaders -UseBasicParsing
+  Invoke-WebRequest -Uri $exeAsset.browser_download_url -OutFile $exePath -Headers $downloadHeaders -TimeoutSec 300 -UseBasicParsing
+  Invoke-WebRequest -Uri $shaAsset.browser_download_url -OutFile $shaPath -Headers $downloadHeaders -TimeoutSec 30 -UseBasicParsing
 
   $sidecarLines = @(
     (Get-Content -Path $shaPath -Raw) -split "`r?`n" | Where-Object { $_.Trim() -ne '' }

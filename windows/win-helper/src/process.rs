@@ -74,10 +74,28 @@ pub struct ProcessSnapshotEntry {
     pub exe_name: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct EnvCsrfScan {
     pub csrf_token: Option<String>,
     pub ls_port: Option<u16>,
+}
+
+impl std::fmt::Debug for EnvCsrfScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvCsrfScan")
+            .field("csrf_token", &self.csrf_token.as_ref().map(|_| "[REDACTED]"))
+            .field("ls_port", &self.ls_port)
+            .finish()
+    }
+}
+
+impl Drop for EnvCsrfScan {
+    fn drop(&mut self) {
+        if let Some(tok) = self.csrf_token.take() {
+            let mut tok_bytes = tok.into_bytes();
+            crate::util::zeroize_bytes(&mut tok_bytes);
+        }
+    }
 }
 
 #[repr(C)]

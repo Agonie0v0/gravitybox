@@ -13,9 +13,11 @@ import { UsageLedger } from '../dist/usage-ledger.js';
 import { UsageStatsManager } from '../dist/usage.js';
 import {
   aggregateLedger,
+  ensureEventIndexSynced,
   invalidateAggregateIndexCache,
   isEventIndexCurrent,
   ledgerEventPage,
+  resetEventIndexBackfillState,
   stepEventIndexBackfill,
 } from '../dist/usage-aggregate.js';
 import { revalueLedger, MAX_RATE_LOCKS_JSON_MIRROR_ROWS } from '../dist/usage-revalue.js';
@@ -2380,4 +2382,184 @@ test('[07] 仅手动 SSH 初次失败只探测一次，明确刷新可恢复', a
   controller.pages.get(targetId).url = 'https://127.0.0.1:44140/';
   await controller.probeRemoteSessions({ onlyUnobserved: true });
   assert.equal(calls, 3);
+});
+
+test('[08] 收口回归：purge-forked-clones 连带清理旧别名行、deleteSelfAlias 补写索引且空库与整万行同步建索引就绪', async t => {
+  const dir = await createSandbox(t, 'gb-closure-ledger-');
+  const ledger = new UsageLedger(dir);
+  t.after(() => ledger.close());
+  const now = Math.floor(Date.now() / 1000);
+  const legacyKey = shaKey('clone-legacy');
+  const activeKey = shaKey('clone-active');
+  const revivedKey = shaKey('revived-self');
+  const olderTarget = shaKey('older-without-source');
+
+  await ledger.save([
+    { event_key: legacyKey, db_file: 'forked.db', generation_index: 5, model: 'gemini-4-neon', input_tokens: 100, output_tokens: 20, cached_tokens: 0, total_tokens: 120, timestamp_seconds: now - 10 },
+    { event_key: activeKey, legacy_event_key: legacyKey, source_id: 'src-clone', db_file: 'forked.db', generation_index: 5, model: 'gemini-4-neon', input_tokens: 100, output_tokens: 20, cached_tokens: 0, total_tokens: 120, timestamp_seconds: now - 10 },
+    { event_key: revivedKey, source_id: 'src-revived', model: 'gemini-4-neon', input_tokens: 50, output_tokens: 10, cached_tokens: 0, total_tokens: 60, timestamp_seconds: now - 5 },
+    { event_key: olderTarget, model: 'gemini-4-neon', input_tokens: 50, output_tokens: 10, cached_tokens: 0, total_tokens: 60, timestamp_seconds: now - 5 },
+  ]);
+
+  const dbForSync = new DatabaseSync(ledger.path);
+  try {
+    dbForSync.prepare('INSERT OR REPLACE INTO event_aliases(legacy_key, event_key) VALUES(?, ?)').run(revivedKey, olderTarget);
+    dbForSync.prepare('DELETE FROM event_index WHERE event_key=?').run(revivedKey);
+    // Simulate a legacy cross-source alias without db_file/generation_index matching
+    dbForSync.prepare('UPDATE events SET payload=? WHERE event_key=?').run(
+      JSON.stringify({ event_key: legacyKey, model: 'gemini-4-neon', input_tokens: 100, output_tokens: 20, cached_tokens: 0, total_tokens: 120, timestamp_seconds: now - 10 }),
+      legacyKey
+    );
+    const rev = Number(dbForSync.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get().n);
+    resetEventIndexBackfillState(dbForSync);
+    assert.equal(ensureEventIndexSynced(dbForSync, rev), true);
+  } finally {
+    dbForSync.close();
+  }
+
+  // Delete forked clone: must also remove legacyKey from events so it never revives
+  await ledger.purgeForkedClones([{ dbFile: 'forked.db', excludedGenIndices: [5] }]);
+  // Save revivedKey with source_id and same payload: deleteSelfAlias must backfill event_index
+  await ledger.save([
+    { event_key: revivedKey, source_id: 'src-revived', model: 'gemini-4-neon', input_tokens: 50, output_tokens: 10, cached_tokens: 0, total_tokens: 60, timestamp_seconds: now - 5 },
+  ]);
+
+  const verifyDb = new DatabaseSync(ledger.path);
+  try {
+    assert.equal(verifyDb.prepare('SELECT COUNT(*) AS n FROM events WHERE event_key=?').get(legacyKey).n, 0);
+    assert.equal(verifyDb.prepare('SELECT COUNT(*) AS n FROM event_index WHERE event_key=?').get(revivedKey).n, 1);
+  } finally {
+    verifyDb.close();
+  }
+
+  // Empty DB and exact 10,000 rows batch boundary for ensureEventIndexSynced
+  const emptyDb = new DatabaseSync(':memory:');
+  emptyDb.exec(`
+    CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp_seconds INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, timestamp_seconds INTEGER NOT NULL, payload TEXT NOT NULL);
+    CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY, event_key TEXT NOT NULL);
+    CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY, unit_price TEXT NOT NULL, usd REAL NOT NULL);
+  `);
+  assert.equal(ensureEventIndexSynced(emptyDb, 0), true);
+  emptyDb.close();
+
+  const tenKDb = new DatabaseSync(':memory:');
+  tenKDb.exec(`
+    CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp_seconds INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, timestamp_seconds INTEGER NOT NULL, payload TEXT NOT NULL);
+    CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY, event_key TEXT NOT NULL);
+    CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY, unit_price TEXT NOT NULL, usd REAL NOT NULL);
+  `);
+  tenKDb.exec('BEGIN');
+  const insEv = tenKDb.prepare('INSERT INTO events VALUES(?,?,?,?,?,0)');
+  const insRev = tenKDb.prepare('INSERT INTO event_revisions(event_key,timestamp_seconds,payload) VALUES(?,?,?)');
+  for (let i = 0; i < 10_000; i++) {
+    const k = i.toString(16).padStart(64, '0');
+    const p = JSON.stringify({ event_key: k, model: 'gemini-4-neon', input_tokens: 1, output_tokens: 1, cached_tokens: 0, total_tokens: 2, timestamp_seconds: now });
+    insEv.run(k, now, null, 'gemini-4-neon', p);
+    insRev.run(k, now, p);
+  }
+  tenKDb.exec('COMMIT');
+  assert.equal(ensureEventIndexSynced(tenKDb, 10_000), true);
+  tenKDb.close();
+});
+
+test('[09] 收口回归：大账本缓存键复用 ledger.renew，配额签名感知 quotaGroups/familyModelQuota，HUD 对比度 fail-closed 拦截透明色并支持 hsl()', async t => {
+  const dir = await createSandbox(t, 'gb-closure-misc-');
+  const ledger = new UsageLedger(dir);
+  const now = Math.floor(Date.now() / 1000);
+  const batch = [];
+  for (let i = 0; i < 50_001; i++) {
+    batch.push({
+      event_key: (i + 1).toString(16).padStart(64, '0'),
+      source_id: 'large-renew',
+      model: 'gemini-4-neon',
+      input_tokens: 10,
+      output_tokens: 5,
+      cached_tokens: 0,
+      total_tokens: 15,
+      timestamp_seconds: now - 30,
+    });
+    if (batch.length === 5000 || i === 50_000) {
+      await ledger.save(batch.splice(0));
+    }
+  }
+  await ledger.close();
+
+  const mgr = new UsageStatsManager({ stateDir: dir, geminiDir: join(dir, 'gemini') });
+  t.after(() => mgr.shutdown());
+  const first = await mgr.getUsageSummary(true);
+  let renewCalls = 0;
+  const origRenew = mgr.ledger.renew.bind(mgr.ledger);
+  mgr.ledger.renew = async snap => { renewCalls++; return origRenew(snap); };
+  const second = await mgr.getUsageSummary(true);
+  assert.equal(renewCalls, 1, '无变化大账本强刷必须命中 ledger.renew 快速复用通道');
+  assert.equal(second.snapshot_id, first.snapshot_id);
+
+  // EnvironmentRegistry quotaGroups / familyModelQuota sensitivity vs countdown invariance
+  const reg = new EnvironmentRegistry();
+  let currentGroupRemaining = 80;
+  let currentModelRemaining = 80;
+  let currentCountdown = '4h';
+  const makeSnapshotInput = () => ({
+    nowMs: 1_750_000_000_000,
+    localAccount: {
+      email: 'env-test@example.invalid',
+      tier: 'PRO',
+      observedAtSec: 1_750_000_000,
+      quota: {
+        last_updated: 1_750_000_000,
+        subscription_tier: 'PRO',
+        models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', percentage: 80, reset_time: '2026-12-01T12:00:00Z' }],
+      },
+    },
+    localWindowCount: 1,
+    remoteSessions: [],
+    historicalEnvironments: [],
+    getQuotaOverview: () => ({
+      subscriptionTier: 'PRO',
+      lastUpdated: 1_750_000_000,
+      fiveHourRemaining: 80,
+      weeklyRemaining: 90,
+      resetTime: 1_750_018_000,
+      resetCountdown: currentCountdown,
+      models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', percentage: 80 }],
+      projectedQuotaGroups: [
+        {
+          id: 'g1',
+          remaining: currentGroupRemaining,
+          resetCountdown: currentCountdown,
+          windows: [{ window: '5h', remaining: currentGroupRemaining, resetCountdown: currentCountdown }],
+        },
+      ],
+      familyModelQuota: { 'gemini-4-neon': currentModelRemaining },
+    }),
+  });
+  const snap1 = reg.buildSnapshot(makeSnapshotInput());
+  currentCountdown = '3h 59m';
+  const snapCountdown = reg.buildSnapshot(makeSnapshotInput());
+  assert.equal(snapCountdown.environmentsRevision, snap1.environmentsRevision);
+  currentGroupRemaining = 40;
+  const snapGroupChanged = reg.buildSnapshot(makeSnapshotInput());
+  assert.ok(snapGroupChanged.environmentsRevision > snap1.environmentsRevision);
+  currentModelRemaining = 60;
+  const snapModelChanged = reg.buildSnapshot(makeSnapshotInput());
+  assert.ok(snapModelChanged.environmentsRevision > snapGroupChanged.environmentsRevision);
+
+  // HUD parseCssColor hsl() & evaluateNativeThemeSync fail-closed for transparent secondary/muted foreground
+  const { parseCssColor, HudInstance } = await import('../runtime/hud-instance.js');
+  const hslParsed = parseCssColor('hsl(210 100% 50% / 0.5)');
+  assert.ok(hslParsed && hslParsed.r === 0 && Math.abs(hslParsed.g - 127.5) < 0.01 && hslParsed.b === 255 && hslParsed.a === 0.5);
+
+  const makeMockHud = (vars) => {
+    const merged = { '--background': '#1e1e1e', '--card': '#1e1e1e', '--foreground': '#f4f4f6', ...vars };
+    const fakeInstance = Object.create(HudInstance.prototype);
+    fakeInstance.shadow = { querySelector: () => null, getElementById: () => null };
+    fakeInstance.readThemeProbeStyles = () => null;
+    fakeInstance.readRootCssVar = name => merged[name] ?? '';
+    return fakeInstance;
+  };
+  assert.equal(makeMockHud({ '--secondary-foreground': 'transparent' }).evaluateNativeThemeSync(true), false);
+  assert.equal(makeMockHud({ '--muted-foreground': 'rgba(255,255,255,0)' }).evaluateNativeThemeSync(true), false);
+  assert.equal(makeMockHud({ '--secondary-foreground': 'hsl(0 0% 80%)', '--muted-foreground': 'hsl(0 0% 70%)' }).evaluateNativeThemeSync(true), true);
 });

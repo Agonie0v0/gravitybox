@@ -299,41 +299,51 @@ fn normalized_path_is_within(candidate_norm: &str, base_norm: &str) -> bool {
     cand.starts_with(&prefix)
 }
 
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        if let Ok(canon_anc) = std::fs::canonicalize(cur) {
+            let mut rebuilt = canon_anc;
+            for seg in trailing.iter().rev() {
+                rebuilt.push(seg);
+            }
+            return Some(rebuilt);
+        }
+        if let Some(name) = cur.file_name() {
+            trailing.push(name.to_os_string());
+        } else {
+            break;
+        }
+        cursor = cur.parent();
+    }
+    None
+}
+
 fn is_path_within_state_dir(target: &Path, state_dir: &Path) -> bool {
     let target_norm = normalize_windows_path(target);
     let state_norm = normalize_windows_path(state_dir);
     if normalized_path_is_within(&target_norm, &state_norm) {
         return true;
     }
-    // Also walk existing ancestors + canonicalize state_dir to defeat junctions/symlinks/8.3 short paths,
-    // even when multiple trailing subdirectories of `target` do not exist yet.
-    if let Ok(canon_state) = std::fs::canonicalize(state_dir) {
-        let canon_state_norm = normalize_windows_path(&canon_state);
-        if normalized_path_is_within(&target_norm, &canon_state_norm) {
+    // Also walk existing ancestors on both state_dir and target to defeat junctions/symlinks/8.3 short paths,
+    // even when state_dir or trailing subdirectories of target do not exist yet.
+    let canon_state = canonicalize_with_missing_tail(state_dir);
+    let canon_state_norm = canon_state.as_deref().map(normalize_windows_path);
+    if let Some(ref csn) = canon_state_norm {
+        if normalized_path_is_within(&target_norm, csn) {
             return true;
         }
-        let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = Some(target);
-        while let Some(cur) = cursor {
-            if let Ok(canon_anc) = std::fs::canonicalize(cur) {
-                let mut rebuilt = canon_anc;
-                for seg in trailing.iter().rev() {
-                    rebuilt.push(seg);
-                }
-                let canon_target_norm = normalize_windows_path(&rebuilt);
-                if normalized_path_is_within(&canon_target_norm, &canon_state_norm)
-                    || normalized_path_is_within(&canon_target_norm, &state_norm)
-                {
-                    return true;
-                }
-                break;
+    }
+    if let Some(canon_target) = canonicalize_with_missing_tail(target) {
+        let canon_target_norm = normalize_windows_path(&canon_target);
+        if normalized_path_is_within(&canon_target_norm, &state_norm) {
+            return true;
+        }
+        if let Some(ref csn) = canon_state_norm {
+            if normalized_path_is_within(&canon_target_norm, csn) {
+                return true;
             }
-            if let Some(name) = cur.file_name() {
-                trailing.push(name.to_os_string());
-            } else {
-                break;
-            }
-            cursor = cur.parent();
         }
     }
     false
@@ -590,7 +600,11 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
     let mut pretty = serde_json::to_string_pretty(&content)
         .map_err(|e| format!("JSON 序列化失败: {}", e))?;
     pretty.push('\n');
+    if pretty.len() > MAX_SINGLE_SAVE_BYTES {
+        return Err(format!("导出内容超出单次保存上限（{} MiB）", MAX_SINGLE_SAVE_BYTES / (1024 * 1024)));
+    }
 
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -599,7 +613,7 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export.json");
-    let tmp = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), stamp));
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -615,7 +629,14 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
         return Err(format!("文件写入失败: {}", err));
     }
 
-    if let Err(err) = atomic_replace_file(&tmp, &target) {
+    let verified_target = match validate_json_save_path(path, state_dir) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_replace_file(&tmp, &verified_target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("文件保存失败: {}", err));
     }
@@ -636,6 +657,9 @@ pub async fn save_json_file(
 
 fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<(), String> {
     use std::io::Write;
+    if content.len() > MAX_SINGLE_SAVE_BYTES {
+        return Err(format!("导出内容超出单次保存上限（{} MiB）", MAX_SINGLE_SAVE_BYTES / (1024 * 1024)));
+    }
     let target = validate_export_save_path(path, state_dir, "csv")?;
     let parent = target
         .parent()
@@ -643,6 +667,7 @@ fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<
         .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
     std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {}", e))?;
 
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -651,7 +676,7 @@ fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export.csv");
-    let tmp = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), stamp));
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -667,7 +692,14 @@ fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<
         return Err(format!("文件写入失败: {}", err));
     }
 
-    if let Err(err) = atomic_replace_file(&tmp, &target) {
+    let verified_target = match validate_export_save_path(path, state_dir, "csv") {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_replace_file(&tmp, &verified_target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("文件保存失败: {}", err));
     }
@@ -687,7 +719,7 @@ pub async fn save_csv_file(
 }
 
 struct ExportStreamSession {
-    file: Option<std::fs::File>,
+    io: Arc<Mutex<Option<std::fs::File>>>,
     temp_path: PathBuf,
     target_path: PathBuf,
     format: String,
@@ -695,8 +727,13 @@ struct ExportStreamSession {
     expires_at: std::time::Instant,
     cancelled: Arc<AtomicBool>,
     committing: bool,
+    written_bytes: u64,
 }
 
+const MAX_SINGLE_SAVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXPORT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXPORT_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_ACTIVE_EXPORT_STREAMS: usize = 8;
 const EXPORT_STREAM_IDLE_TTL_SECS: u64 = 1800;
 static EXPORT_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -712,26 +749,49 @@ fn remove_export_temp(path: &Path) {
     }
 }
 
-fn cancel_export_session(map: &mut HashMap<String, ExportStreamSession>, id: &str) {
+struct DroppedExportCleanup {
+    io: Arc<Mutex<Option<std::fs::File>>>,
+    temp_path: PathBuf,
+}
+
+impl DroppedExportCleanup {
+    fn cleanup(self) {
+        if let Ok(mut guard) = self.io.lock() {
+            drop(guard.take());
+        }
+        remove_export_temp(&self.temp_path);
+    }
+}
+
+fn collect_cancel_export_session(
+    map: &mut HashMap<String, ExportStreamSession>,
+    id: &str,
+) -> Option<DroppedExportCleanup> {
     if let Some(session) = map.get(id) {
         session.cancelled.store(true, Ordering::Release);
         // A commit owns the open handle until sync finishes. It also owns cleanup on Windows.
         if session.committing {
-            return;
+            return None;
         }
     }
-    if let Some(session) = map.remove(id) {
-        drop(session.file);
-        remove_export_temp(&session.temp_path);
-    }
+    map.remove(id).map(|session| DroppedExportCleanup {
+        io: session.io,
+        temp_path: session.temp_path,
+    })
 }
 
 pub fn cleanup_all_export_streams() {
-    if let Ok(mut map) = export_stream_registry().lock() {
+    let cleanups: Vec<DroppedExportCleanup> = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
         let ids: Vec<_> = map.keys().cloned().collect();
-        for id in ids {
-            cancel_export_session(&mut map, &id);
-        }
+        ids.into_iter()
+            .filter_map(|id| collect_cancel_export_session(&mut map, &id))
+            .collect()
+    };
+    for item in cleanups {
+        item.cleanup();
     }
 }
 
@@ -739,16 +799,17 @@ fn export_stream_deadline() -> std::time::Instant {
     std::time::Instant::now() + std::time::Duration::from_secs(EXPORT_STREAM_IDLE_TTL_SECS)
 }
 
-fn evict_stale_export_streams(map: &mut HashMap<String, ExportStreamSession>) {
+fn collect_stale_export_streams(map: &mut HashMap<String, ExportStreamSession>) -> Vec<DroppedExportCleanup> {
     let now = std::time::Instant::now();
     let stale_ids: Vec<String> = map
         .iter()
         .filter(|(_, sess)| !sess.committing && sess.expires_at <= now)
         .map(|(id, _)| id.clone())
         .collect();
-    for id in stale_ids {
-        cancel_export_session(map, &id);
-    }
+    stale_ids
+        .into_iter()
+        .filter_map(|id| collect_cancel_export_session(map, &id))
+        .collect()
 }
 
 fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Result<String, String> {
@@ -767,19 +828,23 @@ fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Res
     let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
     let session_id = format!("exp-{}-{}", std::process::id(), seq);
 
-    // Atomically evict stale sessions, verify capacity, and reserve slot under a single lock acquisition.
-    {
+    // Atomically evict stale sessions, verify capacity, and reserve slot under a single short lock acquisition.
+    let stale_cleanups = {
         let mut map = export_stream_registry()
             .lock()
             .map_err(|_| "导出会话锁异常".to_string())?;
-        evict_stale_export_streams(&mut map);
+        let cleanups = collect_stale_export_streams(&mut map);
         if map.len() >= MAX_ACTIVE_EXPORT_STREAMS {
+            drop(map);
+            for item in cleanups {
+                item.cleanup();
+            }
             return Err("同时进行的导出任务过多，请稍后重试".to_string());
         }
         map.insert(
             session_id.clone(),
             ExportStreamSession {
-                file: None,
+                io: Arc::new(Mutex::new(None)),
                 temp_path: PathBuf::new(),
                 target_path: target.clone(),
                 format: ext.to_string(),
@@ -787,8 +852,13 @@ fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Res
                 expires_at: export_stream_deadline(),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 committing: false,
+                written_bytes: 0,
             },
         );
+        cleanups
+    };
+    for item in stale_cleanups {
+        item.cleanup();
     }
 
     let stamp = std::time::SystemTime::now()
@@ -814,46 +884,117 @@ fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Res
         }
     };
 
-    let mut map = match export_stream_registry().lock() {
-        Ok(guard) => guard,
-        Err(_) => {
+    let io_arc = {
+        let mut map = match export_stream_registry().lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("导出会话锁异常".to_string());
+            }
+        };
+        if let Some(slot) = map.get_mut(&session_id) {
+            if slot.cancelled.load(Ordering::Acquire) {
+                map.remove(&session_id);
+                drop(map);
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("导出会话已被取消".to_string());
+            }
+            slot.temp_path = tmp.clone();
+            slot.expires_at = export_stream_deadline();
+            Arc::clone(&slot.io)
+        } else {
+            drop(map);
             drop(file);
             let _ = std::fs::remove_file(&tmp);
-            return Err("导出会话锁异常".to_string());
+            return Err("导出会话已被取消".to_string());
         }
     };
-    if let Some(slot) = map.get_mut(&session_id) {
-        slot.file = Some(file);
-        slot.temp_path = tmp;
-        slot.expires_at = export_stream_deadline();
+    if let Ok(mut guard) = io_arc.lock() {
+        *guard = Some(file);
     } else {
-        drop(file);
+        abort_export_stream_checked(&session_id);
         let _ = std::fs::remove_file(&tmp);
-        return Err("导出会话已被取消".to_string());
+        return Err("导出文件句柄锁异常".to_string());
     }
     Ok(session_id)
 }
 
 fn write_export_stream_chunk(session_id: &str, chunk: &str) -> Result<(), String> {
     use std::io::Write;
-    let mut map = export_stream_registry()
-        .lock()
-        .map_err(|_| "导出会话锁异常".to_string())?;
-    evict_stale_export_streams(&mut map);
-    let write_res = {
-        let session = map
-            .get_mut(session_id)
-            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
-        let file = session
-            .file
+    let chunk_bytes = chunk.len();
+    let mut deferred_cleanups: Vec<DroppedExportCleanup> = Vec::new();
+    let (io_arc, cancelled) = {
+        let mut map = export_stream_registry()
+            .lock()
+            .map_err(|_| "导出会话锁异常".to_string())?;
+        deferred_cleanups.extend(collect_stale_export_streams(&mut map));
+        if chunk_bytes > MAX_EXPORT_CHUNK_BYTES {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err(format!("单次导出分片超出上限（{} MiB）", MAX_EXPORT_CHUNK_BYTES / (1024 * 1024)));
+        }
+        let total_active_bytes: u64 = map.values().map(|s| s.written_bytes).sum();
+        let next_total_bytes = total_active_bytes.saturating_add(chunk_bytes as u64);
+        let session = match map.get_mut(session_id) {
+            Some(s) => s,
+            None => {
+                drop(map);
+                for item in deferred_cleanups {
+                    item.cleanup();
+                }
+                return Err("导出会话不存在或已关闭".to_string());
+            }
+        };
+        if session.cancelled.load(Ordering::Acquire) {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出会话已被取消".to_string());
+        }
+        let next_stream_bytes = session.written_bytes.saturating_add(chunk_bytes as u64);
+        if next_stream_bytes > MAX_EXPORT_STREAM_BYTES || next_total_bytes > MAX_TOTAL_EXPORT_BYTES {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出体积超出安全上限，已中止导出".to_string());
+        }
+        session.written_bytes = next_stream_bytes;
+        session.expires_at = export_stream_deadline();
+        (Arc::clone(&session.io), Arc::clone(&session.cancelled))
+    };
+    for item in deferred_cleanups {
+        item.cleanup();
+    }
+
+    let write_res = (|| -> Result<(), String> {
+        let mut guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
+        }
+        let file = guard
             .as_mut()
             .ok_or_else(|| "导出文件句柄尚未就绪".to_string())?;
-        session.expires_at = export_stream_deadline();
         file.write_all(chunk.as_bytes())
-    };
+            .map_err(|err| format!("文件写入失败: {}", err))
+    })();
     if let Err(err) = write_res {
-        cancel_export_session(&mut map, session_id);
-        return Err(format!("文件写入失败: {}", err));
+        abort_export_stream_checked(session_id);
+        return Err(err);
     }
     Ok(())
 }
@@ -866,41 +1007,67 @@ fn commit_export_stream_with_sync(
     session_id: &str,
     sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let (file, cancelled, temp_path) = {
+    let mut stale_cleanups = Vec::new();
+    let (io_arc, cancelled, temp_path, target_path, format, state_dir) = {
         let mut map = export_stream_registry()
             .lock()
             .map_err(|_| "导出会话锁异常".to_string())?;
-        evict_stale_export_streams(&mut map);
-        let session = map
-            .get_mut(session_id)
-            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
-        let file = session.file.take().ok_or_else(|| "导出文件句柄无效".to_string())?;
+        stale_cleanups.extend(collect_stale_export_streams(&mut map));
+        let Some(session) = map.get_mut(session_id) else {
+            drop(map);
+            for item in stale_cleanups {
+                item.cleanup();
+            }
+            return Err("导出会话不存在或已关闭".to_string());
+        };
         session.committing = true;
-        (file, Arc::clone(&session.cancelled), session.temp_path.clone())
+        (
+            Arc::clone(&session.io),
+            Arc::clone(&session.cancelled),
+            session.temp_path.clone(),
+            session.target_path.clone(),
+            session.format.clone(),
+            session.state_dir.clone(),
+        )
     };
-    let sync_result = sync(&file);
-    drop(file);
+    for item in stale_cleanups {
+        item.cleanup();
+    }
 
-    let result = (|| {
-        let mut map = export_stream_registry()
-            .lock()
-            .map_err(|_| "导出会话锁异常".to_string())?;
-        let session = map
-            .remove(session_id)
-            .ok_or_else(|| "导出会话不存在或已关闭".to_string())?;
+    let sync_result = (|| -> Result<(), String> {
+        let mut guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        let file = guard.take().ok_or_else(|| "导出文件句柄无效".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            drop(file);
+            return Err("导出会话已被取消".to_string());
+        }
+        let res = sync(&file);
+        drop(file);
+        res.map_err(|err| format!("文件落盘失败: {}", err))
+    })();
+
+    let result = (|| -> Result<(), String> {
+        sync_result?;
         if cancelled.load(Ordering::Acquire) {
             return Err("导出会话已被取消".to_string());
         }
-        sync_result.map_err(|err| format!("文件落盘失败: {}", err))?;
         let target = validate_export_save_path(
-            &session.target_path.to_string_lossy(),
-            &session.state_dir,
-            &session.format,
+            &target_path.to_string_lossy(),
+            &state_dir,
+            &format,
         )?;
-        // Keep the registry lock through replacement to linearize publish against cancellation.
-        atomic_replace_file(&session.temp_path, &target)
+        // Hold per-session io lock across replacement while keeping the global registry lock free.
+        let _io_guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
+        }
+        atomic_replace_file(&temp_path, &target)
             .map_err(|err| format!("文件保存失败: {}", err))
     })();
+
+    if let Ok(mut map) = export_stream_registry().lock() {
+        map.remove(session_id);
+    }
     if result.is_err() {
         remove_export_temp(&temp_path);
     }
@@ -908,8 +1075,14 @@ fn commit_export_stream_with_sync(
 }
 
 fn abort_export_stream_checked(session_id: &str) {
-    if let Ok(mut map) = export_stream_registry().lock() {
-        cancel_export_session(&mut map, session_id);
+    let cleanup = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
+        collect_cancel_export_session(&mut map, session_id)
+    };
+    if let Some(item) = cleanup {
+        item.cleanup();
     }
 }
 
@@ -1248,6 +1421,32 @@ mod tests {
         assert!(!std::fs::read_dir(&base).unwrap().filter_map(Result::ok)
             .any(|item| item.file_name().to_string_lossy().contains(".tmp.")));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn export_stream_rejects_oversized_chunk_and_cleans_up_session() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-limit-{}", std::process::id()));
+        let state = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let target = export_dir.join("oversized.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        let oversized = "x".repeat(MAX_EXPORT_CHUNK_BYTES + 1);
+        assert!(write_export_stream_chunk(&sid, &oversized).is_err());
+        assert!(!export_stream_registry().lock().unwrap().contains_key(&sid));
+        assert!(!target.exists());
+        assert!(!std::fs::read_dir(&export_dir).unwrap().filter_map(Result::ok)
+            .any(|item| item.file_name().to_string_lossy().contains(".tmp.")));
+
+        let uncreated_state = base.join("missing-state");
+        let inside_uncreated = uncreated_state.join("nested").join("leak.csv");
+        assert!(is_path_within_state_dir(&inside_uncreated, &uncreated_state));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
 }

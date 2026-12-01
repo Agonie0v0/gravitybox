@@ -254,14 +254,40 @@ export function AppProvider({
   const usageCacheCoordinatorRef = useRef<UsageCacheCoordinator>(new UsageCacheCoordinator({ maxEntries: 24, ttlMs: 15_000 }));
 
   const environments = useMemo<EnvironmentNode[]>(() => {
-    const raw =
-      dashboard?.environments ??
-      status.environments ??
-      dashboard?.remoteSessions ??
-      status.remoteSessions ??
-      [];
+    const statusEnvs = Array.isArray(status.environments) ? status.environments : null;
+    const dashEnvs = Array.isArray(dashboard?.environments) ? dashboard.environments : null;
+    let raw: EnvironmentNode[] | undefined;
+    if (statusEnvs && dashEnvs) {
+      const statusInst = status.environmentsInstanceId;
+      const dashInst = dashboard?.environmentsInstanceId;
+      if (statusInst && dashInst && statusInst !== dashInst) {
+        raw = statusEnvs;
+      } else {
+        const statusRev = Number(status.environmentsRevision ?? -1);
+        const dashRev = Number(dashboard?.environmentsRevision ?? -1);
+        raw = (Number.isFinite(statusRev) && Number.isFinite(dashRev) && dashRev > statusRev)
+          ? dashEnvs
+          : statusEnvs;
+      }
+    } else {
+      raw =
+        statusEnvs ??
+        dashEnvs ??
+        dashboard?.remoteSessions ??
+        status.remoteSessions ??
+        [];
+    }
     return Array.isArray(raw) ? raw : [];
-  }, [dashboard?.environments, dashboard?.remoteSessions, status.environments, status.remoteSessions]);
+  }, [
+    dashboard?.environments,
+    dashboard?.environmentsInstanceId,
+    dashboard?.environmentsRevision,
+    dashboard?.remoteSessions,
+    status.environments,
+    status.environmentsInstanceId,
+    status.environmentsRevision,
+    status.remoteSessions,
+  ]);
 
   const sshEnvironments = useMemo<EnvironmentNode[]>(() => {
     return environments.filter((env) => {
@@ -578,7 +604,7 @@ export function AppProvider({
           if (Object.keys(commit.acceptedPeriods).length) {
             setUsageByPeriod(prev => ({ ...prev, ...commit.acceptedPeriods }));
           }
-          return res;
+          return commit.latestCached ?? res;
         } catch (err) {
           if (coord.isTokenCurrent(token)) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1245,6 +1271,7 @@ export function AppProvider({
           cmd === 'remote_quota_refresh' ||
           cmd.startsWith('account_')
         ) {
+          usageCacheCoordinatorRef.current.invalidate();
           void fetchUsageRef.current('today', false);
         }
         if (cmd.startsWith('maintenance_')) {

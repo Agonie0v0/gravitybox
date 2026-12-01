@@ -177,6 +177,7 @@ export interface LiveStatus {
   partial?: boolean;
   remoteSessions?: EnvironmentNode[];
   environments?: EnvironmentNode[];
+  environmentsInstanceId?: string;
   environmentsRevision?: string | number;
   remoteSyncRevision?: string | number;
   focusedEnvironmentId?: string;
@@ -518,12 +519,14 @@ export interface DashboardSummaryReply {
     periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
     environments?: EnvironmentNode[];
     availableEnvironments?: EnvironmentNode[];
+    environmentsInstanceId?: string;
     environmentsRevision?: string | number;
     remoteSyncRevision?: string | number;
     focusedEnvironmentId?: string;
   } | null;
   remoteSessions?: EnvironmentNode[];
   environments?: EnvironmentNode[];
+  environmentsInstanceId?: string;
   environmentsRevision?: string | number;
   remoteSyncRevision?: string | number;
   focusedEnvironmentId?: string;
@@ -625,7 +628,8 @@ export interface MaintenanceSnapshot {
   restorable?: boolean;
   restoredAt?: number;
   snapshotPath?: string;
-  items?: Array<{ name: string; bytes: number; fileCount?: number }>;
+  items?: Array<string | { name: string; bytes?: number; fileCount?: number }>;
+  itemTitles?: string[];
 }
 
 export interface MaintenanceScanReply {

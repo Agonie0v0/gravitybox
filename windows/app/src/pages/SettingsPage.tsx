@@ -345,7 +345,7 @@ export function SettingsPage() {
   const dictSyncStatusSummary = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active' }>(() => {
     if (dictFeedback?.kind === 'error') {
       return {
-        text: t('settings.dictionary_sync.check_failed', { error: dictFeedback.message }),
+        text: t('settings.dictionary_sync.check_failed', { error: maskText(dictFeedback.message) }),
         tone: 'warning',
       };
     }

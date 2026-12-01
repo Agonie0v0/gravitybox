@@ -1128,10 +1128,12 @@ function runRequest(payload: {
                         eventKeysToDelete.add(eventKey);
                         allCleanupKeys.add(eventKey);
                         if (typeof row.legacy_event_key === 'string' && row.legacy_event_key.length > 0) {
+                            eventKeysToDelete.add(row.legacy_event_key);
                             allCleanupKeys.add(row.legacy_event_key);
                         }
                         for (const aliasRow of selectAliasByEvent.all(eventKey) as Array<{ legacy_key?: unknown }>) {
                             if (typeof aliasRow.legacy_key === 'string' && aliasRow.legacy_key.length > 0) {
+                                eventKeysToDelete.add(aliasRow.legacy_key);
                                 allCleanupKeys.add(aliasRow.legacy_key);
                             }
                         }
@@ -1410,11 +1412,13 @@ function runRequest(payload: {
                 !selectExistingAlias.get(legacyKey)
             );
             let aliasSeq = existingRevisionSeq;
+            let wroteTargetIndex = existingRevisionSeq !== null;
             if ((newAliasKeys.length > 0 || needsLegacyAlias) && aliasSeq === null) {
                 const payload = JSON.stringify(targetEvent);
                 const revInfo = revision.run(targetKey, targetEvent.timestamp_seconds, payload);
                 aliasSeq = Number(revInfo.lastInsertRowid ?? 0);
                 upsertEventIndexIfNeeded({ ...targetEvent, event_key: targetKey }, aliasSeq);
+                wroteTargetIndex = true;
             }
             const effectiveSeq = aliasSeq ?? Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
             for (let i = matches.length - 1; i >= 0; i--) {
@@ -1439,7 +1443,11 @@ function runRequest(payload: {
                 }
                 deleteEventIndexIfNeeded(legacyKey);
             }
-            deleteSelfAlias.run(targetKey);
+            const removedSelfAlias = Number(deleteSelfAlias.run(targetKey).changes ?? 0) > 0;
+            if (removedSelfAlias && !wroteTargetIndex) {
+                const targetSeq = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions WHERE event_key=?').get(targetKey)?.n ?? 0);
+                upsertEventIndexIfNeeded({ ...targetEvent, event_key: targetKey }, targetSeq);
+            }
         };
         db.exec('BEGIN IMMEDIATE');
         try {

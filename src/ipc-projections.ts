@@ -862,7 +862,7 @@ function buildStableQuotaSignature(quota: Record<string, unknown> | null): unkno
   if (!quota) return null;
   return stripVolatileQuotaSignatureFields({
     subscription_tier: quota.subscription_tier ?? null,
-    last_updated: quota.last_updated ?? null,
+    last_updated: quota.last_updated ?? quota.quotaLastUpdated ?? null,
     fiveHourRemaining: quota.fiveHourRemaining ?? null,
     weeklyRemaining: quota.weeklyRemaining ?? null,
     reset_time: quota.reset_time ?? null,
@@ -870,10 +870,11 @@ function buildStableQuotaSignature(quota: Record<string, unknown> | null): unkno
     staleGroups: quota.staleGroups ?? null,
     models: quota.models ?? null,
     familyWindows: quota.familyWindows ?? null,
+    familyModelQuota: quota.familyModelQuota ?? null,
     argonStatus: quota.argonStatus ?? null,
     carbonStatus: quota.carbonStatus ?? null,
     standaloneModels: quota.standaloneModels ?? null,
-    projectedQuotaGroups: quota.projectedQuotaGroups ?? null,
+    quotaGroups: quota.quotaGroups ?? quota.projectedQuotaGroups ?? null,
     refreshState: quota.refreshState ?? null,
     quotaWarnings: quota.quotaWarnings ?? null,
     quotaWarningCodes: quota.quotaWarningCodes ?? null,

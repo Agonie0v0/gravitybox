@@ -742,8 +742,8 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
 
     private static func stripDisplayTierSuffix(_ name: String) -> String {
         let patterns = [
-            "\\s*[（(]\\s*(?:extra[\\s-]*high|extra[\\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\\s*[）)]\\s*$",
-            "\\s+(?:extra[\\s-]*high|extra[\\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\\s*$"
+            "\\s*[（(]\\s*(?:tiered|extra[\\s_-]*high|extra[\\s_-]*low|x[\\s_-]*high|x[\\s_-]*low|extrahigh|extralow|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\\s*[）)]\\s*$",
+            "\\s+(?:tiered|extra[\\s_-]*high|extra[\\s_-]*low|x[\\s_-]*high|x[\\s_-]*low|extrahigh|extralow|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\\s*$"
         ]
         var current = name.trimmingCharacters(in: .whitespacesAndNewlines)
         for pattern in patterns {
@@ -771,7 +771,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         guard !parsed.isEmpty else { return [] }
 
         let thinkingRegex = try? NSRegularExpression(
-            pattern: "^((?:gemini|claude|gpt|o[1-9]).+?)-(extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking)$",
+            pattern: "^((?:gemini|claude|gpt|o[1-9]\\d*).+?)(?:-(?:tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking))*-(extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)$",
             options: [.caseInsensitive]
         )
         let orchIdRegex = try? NSRegularExpression(
@@ -826,9 +826,14 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             "medium": "Medium",
             "high": "High",
             "xhigh": "XHigh",
+            "x-high": "XHigh",
+            "xlow": "XLow",
+            "x-low": "XLow",
             "extra": "Extra",
             "extra-high": "Extra High",
+            "extrahigh": "Extra High",
             "extra-low": "Extra Low",
+            "extralow": "Extra Low",
             "max": "Max",
             "thinking": "Thinking",
         ]

@@ -1,5 +1,6 @@
 import { compactPercent } from '../metric-format.js';
 import type {
+  ComputeHudMetricsInput,
   HudCapacitySource,
   HudContextStageRole,
   HudModelContextStage,
@@ -16,7 +17,6 @@ import {
   isPositiveSafeInt,
   isStepCompleted,
 } from './step-parser.js';
-import type { ComputeHudMetricsInput } from './metrics-builder.js';
 
 interface ClassifiedContextSlot {
   slotKey: string;

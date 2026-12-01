@@ -1,6 +1,16 @@
-import test from 'node:test';import assert from 'node:assert/strict';import {readFile} from 'node:fs/promises';
+import test from 'node:test';import assert from 'node:assert/strict';import {readFile,rm} from 'node:fs/promises';
 import {verifyBundleSource} from '../tools/coverage-report.mjs';import {extractUiStringsAst} from '../tools/extract-ui-ast.mjs';
 import {buildPricingFeed} from '../tools/sync-pricing-feed.mjs';import {CdpHudBridge} from '../dist/hud/hud-bridge.js';
+function registerDirCleanup(t, dir) {
+ const closables = [];
+ t.after(async () => {
+  await Promise.allSettled(closables.splice(0).map(item => (
+   typeof item?.shutdown === 'function' ? item.shutdown(5000) : typeof item?.close === 'function' ? item.close(5000) : Promise.resolve()
+  )));
+  await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+ });
+ return (item) => { closables.push(item); return item; };
+}
 test('F16: trusted snapshot detects deletion, relabeling, counts, duplicates and covered-text substitution',async()=>{
  const original=JSON.parse(await readFile(new URL('../ui-strings/2.24.0.json',import.meta.url)));
  const good=await verifyBundleSource(original,{noVendor:true});assert.equal(good.verified,true);assert.equal(good.byteVerified,false);assert.equal(good.actualSha256,undefined);
@@ -29,7 +39,7 @@ test('P0-Batch1: 单账号下钻时请求明细保持严格时间倒序且 HUD �
  const {ProtobufWriter:W}=await import('../dist/protobuf.js');
  const {ConversationMetricsEngine}=await import('../dist/hud.js');
  const dir=await mkdtemp(join(tmpdir(),'gb-p0-batch1-'));
- t.after(()=>rm(dir,{recursive:true,force:true}));
+ const track=registerDirCleanup(t,dir);
 
  // 1) 验证按具体账号筛选 getUsageSummary 后，getUsageEvents 依然严格按时间戳倒序返回
  const convDir=join(dir,'antigravity','conversations');
@@ -51,7 +61,7 @@ test('P0-Batch1: 单账号下钻时请求明细保持严格时间倒序且 HUD �
  const futureDate=new Date(Date.now()+5000);
  await utimes(dbOlder,futureDate,futureDate);
 
- const usageMgr=new UsageStatsManager({geminiDir:dir,stateDir:dir});
+ const usageMgr=track(new UsageStatsManager({geminiDir:dir,stateDir:dir}));
  usageMgr.setKnownAccounts([{id:'acc-1',email:'one@example.com',name:'One'}]);
  // 将观察起点设为事件之前，使两条事件均归属到 acc-1
  usageMgr.setCurrentAccountContext({id:'acc-1',email:'one@example.com'});
@@ -119,7 +129,7 @@ test('P1-Batch2: 归档容量裁剪、只读 StateDb、四档套餐权重与基�
  const {stripModelProviderPrefix}=await import('../dist/model-identity.js');
  const {formatTurnDurationCompact}=await import('../dist/metric-format.js');
  const dir=await mkdtemp(join(tmpdir(),'gb-p1-batch2-'));
- t.after(()=>rm(dir,{recursive:true,force:true}));
+ const track=registerDirCleanup(t,dir);
 
  // 1) 删除账号不生成 accounts-removed 快照副本
  const mgr=new AccountsManager(dir);
@@ -149,7 +159,7 @@ test('P1-Batch2: 归档容量裁剪、只读 StateDb、四档套餐权重与基�
  assert.equal(rec.bestCandidate?.id,accPro.id,'真实 PRO 账号优先级必须高于等级未确认账号');
 
  // 3) ledger-reviews 未应用的预览自动裁剪上限 (<=5)，且池化 UsageLedger Worker 连续请求稳定
- const ledger=new UsageLedger(dir);
+ const ledger=track(new UsageLedger(dir));
  const nowTs=Math.floor(Date.now()/1000);
  await ledger.save([
   {event_key:'ev-1',source_id:'s1',model:'gemini-3.8-flash',input_tokens:100,output_tokens:50,cached_tokens:0,total_tokens:150,timestamp_seconds:nowTs},
@@ -228,7 +238,7 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  const {buildConversationHudMetrics,parseLatestGenMetadataBlob,resolveModelCapacity}=await import('../dist/hud.js');
  const {reconcileExtraction}=await import('../tools/coverage-report.mjs');
  const dir=await mkdtemp(join(tmpdir(),'gb-release-p0-'));
- t.after(()=>rm(dir,{recursive:true,force:true}));
+ const track=registerDirCleanup(t,dir);
 
  // 1) revalueHistory('apply' / 'restore') 同步更新 usage-rate-locks.json，杜绝被移除费率锁在重启后复活
  const convDir=join(dir,'antigravity','conversations');
@@ -245,7 +255,7 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  revDb.prepare('INSERT INTO gen_metadata VALUES(1,?)').run(mkUsageGen('model-drop',1000000));
  revDb.close();
 
- const usageMgr=new UsageStatsManager({geminiDir:dir,stateDir:dir});
+ const usageMgr=track(new UsageStatsManager({geminiDir:dir,stateDir:dir}));
  await usageMgr.savePricingTable({
   'model-keep':{model:'model-keep',input:1,output:1,cached:0},
   'model-drop':{model:'model-drop',input:1,output:1,cached:0,cacheWrite:1},
@@ -269,14 +279,14 @@ test('Release-Audit-P0: 费率重估同步 JSON 锁、HUD 编排器模型消歧�
  assert.equal(Object.values(appliedJson.entries).reduce((sum,e)=>sum+Number(e.usd),0),7);
 
  // 重启新实例后验证重估后的新费率锁持久化生效，且支持连续二次预览
- const restartedMgr=new UsageStatsManager({geminiDir:dir,stateDir:dir});
+ const restartedMgr=track(new UsageStatsManager({geminiDir:dir,stateDir:dir}));
  assert.equal((await restartedMgr.getUsageSummary(true)).all_time.estimated_usd,7);
  const preview2=await restartedMgr.previewRevalueHistory();
  assert.equal(preview2.before,7);
 
  // 回退第一次重估后，磁盘 JSON 与总金额均精确恢复为原值 $3（2 条锁）
  await restartedMgr.restoreRevalueHistory(preview1.previewId,true);
- assert.equal((await new UsageStatsManager({geminiDir:dir,stateDir:dir}).getUsageSummary(true)).all_time.estimated_usd,3);
+ assert.equal((await track(new UsageStatsManager({geminiDir:dir,stateDir:dir})).getUsageSummary(true)).all_time.estimated_usd,3);
  assert.equal(Object.keys(JSON.parse(await readFile(join(dir,'usage-rate-locks.json'),'utf8')).entries).length,2);
 
  // 2) HUD Orchestrator (Carbon / Hydrogen / Argon) 容量解析与按步 API 计费消歧
@@ -343,10 +353,10 @@ test('Release-Audit-P1: 大账本模型归一化搜索、starter 套餐映射、
  const {CacheMaintenance}=await import('../dist/maintenance.js');
  const {ProtobufWriter:W}=await import('../dist/protobuf.js');
  const dir=await mkdtemp(join(tmpdir(),'gb-release-p1-'));
- t.after(()=>rm(dir,{recursive:true,force:true}));
+ const track=registerDirCleanup(t,dir);
 
  // 1) 大账本 ledgerEventPage 支持按归一化模型名检索历史占位符并返回归一化名称
- const ledger=new UsageLedger(dir);
+ const ledger=track(new UsageLedger(dir));
  const nowSec=Math.floor(Date.now()/1000)-20;
  await ledger.save([
   {event_key:'p1-m668',source_id:'s1',model:'MODEL_PLACEHOLDER_M668',input_tokens:100,output_tokens:20,cached_tokens:0,total_tokens:120,timestamp_seconds:nowSec},
@@ -380,7 +390,7 @@ test('Release-Audit-P1: 大账本模型归一化搜索、starter 套餐映射、
   W.encodeLengthDelimited(9,W.encodeLengthDelimited(4,W.encodeVarintField(1,nowSec))),
  ])));
  uDb.close();
- const uMgr=new UsageStatsManager({geminiDir:dir,stateDir:join(dir,'small-state')});
+ const uMgr=track(new UsageStatsManager({geminiDir:dir,stateDir:join(dir,'small-state')}));
  uMgr.setKnownAccounts([{id:'acc-a',email:'a@example.invalid'},{id:'acc-b',email:'b@example.invalid'}]);
  uMgr.setCurrentAccountContext({id:'acc-a',email:'a@example.invalid'});
  uMgr.accountContextObservedAtSec=nowSec-100;
@@ -459,7 +469,7 @@ test('Release-1.1.1-Final-Audit: P0→P1→P2 全量审计修复项端到端回�
  const {ProtobufWriter:W}=await import('../dist/protobuf.js');
  const {ConversationMetricsEngine,buildConversationHudMetrics,resolveModelCapacity}=await import('../dist/hud.js');
  const dir=await mkdtemp(join(tmpdir(),'gb-final-audit-'));
- t.after(()=>rm(dir,{recursive:true,force:true}));
+ const track=registerDirCleanup(t,dir);
 
  // 1) P1-1 & P1-3: 公开价格源覆盖 18 款活跃商业模型、远端动态别名/容量注册与长上下文阶梯计费
  assert.ok(FEED_MODEL_KEYS.length>=18,'公开价格源应覆盖全部主流活跃商业模型');
@@ -495,7 +505,7 @@ test('Release-1.1.1-Final-Audit: P0→P1→P2 全量审计修复项端到端回�
  ])));
  healDb.close();
  const healState=join(dir,'heal-state');
- const healMgr=new UsageStatsManager({geminiDir:dir,stateDir:healState});
+ const healMgr=track(new UsageStatsManager({geminiDir:dir,stateDir:healState}));
  const beforeHeal=await healMgr.getUsageSummary(true);
  assert.equal(beforeHeal.all_time.estimated_usd,0);
  assert.equal(beforeHeal.all_time.unpriced_models,1);

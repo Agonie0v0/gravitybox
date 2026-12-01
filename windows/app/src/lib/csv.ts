@@ -1,7 +1,9 @@
 import type { ModelUsageRaw, UsageEventRow, UsageSummaryReply } from './types';
 
 const UTF8_BOM = '\uFEFF';
-const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+const FORMULA_PREFIX_RE = /^[=+\-@]/;
+const FORMULA_RAW_CONTROL_RE = /^[\t\r\n]/;
+const LEADING_WS_RE = /^[\s\u00A0\uFEFF]+/;
 
 const EMAIL_PATTERN_SRC = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`;
 const EMAIL_ONLY_RE = new RegExp(EMAIL_PATTERN_SRC, 'gi');
@@ -29,7 +31,13 @@ function redactAccount(raw: string): string {
 
 export function createUsageExportMask(accounts: readonly object[], accountId: string): (text: string) => string {
   const keys = ['id', 'email', 'name', 'label', 'accountId', 'accountEmail', 'accountName', 'displayName', 'nickname', 'account_id', 'account_email', 'account_name'];
-  const values = accounts.flatMap((account) => keys.map((key) => (account as Record<string, unknown>)[key]));
+  const values = accounts.flatMap((account) => {
+    const rec = account as Record<string, unknown>;
+    const typeLower = typeof rec.type === 'string' ? rec.type.trim().toLowerCase() : '';
+    const idLower = typeof rec.id === 'string' ? rec.id.trim().toLowerCase() : '';
+    if (typeLower === 'all' || idLower === 'all') return [];
+    return keys.map((key) => rec[key]);
+  });
   const tokens = [...new Set([accountId, ...values].filter((value): value is string => typeof value === 'string').map((value) => value.trim()))]
     .filter((value) => {
       if (ACCOUNT_SENTINELS.has(value.toLowerCase())) return false;
@@ -48,34 +56,42 @@ export function createUsageExportMask(accounts: readonly object[], accountId: st
 export function redactUsageExport<T>(value: T, maskText?: (text: string) => string): T {
   if (!maskText) return value;
   const mask = maskText;
-  function redact(item: unknown): unknown {
+  function redact(item: unknown, inAvailableAccounts = false): unknown {
     if (typeof item === 'string') return mask(item);
-    if (Array.isArray(item)) return item.map(redact);
+    if (Array.isArray(item)) return item.map((entry) => redact(entry, inAvailableAccounts));
     if (item && typeof item === 'object') {
       const fields = Object.entries(item);
-      const isAccountObject = fields.some(([key]) => ACCOUNT_OBJECT_MARKERS.has(key));
-      return Object.fromEntries(fields.map(([key, field]) => [
-        key,
-        typeof field === 'string' && (PRIVATE_ACCOUNT_FIELDS.has(key) || (isAccountObject && ACCOUNT_EXTRA_KEYS.has(key)))
-          ? redactAccount(field)
-          : key === 'query' && typeof field === 'string' && field
-            ? REDACTED
-            : typeof field === 'string' && TECHNICAL_EXPORT_FIELDS.has(key)
-              ? field.replace(EMAIL_ONLY_RE, REDACTED)
-              : redact(field),
-      ]));
+      const record = item as Record<string, unknown>;
+      const typeLower = typeof record.type === 'string' ? record.type.trim().toLowerCase() : '';
+      const isAccountObject =
+        typeLower === 'account' ||
+        (inAvailableAccounts && typeLower !== 'all') ||
+        fields.some(([key]) => ACCOUNT_OBJECT_MARKERS.has(key));
+      return Object.fromEntries(fields.map(([key, field]) => {
+        const nextInAccounts = key === 'availableAccounts' || key === 'available_accounts';
+        return [
+          key,
+          typeof field === 'string' && (PRIVATE_ACCOUNT_FIELDS.has(key) || (isAccountObject && ACCOUNT_EXTRA_KEYS.has(key)))
+            ? redactAccount(field)
+            : key === 'query' && typeof field === 'string' && field
+              ? REDACTED
+              : typeof field === 'string' && TECHNICAL_EXPORT_FIELDS.has(key)
+                ? field.replace(EMAIL_ONLY_RE, REDACTED)
+                : redact(field, nextInAccounts),
+        ];
+      }));
     }
     return item;
   }
-  return redact(value) as T;
+  return redact(value, false) as T;
 }
 
 /** RFC 4180 escaping with spreadsheet formula-injection neutralization for text cells. */
 export function escapeCsvCell(raw: string | number | null | undefined, numeric = false): string {
   let value = raw === null || raw === undefined ? '' : String(raw);
   if (!numeric) {
-    const trimmed = value.replace(/^ +/, '');
-    if (trimmed.length > 0 && FORMULA_PREFIX_RE.test(trimmed)) {
+    const trimmed = value.replace(LEADING_WS_RE, '');
+    if (FORMULA_RAW_CONTROL_RE.test(value) || (trimmed.length > 0 && FORMULA_PREFIX_RE.test(trimmed))) {
       value = `'${value}`;
     }
   }

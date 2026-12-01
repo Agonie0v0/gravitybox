@@ -81,7 +81,7 @@ final class AppUpdateManager {
                 return Self.normalizeVersion(ver)
             }
         }
-        return "1.3.0"
+        return "1.3.1"
     }
 
     var currentBuildDisplay: String {
@@ -106,7 +106,7 @@ final class AppUpdateManager {
                 break
             }
         }
-        return buildStr.isEmpty ? "10300" : buildStr
+        return buildStr.isEmpty ? "10301" : buildStr
     }
 
     static func normalizeVersion(_ raw: String) -> String {
@@ -279,7 +279,8 @@ final class AppUpdateManager {
             let body = (json["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let publishedRaw = (json["published_at"] as? String) ?? ""
             let publishedDate = publishedRaw.count >= 10 ? String(publishedRaw.prefix(10)) : L10n.t("update.latest_build", fallback: "最新构建")
-            let htmlURL = Self.httpsURL(from: json["html_url"] as? String) ?? Self.releasesPageURL
+            let parsedHtmlURL = Self.httpsURL(from: json["html_url"] as? String)
+            let htmlURL = parsedHtmlURL?.host?.lowercased() == "github.com" ? parsedHtmlURL! : Self.releasesPageURL
 
             let assetList = (json["assets"] as? [[String: Any]]) ?? []
             let assetNames = assetList.compactMap { $0["name"] as? String }

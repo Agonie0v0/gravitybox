@@ -251,7 +251,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
     const rows = [];
     for (const line of lines) {
       const trimmed = line.trim();
-      if (/^#{1,3}\s+/.test(trimmed)) {
+      if (/^#{1,2}\s+/.test(trimmed)) {
         if (sectionHeaderRe.test(trimmed)) {
           inSection = true;
           continue;
@@ -259,7 +259,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
         if (inSection) break;
       }
       if (!inSection || !trimmed.startsWith('|')) continue;
-      const cells = trimmed.split('|').slice(1, -1).map((c) => c.trim());
+      const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
       if (cells.length < 2) continue;
       if (cells.every((c) => /^:?-+:?$/.test(c)) || /^model$/i.test(cells[0])) continue;
       rows.push(cells);
@@ -298,7 +298,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
     const idMatch = idRaw.match(/`([^`]+)`/);
     if (idMatch?.[1]) {
       const cleanedId = idMatch[1]
-        .replace(/-(?:<level>|extra-high|extra-low|xhigh|high|medium|low|minimal|max)$/i, '')
+        .replace(/(?:-(?:<level>|tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking))+$/i, '')
         .replace(/-preview$/i, '')
         .trim();
       registerKeyVariants(cleanedId, isConsumer);
@@ -796,7 +796,7 @@ export function parseOpenRouterRates(payload) {
 }
 
 const CLAUDE_FAMILY_TOKEN_SRC =
-  '(?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|extra|tiered|fast|batch|exp)[a-z]{3,16}';
+  '(?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extra|tiered|fast|batch|exp)[a-z]{3,16}';
 const CLAUDE_FAMILY_HYPHEN_RE = new RegExp(`^(claude-${CLAUDE_FAMILY_TOKEN_SRC}-)(\\d+)\\.(\\d+)$`, 'i');
 const CLAUDE_FAMILY_DOT_RE = new RegExp(`^(claude-${CLAUDE_FAMILY_TOKEN_SRC}-)(\\d+)-(\\d+)$`, 'i');
 const CLAUDE_FAMILY_FWD_RE = new RegExp(`^claude-(${CLAUDE_FAMILY_TOKEN_SRC})-(\\d+)[.-](\\d+)$`, 'i');
@@ -1930,11 +1930,8 @@ export function applyVerifiedPriceUpdate(catalog, key, proposed, nowMs = Date.no
       ];
     }
   } else {
-    const activeIdx = entry.intervals.findIndex((iv) => {
-      const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
-      const u = iv?.validUntil ? Date.parse(iv.validUntil) : Infinity;
-      return nowMs >= f && nowMs < u;
-    });
+    const matchedIv = findActiveIntervalWithGapTolerance(entry.intervals, nowMs);
+    const activeIdx = matchedIv ? entry.intervals.indexOf(matchedIv) : -1;
     const targetIdx = activeIdx >= 0 ? activeIdx : entry.intervals.length - 1;
     const activeIv = entry.intervals[targetIdx];
     const activeFromMs = activeIv?.validFrom ? Date.parse(activeIv.validFrom) : NaN;
@@ -2251,6 +2248,7 @@ export async function runAutoUpdatePricing(options = {}) {
           })?.key ??
           null;
 
+        const canonicalNewKey = canonicalCatalogKeyForNewModel(normName) || normName;
         if (matchedKey) {
           if (!officialByKey.has(matchedKey) || enrichedItem.catalogKey === matchedKey) {
             officialByKey.set(matchedKey, enrichedItem);
@@ -2260,9 +2258,9 @@ export async function runAutoUpdatePricing(options = {}) {
           MODERN_RADAR_MODEL_RE.test(normName) &&
           !IGNORED_RADAR_SUFFIX_RE.test(normName) &&
           ![...normVariants].some((v) => knownAliasSet.has(v)) &&
-          !seenNewModels.has(normName)
+          !seenNewModels.has(canonicalNewKey)
         ) {
-          seenNewModels.add(normName);
+          seenNewModels.add(canonicalNewKey);
           if (filterByAntigravityHost) {
             if (!antigravityHost) {
               continue;

@@ -1,11 +1,10 @@
 import { compactPercent, compactRate, formatTurnDurationCompact } from '../metric-format.js';
 import { bt } from '../i18n.js';
 import type {
+  ComputeHudMetricsInput,
   ConversationHudMetrics,
   HudActivityPhase,
   HudDataAvailability,
-  ParsedExecutorMetadata,
-  ParsedGenMetadata,
 } from './types.js';
 import {
   DEFAULT_API_PRICES,
@@ -14,7 +13,6 @@ import {
   resolveContextTierPricing,
   resolvePricingFromTable,
   calculateEstimatedUsd,
-  type ApiPricingEntry,
 } from '../pricing.js';
 import { resolveDatabaseModelFullName } from '../usage-types.js';
 import {
@@ -43,69 +41,7 @@ import { resolveContextStagesAndActiveSlot, type LiveHudContextInfo } from './co
 
 const TURN_STEP_HANDOFF_GRACE_SEC = 600;
 
-export interface ComputeHudMetricsInput {
-  conversationId?: string;
-  paneSlotId?: string;
-  sessionRevision?: number;
-  metricsSequence?: number;
-  availability?: HudDataAvailability;
-  observedAt?: number | null;
-  lastSuccessAt?: number | null;
-  failedChildCount?: number;
-  isStreaming?: boolean;
-  activityPhase?: HudActivityPhase;
-  isSubagentRunning?: boolean;
-  runningSubagentCount?: number;
-  subagentCount?: number;
-  subagentSteps?: number;
-  totalStepsOverride?: number;
-  allowDbActiveStepInference?: boolean;
-  isSubagentTrajectory?: boolean;
-  isBtwTrajectory?: boolean;
-  inheritedContextStep?: ComputeHudMetricsInput['steps'][number];
-  inheritedGenMetadata?: ParsedGenMetadata;
-  modelId?: string;
-  modelCapacity?: number;
-  pricingTable?: Record<string, ApiPricingEntry>;
-  genMetadata?: ParsedGenMetadata;
-  executorMetadata?: ParsedExecutorMetadata;
-  extraUsageGenerations?: Array<{
-    generation: ParsedGenMetadata;
-    isChildStep?: boolean;
-    timestampSeconds?: number | null;
-  }>;
-  contextSteps?: ComputeHudMetricsInput['steps'];
-  steps: Array<{
-    idx?: number;
-    step_type?: number;
-    stepType?: number;
-    status?: number;
-    t_start?: number | null;
-    startTimeSeconds?: number | null;
-    createdAtSeconds?: number | null;
-    t_first_token?: number | null;
-    firstTokenSeconds?: number | null;
-    t_end?: number | null;
-    endTimeSeconds?: number | null;
-    finishedGeneratingSeconds?: number | null;
-    completedAtSeconds?: number | null;
-    childConversationIds?: string[];
-    rawInput?: number;
-    rawInputTokens?: number;
-    cachedTokens?: number;
-    cachedReadTokens?: number;
-    cacheWriteTokens?: number;
-    outputTokens?: number;
-    reasoningTokens?: number;
-    candidateTokens?: number;
-    modelMaxTokens?: number;
-    modelName?: string;
-    toolCallName?: string;
-    isSubagentStep?: boolean;
-    hasUsage?: boolean;
-    generation?: ParsedGenMetadata;
-  }>;
-}
+export type { ComputeHudMetricsInput };
 
 const NON_TOOL_STEP_TYPES = new Set([0, 1, 2, 14, 15, 23, 81, 98, 99, 101, 102, 104]);
 

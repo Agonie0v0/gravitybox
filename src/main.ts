@@ -850,7 +850,7 @@ async function run() {
     });
 
   let lastAutoSyncUnpricedSignature = '';
-  let maybeScheduleAutoPricingSync: (reason: 'startup' | 'timer' | 'unpriced' | 'enabled', unpricedKeys?: string[]) => void = () => {};
+  let maybeScheduleAutoPricingSync: (reason: 'startup' | 'timer' | 'unpriced' | 'enabled' | 'proxy_updated', unpricedKeys?: string[]) => void = () => {};
 
   async function syncActiveOfficialModelsToUsageManager(): Promise<void> {
     try {
@@ -2328,6 +2328,9 @@ async function run() {
             const resolved = await resolveEffectiveProxy({ forceRefreshSystem: true });
             if (dictionaryFeed.resetFailureCooldown() && dictionaryFeed.isAutoSyncEnabled()) {
               maybeScheduleAutoDictionarySync('proxy_updated');
+            }
+            if (usageManager.resetRemotePricingFailureCooldown() && usageManager.isAutoRemotePricingSyncEnabled()) {
+              maybeScheduleAutoPricingSync('proxy_updated');
             }
             reply({
               ok: true,

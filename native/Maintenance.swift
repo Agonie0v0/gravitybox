@@ -31,6 +31,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         "Cache": ("maintenance.catalog.cache", "tray.full"),
         "Code Cache": ("maintenance.catalog.code_cache", "chevron.left.forwardslash.chevron.right"),
         "GPUCache": ("maintenance.catalog.gpu_cache", "display"),
+        "GPUPersistentCache": ("maintenance.catalog.gpu_persistent_cache", "display"),
         "DawnCache": ("maintenance.catalog.dawn_cache", "cube.transparent"),
         "DawnWebGPUCache": ("maintenance.catalog.dawn_webgpu_cache", "cube"),
         "DawnGraphiteCache": ("maintenance.catalog.dawn_graphite_cache", "paintbrush.pointed"),
@@ -881,7 +882,11 @@ final class CachePage: NSObject, NSPopoverDelegate {
             } else {
                 reclaimableValueLabel.stringValue = L10n.t("maintenance.hero.scan_failed")
             }
-            heroSubtitleLabel.stringValue = scanError
+            heroSubtitleLabel.stringValue = AccountIdentity.maskEmailsInText(
+                scanError,
+                knownEmails: [],
+                masked: AccountIdentity.isPrivacyMaskEnabled
+            )
             heroSubtitleLabel.textColor = accessibleWarningColor()
         } else if hasCompletedScan {
             reclaimableValueLabel.stringValue = formatBytes(selectedBytes)

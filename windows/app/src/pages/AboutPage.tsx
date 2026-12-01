@@ -268,21 +268,21 @@ export function AboutPage() {
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(RELEASES_URL)}
+              onClick={() => void openExternalUrl(RELEASES_URL).catch((e) => showToast(String(e), true))}
             >
               <span>Releases</span>
             </button>
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(ISSUES_URL)}
+              onClick={() => void openExternalUrl(ISSUES_URL).catch((e) => showToast(String(e), true))}
             >
               <span>Issues</span>
             </button>
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(REPO_URL)}
+              onClick={() => void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true))}
             >
               <span>Star</span>
             </button>

@@ -35,7 +35,12 @@ struct UsageExportPrivacy {
 
     init(accounts: [[String: Any]], accountId: String = "") {
         let keys = ["id", "email", "name", "label", "accountId", "accountEmail", "accountName", "displayName", "nickname", "account_id", "account_email", "account_name"]
-        let tokens: [String] = Set([accountId] + accounts.flatMap { account in keys.compactMap { account[$0] as? String } })
+        let filteredAccounts = accounts.filter { account in
+            let typeLower = (account["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let idLower = (account["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return typeLower != "all" && idLower != "all"
+        }
+        let tokens: [String] = Set([accountId] + filteredAccounts.flatMap { account in keys.compactMap { account[$0] as? String } })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { token in
                 guard !Self.sentinels.contains(token.lowercased()) else { return false }
@@ -63,10 +68,14 @@ struct UsageExportPrivacy {
         Self.sentinels.contains(raw) ? raw : Self.replacement
     }
 
-    func record(_ raw: [String: Any]) -> [String: Any] {
+    func record(_ raw: [String: Any], inAvailableAccounts: Bool = false) -> [String: Any] {
         var safe: [String: Any] = [:]
-        let isAccountObject = raw.keys.contains { Self.accountObjectMarkers.contains($0) }
+        let typeLower = (raw["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let isAccountObject = typeLower == "account"
+            || (inAvailableAccounts && typeLower != "all")
+            || raw.keys.contains { Self.accountObjectMarkers.contains($0) }
         for (key, value) in raw {
+            let nextInAccounts = key == "availableAccounts" || key == "available_accounts"
             if let string = value as? String,
                Self.identityKeys.contains(key) || (isAccountObject && Self.accountExtraKeys.contains(key)) {
                 safe[key] = account(string)
@@ -75,28 +84,33 @@ struct UsageExportPrivacy {
             } else if let string = value as? String, Self.technicalFields.contains(key) {
                 safe[key] = emailOnly(string)
             } else {
-                safe[key] = redact(value)
+                safe[key] = redact(value, inAvailableAccounts: nextInAccounts)
             }
         }
         return safe
     }
 
-    private func redact(_ value: Any) -> Any {
+    private func redact(_ value: Any, inAvailableAccounts: Bool = false) -> Any {
         if let string = value as? String { return text(string) }
-        if let record = value as? [String: Any] { return self.record(record) }
-        if let list = value as? [Any] { return list.map(redact) }
+        if let record = value as? [String: Any] { return self.record(record, inAvailableAccounts: inAvailableAccounts) }
+        if let list = value as? [Any] { return list.map { redact($0, inAvailableAccounts: inAvailableAccounts) } }
         return value
     }
 }
 
 enum UsageCsvExporter {
     private static let utf8Bom = "\u{FEFF}"
-    private static let formulaLeadingChars: Set<Unicode.Scalar> = ["=", "+", "-", "@", "\t", "\r"]
+    private static let formulaLeadingChars: Set<Unicode.Scalar> = ["=", "+", "-", "@"]
+    private static let controlLeadingChars: Set<Unicode.Scalar> = ["\t", "\r", "\n"]
 
     static func escapeCell(_ raw: String, numeric: Bool = false) -> String {
         var value = raw
         if !numeric {
-            if let first = value.unicodeScalars.first(where: { $0.value != 0x20 }), formulaLeadingChars.contains(first) {
+            let startsWithControl = value.unicodeScalars.first.map { controlLeadingChars.contains($0) } ?? false
+            let firstNonWs = value.unicodeScalars.first { scalar in
+                !scalar.properties.isWhitespace && scalar.value != 0x00A0 && scalar.value != 0xFEFF
+            }
+            if startsWithControl || (firstNonWs.map { formulaLeadingChars.contains($0) } ?? false) {
                 value = "'" + value
             }
         }
