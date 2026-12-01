@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, DollarSign, ExternalLink, RotateCw } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RotateCw } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { useApp } from '../context/AppContext';
 import { backendRequest, openExternalUrl } from '../lib/tauri';
@@ -12,6 +12,54 @@ function fmtRate(val: number | undefined): string {
   if (parts.length === 1) return `$${parts[0]}.00`;
   if (parts[1].length === 1) return `$${parts[0]}.${parts[1]}0`;
   return `$${s}`;
+}
+
+function fmtThreshold(tokens: number): string {
+  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
+  if (tokens >= 1_000 && tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+  return String(tokens);
+}
+
+function fmtCheckTime(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function availabilityRank(av?: string): number {
+  if (av === 'available') return 0;
+  if (av === 'tier_locked') return 1;
+  if (av === 'other_tier_only') return 2;
+  if (av === 'retired') return 3;
+  return 0;
+}
+
+function familyRank(key: string): number {
+  const l = key.toLowerCase();
+  if (l.startsWith('gemini-')) return 0;
+  if (l.startsWith('claude-')) return 1;
+  if (l.startsWith('gpt-') || /^o[1-9]/.test(l)) return 2;
+  return 3;
+}
+
+function extractVersionTuple(key: string): number[] {
+  const m = key.match(/(\d+(?:[.-]\d+)*)/);
+  if (!m) return [0];
+  return m[1].split(/[.-]/).map((n) => Number.parseInt(n, 10) || 0);
+}
+
+function compareFamilyAndVersion(a: string, b: string): number {
+  const fa = familyRank(a);
+  const fb = familyRank(b);
+  if (fa !== fb) return fa - fb;
+  const va = extractVersionTuple(a);
+  const vb = extractVersionTuple(b);
+  const len = Math.max(va.length, vb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (vb[i] ?? 0) - (va[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return a.localeCompare(b);
 }
 
 export function PricingSyncModal({
@@ -78,21 +126,69 @@ export function PricingSyncModal({
   }
   const retiredKeys = Array.from(retiredKeySet);
 
-  const sortKeys = (list: string[]) =>
+  const sortCurrentOrOther = (list: string[]) =>
     [...list].sort((a, b) => {
-      const oa = catalogState[a]?.hostOrder ?? 9999;
-      const ob = catalogState[b]?.hostOrder ?? 9999;
-      if (oa !== ob) return oa - ob;
-      return a.localeCompare(b);
+      const ra = availabilityRank(catalogState[a]?.availability);
+      const rb = availabilityRank(catalogState[b]?.availability);
+      if (ra !== rb) return ra - rb;
+      const oa = catalogState[a]?.hostOrder;
+      const ob = catalogState[b]?.hostOrder;
+      if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
+      if (oa !== undefined && ob === undefined) return -1;
+      if (oa === undefined && ob !== undefined) return 1;
+      return compareFamilyAndVersion(a, b);
     });
 
-  const sortedCurrent = sortKeys(currentKeys);
-  const sortedOther = sortKeys(otherTierKeys);
-  const sortedRetired = sortKeys(retiredKeys);
+  const sortedCurrent = sortCurrentOrOther(currentKeys);
+  const sortedOther = sortCurrentOrOther(otherTierKeys);
+  const sortedRetired = [...retiredKeys].sort(compareFamilyAndVersion);
 
-  const modelCount = payload?.status?.modelCount ?? allKeys.length;
-  const version = payload?.status?.feedVersion ?? payload?.status?.version;
+  const activeCount = allKeys.length + unpricedLive.length;
+  const modelCount = activeCount > 0 ? activeCount : (payload?.status?.modelCount ?? 0);
+  const version = payload?.version ?? payload?.status?.feedVersion ?? payload?.status?.version ?? '';
   const healedRecords = payload?.healedCount ?? payload?.healedRecords ?? 0;
+  const effectiveSynced =
+    payload?.synced !== undefined
+      ? payload.synced
+      : (payload?.status?.lastSyncSuccess ?? payload?.status?.lastCheckSuccess ?? true);
+  const lastCheckMs =
+    payload?.status?.lastCheckAt ??
+    payload?.status?.lastCheckedAt ??
+    payload?.status?.lastSyncAt ??
+    payload?.status?.lastSyncedAt ??
+    0;
+
+  const activeTierLabel =
+    sortedCurrent
+      .map((k) => (catalogState[k]?.activeTier ?? '').trim())
+      .find((tier) => tier.length > 0) ?? '';
+  const currentSectionTitle = activeTierLabel
+    ? t('pricing_sheet.section.current_named', { tier: activeTierLabel })
+    : t('pricing_sheet.section.current');
+
+  const headerTitle = effectiveSynced
+    ? healedRecords > 0
+      ? t('pricing_sheet.synced_healed')
+      : t('pricing_sheet.synced')
+    : t('pricing_sheet.sync_incomplete');
+  const headerSub = effectiveSynced
+    ? healedRecords > 0
+      ? t('pricing_sheet.healed_sub', { count: healedRecords })
+      : ''
+    : payload?.error
+      ? t('pricing_sheet.check_hint', { error: maskText(payload.error) })
+      : t('pricing_sheet.remote_unreachable');
+
+  const summaryPillText = lastCheckMs > 0
+    ? t('pricing_sheet.pill.count', {
+        state: effectiveSynced
+          ? t('pricing_sheet.pill.synced_at', { time: fmtCheckTime(lastCheckMs) })
+          : t('pricing_sheet.pill.checked_at', { time: fmtCheckTime(lastCheckMs) }),
+        count: modelCount,
+      })
+    : version && version !== 'unknown'
+      ? t('pricing_sheet.pill.version_count', { version, count: modelCount })
+      : t('pricing_sheet.pill.active_count', { count: modelCount });
 
   const renderRateCard = (key: string, dimmed = false) => {
     const entry = allRateEntries[key];
@@ -119,14 +215,65 @@ export function PricingSyncModal({
         ? t('pricing_sheet.state.expired')
         : t('pricing_sheet.state.historical');
 
+    let pillText = '';
+    let pillClass = 'gb-pill-neutral';
+    let showHistoricalInline = false;
+
+    if (state === 'expired') {
+      pillText = stateLabel;
+      pillClass = 'gb-pill-warning';
+    } else if (state === 'user') {
+      pillText = stateLabel;
+      pillClass = 'gb-pill-blue';
+    } else if (dimmed) {
+      pillText = t('pricing_sheet.availability.retired');
+      pillClass = 'gb-pill-neutral';
+    } else if (cat?.availability === 'tier_locked') {
+      pillText = t('pricing_sheet.availability.tier_locked');
+      pillClass = 'gb-pill-warning';
+    } else if (cat?.availability === 'other_tier_only') {
+      const tiers = (cat.availableInTiers ?? cat.tiers ?? []).map((x) => x.trim()).filter(Boolean);
+      pillText = tiers.length > 0
+        ? t('pricing_sheet.availability.other_tier_named', { tiers: tiers.join('/') })
+        : t('pricing_sheet.availability.other_tier');
+      pillClass = 'gb-pill-neutral';
+    } else if (state === 'historical') {
+      showHistoricalInline = true;
+    }
+
     const rateParts = [
       t('pricing_sheet.rate.input', { rate: fmtRate(entry.input) }),
       t('pricing_sheet.rate.cache_read', { rate: fmtRate(entry.cached) }),
     ];
-    if (entry.cacheWrite && entry.cacheWrite > 0) {
-      rateParts.push(t('pricing_sheet.rate.cache_write', { rate: fmtRate(entry.cacheWrite) }));
+    if (entry.cacheWrite !== undefined) {
+      if (entry.cacheWrite > 0) {
+        rateParts.push(t('pricing_sheet.rate.cache_write', { rate: fmtRate(entry.cacheWrite) }));
+      } else if (entry.cacheWrite === 0) {
+        rateParts.push(t('pricing_sheet.rate.cache_write_free'));
+      }
     }
     rateParts.push(t('pricing_sheet.rate.output', { rate: fmtRate(entry.output) }));
+
+    const contextTierLines = (entry.contextTiers ?? [])
+      .filter((tier) => Number.isFinite(tier.thresholdTokens) && tier.thresholdTokens > 0)
+      .map((tier) => {
+        const parts = [
+          t('pricing_sheet.rate.input', { rate: fmtRate(tier.input) }),
+          t('pricing_sheet.rate.cache_read', { rate: fmtRate(tier.cached) }),
+        ];
+        if (tier.cacheWrite !== undefined) {
+          if (tier.cacheWrite > 0) {
+            parts.push(t('pricing_sheet.rate.cache_write', { rate: fmtRate(tier.cacheWrite) }));
+          } else if (tier.cacheWrite === 0) {
+            parts.push(t('pricing_sheet.rate.cache_write_free'));
+          }
+        }
+        parts.push(t('pricing_sheet.rate.output', { rate: fmtRate(tier.output) }));
+        return t('pricing_sheet.rate.context_tier', {
+          threshold: fmtThreshold(tier.thresholdTokens),
+          rates: parts.join(' · '),
+        });
+      });
 
     return (
       <div
@@ -137,7 +284,7 @@ export function PricingSyncModal({
           display: 'flex',
           flexDirection: 'column',
           gap: 5,
-          opacity: dimmed ? 0.72 : 1,
+          opacity: dimmed ? 0.8 : 1,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -149,22 +296,8 @@ export function PricingSyncModal({
               <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{key}</span>
             )}
           </div>
-          {(state === 'expired' || state === 'user' || cat?.availability === 'tier_locked' || dimmed) && (
-            <span
-              className={`gb-pill ${
-                state === 'expired'
-                  ? 'gb-pill-warning'
-                  : state === 'user'
-                  ? 'gb-pill-blue'
-                  : 'gb-pill-neutral'
-              }`}
-            >
-              {cat?.availability === 'tier_locked'
-                ? t('pricing_sheet.availability.tier_locked')
-                : dimmed
-                ? t('pricing_sheet.availability.retired')
-                : stateLabel}
-            </span>
+          {pillText && (
+            <span className={`gb-pill ${pillClass}`}>{pillText}</span>
           )}
         </div>
         <div
@@ -181,8 +314,11 @@ export function PricingSyncModal({
             {rateParts.join(' · ')}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 10.5, color: 'var(--text-secondary)' }}>
+            {showHistoricalInline && <span>{stateLabel}</span>}
             {checkedAt && <span>{t('pricing_sheet.date.checked_at', { date: checkedAt })}</span>}
-            {validUntil && <span>{t('pricing_sheet.date.valid_until', { date: validUntil.slice(0, 10) })}</span>}
+            {validUntil && (
+              <span title={validUntil}>{t('pricing_sheet.date.valid_until', { date: validUntil.slice(0, 10) })}</span>
+            )}
             {sourceUrl.startsWith('https://') && (
               <button
                 type="button"
@@ -205,11 +341,15 @@ export function PricingSyncModal({
                 }
               >
                 <span>{t('pricing_sheet.source_link')}</span>
-                <ExternalLink size={10} />
               </button>
             )}
           </div>
         </div>
+        {contextTierLines.map((line, idx) => (
+          <div key={idx} className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+            {line}
+          </div>
+        ))}
       </div>
     );
   };
@@ -225,31 +365,27 @@ export function PricingSyncModal({
               style={{
                 width: 32,
                 height: 32,
-                background: payload?.synced ? 'var(--success-soft)' : 'var(--blue-soft)',
-                border: payload?.synced ? '0.5px solid var(--success-border)' : '0.5px solid var(--blue-border)',
-                color: payload?.synced ? 'var(--success)' : 'var(--blue)',
+                background: effectiveSynced ? 'var(--success-soft)' : 'var(--warning-soft)',
+                border: effectiveSynced ? '0.5px solid var(--success-border)' : '0.5px solid var(--warning-border)',
+                color: effectiveSynced ? 'var(--success)' : 'var(--warning)',
               }}
             >
-              {payload?.synced ? <CheckCircle2 size={16} /> : <DollarSign size={16} />}
+              {effectiveSynced ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
             </div>
             <div style={{ minWidth: 0 }}>
-              <div id="gb-pricing-sync-title" style={{ fontSize: 16, fontWeight: 700 }}>{t('pricing_sheet.title')}</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 1 }}>
-                {payload?.error
-                  ? t('pricing_sheet.check_hint', { error: maskText(payload.error) })
-                  : healedRecords > 0
-                  ? t('pricing_sheet.healed_sub', { count: healedRecords })
-                  : payload?.synced
-                  ? t('pricing_sheet.synced')
-                  : t('pricing_sheet.note')}
-              </div>
+              <div id="gb-pricing-sync-title" style={{ fontSize: 16, fontWeight: 700 }}>{headerTitle}</div>
+              {headerSub && (
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 1 }}>
+                  {headerSub}
+                </div>
+              )}
             </div>
           </div>
-          <span className="gb-pill gb-pill-blue">
-            {version
-              ? t('pricing_sheet.pill.version_count', { version, count: modelCount })
-              : t('pricing_sheet.pill.active_count', { count: modelCount })}
-          </span>
+          {modelCount > 0 && (
+            <span className={`gb-pill ${effectiveSynced ? 'gb-pill-blue' : 'gb-pill-warning'}`}>
+              {summaryPillText}
+            </span>
+          )}
         </div>
 
         {/* Scrollable Model Pricing List */}
@@ -280,34 +416,43 @@ export function PricingSyncModal({
             </div>
           )}
 
-          {sortedCurrent.length > 0 && (
-            <>
-              <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', paddingTop: 2 }}>
-                {t('pricing_sheet.section.current')}
-              </div>
-              {sortedCurrent.map((k) => renderRateCard(k))}
-            </>
-          )}
-
           {unpricedLive.map((m) => (
             <div
               key={m.key}
               className="gb-subcard"
-              style={{ padding: '9px 12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+              style={{ padding: '9px 12px', display: 'flex', flexDirection: 'column', gap: 4 }}
             >
-              <div>
-                <div style={{ fontSize: 13, fontWeight: 600 }}>{m.displayName || m.key}</div>
-                <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {t('pricing_sheet.unpriced_live_desc')}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, minWidth: 0 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>{m.displayName || m.key}</span>
+                  {m.displayName && m.displayName.toLowerCase() !== m.key.toLowerCase() && (
+                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>{m.key}</span>
+                  )}
                 </div>
+                <span className="gb-pill gb-pill-warning">
+                  {m.disabled
+                    ? t('pricing_sheet.availability.unpriced_locked')
+                    : t('pricing_sheet.availability.unpriced_live')}
+                </span>
               </div>
-              <span className="gb-pill gb-pill-warning">
-                {m.disabled
-                  ? t('pricing_sheet.availability.unpriced_locked')
-                  : t('pricing_sheet.availability.unpriced_live')}
-              </span>
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {Array.isArray(m.variants) && m.variants.length > 0
+                  ? t('pricing_sheet.unpriced_variants', { variants: m.variants.join(' · ') })
+                  : t('pricing_sheet.unpriced_live_desc')}
+              </div>
             </div>
           ))}
+
+          {sortedCurrent.length > 0 && (
+            <>
+              {(sortedOther.length > 0 || unpricedLive.length > 0 || activeTierLabel) && (
+                <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--text-secondary)', paddingTop: 2 }}>
+                  {currentSectionTitle}
+                </div>
+              )}
+              {sortedCurrent.map((k) => renderRateCard(k))}
+            </>
+          )}
 
           {sortedOther.length > 0 && (
             <>

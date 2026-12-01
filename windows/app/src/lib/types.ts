@@ -650,57 +650,54 @@ export interface MaintenanceScanReply {
   latestRestorableSnapshot?: MaintenanceSnapshot | null;
 }
 
+export interface PricingContextTier {
+  thresholdTokens: number;
+  inclusive?: boolean;
+  input: number;
+  output: number;
+  cached: number;
+  cacheWrite?: number;
+}
+
+export interface PricingRateEntry {
+  input?: number;
+  output?: number;
+  cached?: number;
+  cacheWrite?: number;
+  contextTiers?: PricingContextTier[];
+  state?: string;
+  displayName?: string;
+  provenance?: {
+    verification?: string;
+    checkedAt?: string;
+    validUntil?: string;
+    sourceUrl?: string;
+    state?: string;
+  };
+}
+
+export interface PricingCatalogMetaEntry {
+  displayName?: string;
+  availability?: string;
+  availableInTiers?: string[];
+  activeTier?: string;
+  tiers?: string[];
+  hostOrder?: number;
+  state?: string;
+}
+
 export interface PricingPayload {
   ok?: boolean;
   synced?: boolean;
+  version?: string;
   error?: string;
   healedCount?: number;
   healedRecords?: number;
-  prices?: Record<string, {
-    input?: number;
-    output?: number;
-    cached?: number;
-    cacheWrite?: number;
-    state?: string;
-    displayName?: string;
-    provenance?: {
-      verification?: string;
-      checkedAt?: string;
-      validUntil?: string;
-      sourceUrl?: string;
-      state?: string;
-    };
-  }>;
-  retiredPrices?: Record<string, {
-    input?: number;
-    output?: number;
-    cached?: number;
-    cacheWrite?: number;
-    state?: string;
-    displayName?: string;
-    provenance?: {
-      verification?: string;
-      checkedAt?: string;
-      validUntil?: string;
-      sourceUrl?: string;
-      state?: string;
-    };
-  }>;
+  prices?: Record<string, PricingRateEntry>;
+  retiredPrices?: Record<string, PricingRateEntry>;
   pricingStatus?: Record<string, string>;
-  modelCatalogState?: Record<string, {
-    displayName?: string;
-    availability?: string;
-    tiers?: string[];
-    hostOrder?: number;
-    state?: string;
-  }>;
-  catalogState?: Record<string, {
-    displayName?: string;
-    availability?: string;
-    tiers?: string[];
-    hostOrder?: number;
-    state?: string;
-  }>;
+  modelCatalogState?: Record<string, PricingCatalogMetaEntry>;
+  catalogState?: Record<string, PricingCatalogMetaEntry>;
   unpricedLiveModels?: Array<{
     key: string;
     displayName?: string;
@@ -716,6 +713,8 @@ export interface PricingPayload {
     lastSyncAt?: number;
     lastCheckedAt?: number;
     lastCheckAt?: number;
+    lastSyncSuccess?: boolean;
+    lastCheckSuccess?: boolean;
     source?: string;
     sourceUrl?: string;
     enabled?: boolean;

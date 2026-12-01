@@ -3,7 +3,7 @@ import { closeSync, copyFileSync, fstatSync, lstatSync, openSync, readSync, mkdi
 import { join, dirname } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { isUnpricedZeroSentinel, safeRollback, type AggregateOptions } from './usage-aggregate.js';
-import { calculateEstimatedUsd, matchPricingKeys, resolveContextTierPricing, resolvePricingForTimestamp, type ApiPricing } from './pricing.js';
+import { calculateEstimatedUsd, lookupPricingEntry, resolveContextTierPricing, resolvePricingForTimestamp, type ApiPricing } from './pricing.js';
 import { resolveDatabaseModelFullName } from './usage-types.js';
 import { bt } from './i18n.js';
 
@@ -275,7 +275,6 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
             if (process.platform !== 'win32') chmodSync(candidate, 0o600);
 
             const liveFileSet = options.liveFiles ? new Set(options.liveFiles) : null;
-            const extraPriceKeys = Object.keys(options.prices);
             const unitPriceParseCache = new Map<string, ApiPricing>();
             const parseUnitPrice = (raw: string): ApiPricing => {
                 let hit = unitPriceParseCache.get(raw);
@@ -348,13 +347,13 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
 
                     const normalizedModel = resolveDatabaseModelFullName(event.model, null);
                     const price = resolvePricingForTimestamp(
-                        options.prices[normalizedModel] ?? options.prices[matchPricingKeys(normalizedModel, extraPriceKeys)],
+                        lookupPricingEntry(options.prices, normalizedModel)?.entry,
                         event.timestamp_seconds,
                         normalizedModel
                     );
                     const effectiveNewPrice = price ? resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw) : null;
                     const newPriceMissingCw = cw > 0 && (!effectiveNewPrice || !Number.isFinite(effectiveNewPrice.cacheWrite) || effectiveNewPrice.cacheWrite! < 0);
-                    const newPriceValid = Boolean(price && effectiveNewPrice && !newPriceMissingCw);
+                    const newPriceValid = Boolean(price && !isUnpricedZeroSentinel(price) && effectiveNewPrice && !newPriceMissingCw);
                     if (!newPriceValid) {
                         unknown++;
                     }
@@ -412,7 +411,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                     diffDb.prepare(`
                         SELECT (
                             SELECT COUNT(*) FROM main.rate_locks c LEFT JOIN bk.rate_locks b ON b.event_key=c.event_key
-                            WHERE b.event_key IS NULL OR b.usd <> c.usd
+                            WHERE b.event_key IS NULL OR b.usd <> c.usd OR b.unit_price <> c.unit_price
                         ) + (
                             SELECT COUNT(*) FROM bk.rate_locks b LEFT JOIN main.rate_locks c ON c.event_key=b.event_key
                             WHERE c.event_key IS NULL
@@ -424,7 +423,7 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                         SELECT c.event_key AS key, b.usd AS before_usd, c.usd AS after_usd
                         FROM main.rate_locks c
                         LEFT JOIN bk.rate_locks b ON b.event_key=c.event_key
-                        WHERE b.event_key IS NULL OR b.usd <> c.usd
+                        WHERE b.event_key IS NULL OR b.usd <> c.usd OR b.unit_price <> c.unit_price
                         UNION ALL
                         SELECT b.event_key AS key, b.usd AS before_usd, NULL AS after_usd
                         FROM bk.rate_locks b

@@ -3,9 +3,22 @@ import type { ModelUsageRaw, UsageEventRow, UsageSummaryReply } from './types';
 const UTF8_BOM = '\uFEFF';
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
+const EMAIL_PATTERN_SRC = String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`;
+const EMAIL_ONLY_RE = new RegExp(EMAIL_PATTERN_SRC, 'gi');
 const PRIVATE_ACCOUNT_FIELDS = new Set([
   'accountId', 'account_id', 'selectedAccountId', 'selected_account_id', 'matchedLocalAccountId',
-  'accountEmail', 'account_email', 'email', 'accountName', 'account_name', 'accountNickname', 'account_nickname',
+  'accountEmail', 'account_email', 'email', 'accountName', 'account_name', 'accountNickname', 'account_nickname', 'ownerEmail',
+]);
+const ACCOUNT_OBJECT_MARKERS = new Set([
+  'email', 'accountEmail', 'account_email', 'accountName', 'account_name',
+  'accountNickname', 'account_nickname', 'ownerEmail',
+]);
+const ACCOUNT_EXTRA_KEYS = new Set(['id', 'name', 'nickname', 'displayName', 'label']);
+const TECHNICAL_EXPORT_FIELDS = new Set([
+  'timestamp', 'createdAt', 'created_at', 'timeLabel', 'period',
+  'startDate', 'endDate', 'start_date', 'end_date', 'snapshotId', 'snapshot_id',
+  'thinkingEffort', 'thinking_effort', 'pricingKey', 'pricing_key',
+  'pricingStatus', 'pricingProvenance', 'availability', 'view_mode',
 ]);
 const ACCOUNT_SENTINELS = new Set(['', 'all', 'unattributed', 'local']);
 const REDACTED = '•••';
@@ -18,10 +31,17 @@ export function createUsageExportMask(accounts: readonly object[], accountId: st
   const keys = ['id', 'email', 'name', 'label', 'accountId', 'accountEmail', 'accountName', 'displayName', 'nickname', 'account_id', 'account_email', 'account_name'];
   const values = accounts.flatMap((account) => keys.map((key) => (account as Record<string, unknown>)[key]));
   const tokens = [...new Set([accountId, ...values].filter((value): value is string => typeof value === 'string').map((value) => value.trim()))]
-    .filter((value) => !ACCOUNT_SENTINELS.has(value.toLowerCase()))
+    .filter((value) => {
+      if (ACCOUNT_SENTINELS.has(value.toLowerCase())) return false;
+      const isAscii = /^[\x00-\x7F]+$/.test(value);
+      return isAscii ? value.length >= 3 : value.length >= 2;
+    })
     .sort((a, b) => b.length - a.length)
-    .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const pattern = new RegExp([String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`, ...tokens].join('|'), 'gi');
+    .map((value) => {
+      const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return /^[A-Za-z0-9._-]+$/.test(value) ? `(?<![A-Za-z0-9_-])${escaped}(?![A-Za-z0-9_-])` : escaped;
+    });
+  const pattern = new RegExp([EMAIL_PATTERN_SRC, ...tokens].join('|'), 'gi');
   return (text) => text.replace(pattern, REDACTED);
 }
 
@@ -33,12 +53,16 @@ export function redactUsageExport<T>(value: T, maskText?: (text: string) => stri
     if (Array.isArray(item)) return item.map(redact);
     if (item && typeof item === 'object') {
       const fields = Object.entries(item);
-      const hasAccount = fields.some(([key]) => PRIVATE_ACCOUNT_FIELDS.has(key));
+      const isAccountObject = fields.some(([key]) => ACCOUNT_OBJECT_MARKERS.has(key));
       return Object.fromEntries(fields.map(([key, field]) => [
         key,
-        typeof field === 'string' && (PRIVATE_ACCOUNT_FIELDS.has(key) || (hasAccount && ['name', 'nickname'].includes(key)))
+        typeof field === 'string' && (PRIVATE_ACCOUNT_FIELDS.has(key) || (isAccountObject && ACCOUNT_EXTRA_KEYS.has(key)))
           ? redactAccount(field)
-          : key === 'query' && typeof field === 'string' && field ? REDACTED : redact(field),
+          : key === 'query' && typeof field === 'string' && field
+            ? REDACTED
+            : typeof field === 'string' && TECHNICAL_EXPORT_FIELDS.has(key)
+              ? field.replace(EMAIL_ONLY_RE, REDACTED)
+              : redact(field),
       ]));
     }
     return item;

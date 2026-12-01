@@ -12,10 +12,22 @@ enum UsageExportFormat {
 }
 
 struct UsageExportPrivacy {
+    private static let emailPattern = "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"
     private static let identityKeys: Set<String> = [
         "accountId", "account_id", "selectedAccountId", "selected_account_id",
         "matchedLocalAccountId", "accountEmail", "account_email", "email",
         "accountName", "account_name", "accountNickname", "account_nickname", "ownerEmail"
+    ]
+    private static let accountObjectMarkers: Set<String> = [
+        "email", "accountEmail", "account_email", "accountName", "account_name",
+        "accountNickname", "account_nickname", "ownerEmail"
+    ]
+    private static let accountExtraKeys: Set<String> = ["id", "name", "nickname", "displayName", "label"]
+    private static let technicalFields: Set<String> = [
+        "timestamp", "createdAt", "created_at", "timeLabel", "period",
+        "startDate", "endDate", "start_date", "end_date", "snapshotId", "snapshot_id",
+        "thinkingEffort", "thinking_effort", "pricingKey", "pricing_key",
+        "pricingStatus", "pricingProvenance", "availability", "view_mode"
     ]
     private static let replacement = "•••"
     private static let sentinels: Set<String> = ["", "all", "unattributed", "local"]
@@ -23,16 +35,28 @@ struct UsageExportPrivacy {
 
     init(accounts: [[String: Any]], accountId: String = "") {
         let keys = ["id", "email", "name", "label", "accountId", "accountEmail", "accountName", "displayName", "nickname", "account_id", "account_email", "account_name"]
-        let tokens = Set([accountId] + accounts.flatMap { account in keys.compactMap { account[$0] as? String } })
+        let tokens: [String] = Set([accountId] + accounts.flatMap { account in keys.compactMap { account[$0] as? String } })
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !Self.sentinels.contains($0.lowercased()) }
+            .filter { token in
+                guard !Self.sentinels.contains(token.lowercased()) else { return false }
+                let ascii = token.unicodeScalars.allSatisfy { $0.isASCII }
+                return ascii ? token.count >= 3 : token.count >= 2
+            }
             .sorted { $0.count > $1.count }
-            .map(NSRegularExpression.escapedPattern(for:))
-        pattern = (["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"] + tokens).joined(separator: "|")
+            .map { token in
+                let escaped = NSRegularExpression.escapedPattern(for: token)
+                let asciiId = token.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil
+                return asciiId ? "(?<![A-Za-z0-9_-])\(escaped)(?![A-Za-z0-9_-])" : escaped
+            }
+        pattern = ([Self.emailPattern] + tokens).joined(separator: "|")
     }
 
     func text(_ raw: String) -> String {
         raw.replacingOccurrences(of: pattern, with: Self.replacement, options: [.regularExpression, .caseInsensitive])
+    }
+
+    private func emailOnly(_ raw: String) -> String {
+        raw.replacingOccurrences(of: Self.emailPattern, with: Self.replacement, options: [.regularExpression, .caseInsensitive])
     }
 
     func account(_ raw: String) -> String {
@@ -41,13 +65,15 @@ struct UsageExportPrivacy {
 
     func record(_ raw: [String: Any]) -> [String: Any] {
         var safe: [String: Any] = [:]
-        let hasAccount = raw.keys.contains { Self.identityKeys.contains($0) }
+        let isAccountObject = raw.keys.contains { Self.accountObjectMarkers.contains($0) }
         for (key, value) in raw {
             if let string = value as? String,
-               Self.identityKeys.contains(key) || (hasAccount && (key == "name" || key == "nickname")) {
+               Self.identityKeys.contains(key) || (isAccountObject && Self.accountExtraKeys.contains(key)) {
                 safe[key] = account(string)
             } else if key == "query", let string = value as? String {
                 safe[key] = string.isEmpty ? string : Self.replacement
+            } else if let string = value as? String, Self.technicalFields.contains(key) {
+                safe[key] = emailOnly(string)
             } else {
                 safe[key] = redact(value)
             }

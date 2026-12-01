@@ -2234,7 +2234,7 @@ test('Windows aborts a pending commit and rejects missing first/subsequent snaps
     assert.equal(out.count, 1);
     const row = JSON.parse(text).rows[0];
     assert.equal(row.account_email, masked ? '•••' : email);
-    assert.equal(row.nested.ownerEmail, masked ? 'masked' : email);
+    assert.equal(row.nested.ownerEmail, masked ? '•••' : email);
     assert.equal(row.total_tokens, 1);
   }
   assert.match(await readFile(new URL('../windows/app/src/sheets/UsageLogModal.tsx', import.meta.url), 'utf8'),

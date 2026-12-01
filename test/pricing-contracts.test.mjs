@@ -17,7 +17,9 @@ const fixture=async fn=>{const dir=await mkdtemp(join(tmpdir(),'gb-opt-'));try{r
 test('活跃数据库按 WAL 变更排序，未知模型变体不套用价格，优惠价过期可识别',()=>fixture(async dir=>{
  const conv=join(dir,'antigravity','conversations');await mkdir(conv,{recursive:true});const older=join(conv,'old.db'),newer=join(conv,'new.db');await writeFile(older,'');await writeFile(newer,'');await utimes(older,1,1);await utimes(newer,2000,2000);await writeFile(older+'-wal','wal');const usage=new UsageStatsManager({stateDir:dir,geminiDir:dir});assert.equal((await usage.discoverDatabaseFiles(1))[0],older);
  for(const name of ['my-gpt-4o-unsupported','gemini-2.5-pro-expensive-custom','gemini-3.8-flash-lite','gemini-3.8-flash-exp']) assert.equal(matchPricingKeys(name),name);
- assert.equal(matchPricingKeys('gemini-2.5-flash-high'),'gemini-2.5-flash');assert.equal(priceStatus(DEFAULT_API_PRICES['gemini-3.8-flash'],Date.parse('2027-01-01')),'expired');
+ assert.equal(matchPricingKeys('gemini-2.5-flash-high'),'gemini-2.5-flash');
+ assert.equal(priceStatus(DEFAULT_API_PRICES['gemini-3.8-flash'],Date.parse('2027-01-01')),'confirmed');
+ assert.equal(priceStatus({model:'promo-only',input:1,output:5,cached:0.1,provenance:{validUntil:'2026-12-31T23:59:59Z',verification:'confirmed'}},Date.parse('2027-01-01')),'expired');
 }));
 });
 

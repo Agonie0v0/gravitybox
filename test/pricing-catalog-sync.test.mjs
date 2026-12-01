@@ -72,11 +72,9 @@ async function startBackend(directory, appPath) {
 
 test('资产与别名映射：ACTIVE_MODEL_KEYS / FEED_MODEL_KEYS 结构不变式，新增 orchestrator-neon/argon 与 M681 别名及内部模型过滤', () => {
   const BASELINE_ACTIVE_MODELS = [
-    'gemini-4-carbon',
-    'gemini-4-argon',
     'gemini-4-neon',
+    'gemini-4-carbon',
     'gemini-4-hydrogen',
-    'gemini-3.8-flash',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
   ];
@@ -136,10 +134,8 @@ test('资产与别名映射：ACTIVE_MODEL_KEYS / FEED_MODEL_KEYS 结构不变�
 test('Live ULTRA：活跃模型与已下架模型随目录不变式归类 + orchestrator 别名归并，严禁泄露内部实验键', () => {
   const baselineCovered = new Set([
     'gemini-4-carbon',
-    'gemini-4-argon',
     'gemini-4-neon',
     'gemini-4-hydrogen',
-    'gemini-3.8-flash',
     'claude-opus-5-5',
     'claude-sonnet-5-5',
   ]);
@@ -155,14 +151,12 @@ test('Live ULTRA：活跃模型与已下架模型随目录不变式归类 + orch
       tier: 'Google AI Ultra',
       models: [
         { model_id: 'gemini-4-carbon', display_name: 'Gemini 4 Carbon', disabled: false, quota_source: 'live' },
-        { model_id: 'gemini-4-argon', display_name: 'Gemini 4 Argon', disabled: false, quota_source: 'live' },
         { model_id: 'gemini-4-neon-high', display_name: 'Gemini 4 Neon', disabled: false, quota_source: 'live' },
         { model_id: 'gemini-4-neon-xhigh', display_name: 'Gemini 4 Neon', disabled: false, quota_source: 'live' },
         { model_id: 'gemini-pro-orchestrator-neon', display_name: 'Orchestrator (Neon)', disabled: false, quota_source: 'live' },
         { model_id: 'gemini-pro-orchestrator-argon', display_name: 'Orchestrator (Argon)', disabled: false, quota_source: 'live' },
         { model_id: 'MODEL_PLACEHOLDER_M681', display_name: 'Orchestrator Placeholder', disabled: false, quota_source: 'live' },
         { model_id: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen', disabled: false, quota_source: 'live' },
-        { model_id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash', disabled: false, quota_source: 'live' },
         { model_id: 'claude-opus-5-5-thinking', display_name: 'Claude Opus 5.5', disabled: false, quota_source: 'live' },
         { model_id: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5', disabled: false, quota_source: 'live' },
         { model_id: 'gpt-oss-120b', display_name: 'GPT-OSS 120B', disabled: false, quota_source: 'live' },
@@ -187,6 +181,9 @@ test('Live ULTRA：活跃模型与已下架模型随目录不变式归类 + orch
     assert.equal(snap.modelCatalogState[activeKey]?.availability, 'available');
     assert.equal(snap.modelCatalogState[activeKey]?.activeTier, 'ULTRA');
   }
+  assert.equal(snap.prices['gemini-4-argon'], undefined, '消费级无独立 gemini-4-argon 时，孤立 Orchestrator (Argon) 应退入 retiredPrices');
+  assert.ok(snap.retiredPrices['gemini-4-argon']);
+  assert.equal(snap.modelCatalogState['gemini-4-argon']?.availability, 'retired');
   assert.equal(snap.modelCatalogState['gemini-4-argon']?.displayName, 'Gemini 4 Argon');
   assert.equal(snap.modelCatalogState['gemini-4-neon']?.displayName, 'Gemini 4 Neon');
 
@@ -221,8 +218,8 @@ test('PRO 套餐：gemini-4-carbon-disabled 归类为 tier_locked；account_clou
   assert.equal(livePro.modelCatalogState['gemini-4-carbon']?.availability, 'tier_locked');
   assert.equal(livePro.modelCatalogState['gemini-4-carbon']?.activeTier, 'PRO');
   assert.equal(livePro.modelCatalogState['gemini-4-carbon']?.hostOrder, ACTIVE_MODEL_KEYS.indexOf('gemini-4-carbon'));
-  assert.equal(livePro.modelCatalogState['gemini-4-argon']?.availability, 'available');
-  assert.equal(livePro.modelCatalogState['gemini-4-argon']?.hostOrder, ACTIVE_MODEL_KEYS.indexOf('gemini-4-argon'));
+  assert.equal(livePro.modelCatalogState['gemini-4-hydrogen']?.availability, 'available');
+  assert.equal(livePro.modelCatalogState['gemini-4-hydrogen']?.hostOrder, ACTIVE_MODEL_KEYS.indexOf('gemini-4-hydrogen'));
   assert.equal(livePro.modelCatalogState['gemini-4-neon']?.availability, 'available');
   assert.equal(livePro.modelCatalogState['gemini-4-neon']?.hostOrder, ACTIVE_MODEL_KEYS.indexOf('gemini-4-neon'));
 
@@ -241,7 +238,7 @@ test('PRO 套餐：gemini-4-carbon-disabled 归类为 tier_locked；account_clou
   assert.equal(cloudPro.modelCatalogState['gemini-4-carbon']?.availability, 'tier_locked');
   assert.equal(cloudPro.modelCatalogState['gemini-4-carbon']?.activeTier, 'PRO');
   assert.equal(cloudPro.modelCatalogState['gemini-4-carbon']?.hostOrder, undefined);
-  assert.equal(cloudPro.modelCatalogState['gemini-4-argon']?.availability, 'available');
+  assert.equal(cloudPro.modelCatalogState['gemini-4-hydrogen']?.availability, 'available');
   assert.equal(cloudPro.modelCatalogState['gemini-4-neon']?.availability, 'available');
 });
 
@@ -512,6 +509,7 @@ test('live-ide-models.json 脱敏持久化、appVersion 失效判定与 main.js 
     is_forbidden: false,
     model_forwarding_rules: {},
     models: [
+      { name: 'gemini-4-hydrogen', model_id: 'gemini-4-hydrogen', percentage: 100, reset_time: '', disabled: false, quota_source: 'cloud' },
       { name: 'gemini-3.8-flash', model_id: 'gemini-3.8-flash', percentage: 100, reset_time: '', disabled: false, quota_source: 'cloud' },
       { name: 'claude-opus-4-6', model_id: 'claude-opus-4-6', percentage: 100, reset_time: '', disabled: false, quota_source: 'cloud' },
       { name: 'claude-sonnet-4-6', model_id: 'claude-sonnet-4-6', percentage: 100, reset_time: '', disabled: false, quota_source: 'cloud' },
@@ -875,9 +873,9 @@ test('远端完整目录热更新：全权接管公开 feedModels/aliases/active
 
   // 2) 远端全权接管快照：新增 gemini-5-omega、新增别名 M999、移除旧别名 M681、下线公开 gpt-4o-mini
   const feedV2 = {
-    version: '2026-11-20',
+    version: '2099-01-20',
     schema: 1,
-    updatedAt: '2026-11-20T06:00:00Z',
+    updatedAt: '2099-01-20T06:00:00Z',
     aliases: {
       'MODEL_PLACEHOLDER_M999': 'gemini-5-omega',
     },
@@ -935,11 +933,11 @@ test('远端完整目录热更新：全权接管公开 feedModels/aliases/active
       remotePricingCachePath: remoteCachePath,
       pricingSyncStatePath: syncStatePath,
       state,
-      now: Date.parse('2026-11-20T06:10:00Z'),
+      now: Date.parse('2099-01-20T06:10:00Z'),
     });
     assert.equal(sync1.synced, true);
     assert.equal(sync1.unchanged, false);
-    assert.equal(sync1.version, '2026-11-20');
+    assert.equal(sync1.version, '2099-01-20');
     assert.equal(state.lastSyncedEtag, '"etag-v2"');
 
     // 验证远端全权接管
@@ -1005,10 +1003,10 @@ test('P2-C: 远端移出旧公开模型时 UI 公开表同步剔除，但历史�
     join(dir, 'remote_pricing.json'),
     JSON.stringify({
       version: 1,
-      syncedAt: '2026-11-20T00:00:00Z',
+      syncedAt: '2099-01-20T00:00:00Z',
       sourceUrl: 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json',
-      feedVersion: '2026-11-20',
-      feedUpdatedAt: '2026-11-20T00:00:00Z',
+      feedVersion: '2099-01-20',
+      feedUpdatedAt: '2099-01-20T00:00:00Z',
       activeModels: ['gemini-4-carbon'],
       feedModels: ['gemini-4-carbon'],
       models: {
@@ -1088,10 +1086,10 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
   // 预先写入一份较新的 remote_pricing.json，验证冷启动即完成模型元数据预热
   await writeFile(join(dir, 'remote_pricing.json'), JSON.stringify({
     version: 1,
-    syncedAt: '2026-11-20T00:00:00Z',
+    syncedAt: '2099-01-20T00:00:00Z',
     sourceUrl: 'http://127.0.0.1:1/feed.json',
-    feedVersion: '2026-11-20',
-    feedUpdatedAt: '2026-11-20T00:00:00Z',
+    feedVersion: '2099-01-20',
+    feedUpdatedAt: '2099-01-20T00:00:00Z',
     aliases: { 'MODEL_PLACEHOLDER_M888': 'gemini-5-aurora' },
     activeModels: ['gemini-4-carbon', 'gemini-5-aurora'],
     feedModels: ['gemini-4-carbon', 'gemini-5-aurora'],
@@ -1106,9 +1104,9 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
   }));
 
   const updatedFeed = {
-    version: '2026-11-21',
+    version: '2099-01-21',
     schema: 1,
-    updatedAt: '2026-11-21T00:00:00Z',
+    updatedAt: '2099-01-21T00:00:00Z',
     aliases: { 'MODEL_PLACEHOLDER_M888': 'gemini-5-aurora' },
     activeModels: ['gemini-4-carbon', 'gemini-5-aurora'],
     feedModels: ['gemini-4-carbon', 'gemini-5-aurora'],
@@ -1134,7 +1132,7 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
   try {
     const status1 = await rpc(dir, { command: 'status', includeTasks: false });
     assert.equal(status1.ok, true);
-    assert.match(status1.status.pricingRevision, /^2026-11-20\|/);
+    assert.match(status1.status.pricingRevision, /^2099-01-20\|/);
     assert.equal(requestCount, 0, '默认关闭自动同步时不得静默发起外部请求');
 
     const syncRes = await rpc(dir, { command: 'pricing_sync_check', feedUrl: `http://127.0.0.1:${port}/feed.json` });
@@ -1145,7 +1143,7 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
 
     const status2 = await rpc(dir, { command: 'status', includeTasks: false });
     assert.equal(status2.ok, true);
-    assert.match(status2.status.pricingRevision, /^2026-11-21\|/);
+    assert.match(status2.status.pricingRevision, /^2099-01-21\|/);
     assert.notEqual(status2.status.pricingRevision, status1.status.pricingRevision);
 
     // 再次拉取相同内容（SHA-256 一致）时 pricingRevision 保持稳定不抖动
@@ -1336,8 +1334,8 @@ test('P1-11 & P1-15: 损坏远端价格缓存自动跳过 ETag/SHA-256 自愈重
   });
 
   const feedBody = JSON.stringify({
-    version: '2026-11-22',
-    updatedAt: '2026-11-22T12:00:00Z',
+    version: '2099-01-22',
+    updatedAt: '2099-01-22T12:00:00Z',
     prices: {
       'gemini-4-carbon': { model: 'gemini-4-carbon', input: 2.0, output: 10.0, cached: 0.2 },
     },
@@ -1539,4 +1537,204 @@ test('P0-06 & P1-14: gpt-oss-120b 新事件保持未定价且旧锁价保留原�
   const tierCost = calculateEstimatedUsd(200_001, 100_000, 0, DEFAULT_API_PRICES['gemini-2.5-pro']);
   // 200001 * 2.5/1M + 100K * 15/1M = 0.5000025 + 1.5 = 2.0000025
   assert.ok(Math.abs(tierCost - 2.0000025) < 1e-9, `200001 token 应触发 >200K 阶梯费率，实际 ${tierCost}`);
+});
+
+test('已下架模型孤立 Orchestrator 包装过滤、Enterprise 独立条目保留与陈旧备用账号池隔离', () => {
+  const nowSec = Math.floor(Date.parse('2026-12-01T07:00:00Z') / 1000);
+
+  // 1) 消费级 ULTRA：live 仅残留 Orchestrator (Argon)，备用 PRO(17h前)与 Starter(4天前)含已下架 3.8 Flash 与 gpt-oss-120b
+  const consumerSnap = resolvePricingCatalogSnapshot({
+    rawPricingTable: DEFAULT_API_PRICES,
+    timestampSeconds: nowSec,
+    live: {
+      tier: 'ULTRA',
+      models: [
+        ...ACTIVE_MODEL_KEYS.map((id) => ({ model_id: id, disabled: false, quota_source: 'live' })),
+        { model_id: 'gemini-pro-orchestrator-neon', display_name: 'Orchestrator (Neon)', disabled: false, quota_source: 'live' },
+        { model_id: 'gemini-pro-orchestrator-argon', display_name: 'Orchestrator (Argon)', disabled: false, quota_source: 'live' },
+      ],
+    },
+    poolAccounts: [
+      {
+        source: 'live',
+        tier: 'PRO',
+        lastUpdated: nowSec - 17 * 3600,
+        models: [
+          ...ACTIVE_MODEL_KEYS.map((id) => ({ model_id: id, disabled: false, quota_source: 'live' })),
+          { model_id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash (High)', disabled: false, quota_source: 'live' },
+          { model_id: 'gemini-4-argon-high', display_name: 'Gemini 4 Argon (High)', disabled: false, quota_source: 'live' },
+          { model_id: 'gpt-oss-120b-medium', display_name: 'GPT-OSS 120B (Medium)', disabled: false, quota_source: 'live' },
+        ],
+      },
+      {
+        source: 'cloud',
+        tier: 'Antigravity Starter Quota',
+        lastUpdated: nowSec - 4 * 86400,
+        models: [
+          { name: 'gemini-3.8-flash-low', display_name: 'Gemini 3.8 Flash (Low)', disabled: false, quota_source: 'cloud' },
+          { name: 'claude-opus-4-6-thinking', display_name: 'Claude Opus 4.6 (Thinking)', disabled: false, quota_source: 'cloud' },
+          { name: 'gpt-oss-120b-medium', display_name: 'GPT-OSS 120B (Medium)', disabled: false, quota_source: 'cloud' },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(Object.keys(consumerSnap.prices).sort(), [...ACTIVE_MODEL_KEYS].sort());
+  assert.deepEqual(consumerSnap.unpricedLiveModels, []);
+  assert.equal(consumerSnap.prices['gemini-4-argon'], undefined);
+  assert.equal(consumerSnap.prices['gemini-3.8-flash'], undefined);
+  assert.ok(consumerSnap.retiredPrices['gemini-4-argon']);
+  assert.ok(consumerSnap.retiredPrices['gemini-3.8-flash']);
+
+  // 2) 新鲜备用 account_live（1h 前）含活跃 Gemini 时，同族已下架 3.8 Flash / Argon 不得泄漏进 other_tier_only；
+  //    但缺少活跃 Claude 的新鲜 FREE 账号仍可补充 claude-opus-4-6
+  const freshPoolSnap = resolvePricingCatalogSnapshot({
+    rawPricingTable: DEFAULT_API_PRICES,
+    timestampSeconds: nowSec,
+    live: {
+      tier: 'ULTRA',
+      models: ACTIVE_MODEL_KEYS.map((id) => ({ model_id: id, disabled: false, quota_source: 'live' })),
+    },
+    poolAccounts: [
+      {
+        source: 'live',
+        tier: 'PRO',
+        lastUpdated: nowSec - 3600,
+        models: [
+          { model_id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', disabled: false, quota_source: 'live' },
+          { model_id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash (High)', disabled: false, quota_source: 'live' },
+          { model_id: 'gemini-4-argon-high', display_name: 'Gemini 4 Argon (High)', disabled: false, quota_source: 'live' },
+        ],
+      },
+      {
+        source: 'live',
+        tier: 'FREE',
+        lastUpdated: nowSec - 1800,
+        models: [
+          { model_id: 'gemini-4-hydrogen-high', display_name: 'Gemini 4 Hydrogen (High)', disabled: false, quota_source: 'live' },
+          { model_id: 'claude-opus-4-6-thinking', display_name: 'Claude Opus 4.6 (Thinking)', disabled: false, quota_source: 'live' },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(freshPoolSnap.prices['gemini-3.8-flash'], undefined);
+  assert.equal(freshPoolSnap.prices['gemini-4-argon'], undefined);
+  assert.ok(freshPoolSnap.retiredPrices['gemini-3.8-flash']);
+  assert.ok(freshPoolSnap.retiredPrices['gemini-4-argon']);
+  assert.equal(freshPoolSnap.modelCatalogState['claude-opus-4-6']?.availability, 'other_tier_only');
+
+  // 3) Enterprise 当前账号存在独立 gemini-4-argon / gemini-3.8-flash 条目时正常保留在 prices
+  const enterpriseSnap = resolvePricingCatalogSnapshot({
+    rawPricingTable: DEFAULT_API_PRICES,
+    timestampSeconds: nowSec,
+    live: {
+      tier: 'ENTERPRISE',
+      models: [
+        ...ACTIVE_MODEL_KEYS.map((id) => ({ model_id: id, disabled: false, quota_source: 'live' })),
+        { model_id: 'gemini-4-argon-high', display_name: 'Gemini 4 Argon (High)', disabled: false, quota_source: 'live' },
+        { model_id: 'gemini-3.8-flash-high', display_name: 'Gemini 3.8 Flash (High)', disabled: false, quota_source: 'live' },
+      ],
+    },
+  });
+  assert.equal(enterpriseSnap.modelCatalogState['gemini-4-argon']?.availability, 'available');
+  assert.equal(enterpriseSnap.modelCatalogState['gemini-3.8-flash']?.availability, 'available');
+});
+
+test('2026-12-01 审计批次2：跨UTC边界窗口指纹、时序对象priceStatus/calculateEstimatedUsd、平铺覆盖不继承过期validUntil、无baseProv保留区间日期与零价自定义自愈', async (t) => {
+  const {
+    computeActivePricingWindowSignature,
+    mergePricingEntries,
+    priceStatus,
+    resolvePricingForTimestamp,
+    calculateEstimatedUsd,
+  } = await import('../dist/pricing.js');
+  const { saveCustomPricingCache } = await import('../dist/usage-pricing.js');
+  const { revalueLedger } = await import('../dist/usage-revalue.js');
+
+  // 1) 跨 2026-12-01T00:00:00Z 边界时窗口指纹立即变化，触发 pricingRevision 与摘要缓存失效
+  const sigBefore = computeActivePricingWindowSignature(DEFAULT_API_PRICES, Date.parse('2026-11-30T23:59:58Z') / 1000);
+  const sigAfter = computeActivePricingWindowSignature(DEFAULT_API_PRICES, Date.parse('2026-12-01T00:00:01Z') / 1000);
+  assert.notEqual(sigBefore, sigAfter);
+
+  // 2) priceStatus 与 calculateEstimatedUsd 对含 intervals 的 ApiPricing 对象自动按当前区间解析
+  const dec1Ms = Date.parse('2026-12-01T07:00:00Z');
+  assert.equal(priceStatus(DEFAULT_API_PRICES['gemini-4-carbon'], dec1Ms), 'confirmed');
+  assert.equal(calculateEstimatedUsd(1_000_000, 0, 0, DEFAULT_API_PRICES['gemini-4-carbon']), 4);
+
+  // 3) mergePricingEntries 用平铺自定义单价覆盖内置时序模型时，不得继承内置过期的 validUntil
+  const merged = { 'gemini-4-carbon': DEFAULT_API_PRICES['gemini-4-carbon'] };
+  const warnings = [];
+  mergePricingEntries(
+    merged,
+    { 'gemini-4-carbon': { model: 'gemini-4-carbon', input: 3.5, output: 17.5, cached: 0.175, provenance: { verification: 'user' } } },
+    'custom:',
+    warnings
+  );
+  assert.equal(warnings.length, 0);
+  assert.equal(priceStatus(merged['gemini-4-carbon'], dec1Ms), 'user');
+  assert.equal(merged['gemini-4-carbon'].provenance?.validUntil, undefined);
+
+  // 4) 无 baseProv 的纯数组区间仍保留区间级 validFrom/validUntil 到 provenance
+  const arrayResolved = resolvePricingForTimestamp(
+    [{ model: 'custom-promo', validFrom: '2026-11-01T00:00:00Z', validUntil: '2026-11-30T23:59:59Z', input: 1, output: 5, cached: 0.1, provenance: { verification: 'confirmed' } }],
+    Date.parse('2026-11-15T00:00:00Z') / 1000
+  );
+  assert.equal(arrayResolved?.provenance?.validFrom, '2026-11-01T00:00:00Z');
+  assert.equal(arrayResolved?.provenance?.validUntil, '2026-11-30T23:59:59Z');
+
+  // 5) saveCustomPricingCache 为未标注 verification 的自定义 $0 免费模型补写 verification: 'user'
+  const dir = await mkdtemp(join(tmpdir(), 'gb-audit-b2-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const customPath = join(dir, 'api_pricing.json');
+  await saveCustomPricingCache(customPath, {
+    'free-custom-model': { model: 'free-custom-model', input: 0, output: 0, cached: 0 },
+  });
+  const savedCustom = JSON.parse(await readFile(customPath, 'utf8'));
+  assert.equal(savedCustom['free-custom-model'].provenance?.verification, 'user');
+
+  // 6) revalueLedger 预览在 cacheWrite: 0 补齐场景下（usd 不变但 unit_price 变更）正确统计 changedCount=1
+  const ledgerDbPath = join(dir, 'usage-ledger-v2.sqlite');
+  const db = new DatabaseSync(ledgerDbPath);
+  try {
+    db.exec(`
+      CREATE TABLE events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL, observed_at REAL NOT NULL DEFAULT 0);
+      CREATE TABLE event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_key TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL);
+      CREATE TABLE rate_locks(event_key TEXT PRIMARY KEY, unit_price TEXT NOT NULL, usd REAL NOT NULL);
+      CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY, event_key TEXT NOT NULL, created_seq INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE rate_changes(version INTEGER PRIMARY KEY, min_event_seq INTEGER NOT NULL);
+      CREATE TABLE ledger_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `);
+    const nov25 = Math.floor(Date.parse('2026-11-25T12:00:00Z') / 1000);
+    const evKey = 'a'.repeat(64);
+    const payload = JSON.stringify({
+      event_key: evKey,
+      source_id: 'src-1',
+      model: 'gemini-4-neon',
+      input_tokens: 15_000,
+      output_tokens: 0,
+      cached_tokens: 0,
+      cache_write_tokens: 10_000,
+      total_tokens: 25_000,
+      timestamp_seconds: nov25,
+    });
+    db.prepare('INSERT INTO events VALUES(?,?,?,?,?,?)').run(evKey, nov25, null, 'gemini-4-neon', payload, nov25);
+    db.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)').run(evKey, nov25, payload);
+    // 旧锁缺少 cacheWrite 字段，但 usd 恰好也是 0.045
+    db.prepare('INSERT INTO rate_locks VALUES(?,?,?)').run(evKey, JSON.stringify({ model: 'gemini-4-neon', input: 3, output: 15, cached: 0.15 }), 0.045);
+    db.prepare('INSERT INTO rate_changes VALUES(1,1)').run();
+    const preview = revalueLedger(db, ledgerDbPath, {
+      action: 'preview',
+      mode: 'unpriced_only',
+      prices: DEFAULT_API_PRICES,
+      accounts: [],
+      now: Math.floor(Date.parse('2026-12-01T12:00:00Z') / 1000),
+    });
+    assert.equal(preview.before, 0);
+    assert.equal(preview.after, 0.045);
+    assert.equal(preview.changedCount, 1);
+    assert.equal(preview.samples.length, 1);
+  } finally {
+    db.close();
+  }
 });

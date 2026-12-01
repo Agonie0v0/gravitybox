@@ -655,5 +655,37 @@ export async function saveCustomPricingCache(
   pricingCachePath: string,
   table: Record<string, ApiPricing | ApiPricingInterval[]>
 ): Promise<void> {
-  await atomicJson(pricingCachePath, validateRawPrices(table));
+  const validated = validateRawPrices(table);
+  const stamped: Record<string, ApiPricingEntry> = Object.create(null);
+  for (const [key, entry] of Object.entries(validated)) {
+    if (Array.isArray(entry)) {
+      stamped[key] = entry.map((iv) => ({
+        ...iv,
+        provenance: {
+          ...(iv.provenance ?? {}),
+          verification: iv.provenance?.verification ?? 'user',
+        },
+      }));
+    } else {
+      stamped[key] = {
+        ...entry,
+        provenance: {
+          ...(entry.provenance ?? {}),
+          verification: entry.provenance?.verification ?? 'user',
+        },
+        ...(Array.isArray(entry.intervals)
+          ? {
+              intervals: entry.intervals.map((iv) => ({
+                ...iv,
+                provenance: {
+                  ...(iv.provenance ?? {}),
+                  verification: iv.provenance?.verification ?? 'user',
+                },
+              })),
+            }
+          : {}),
+      };
+    }
+  }
+  await atomicJson(pricingCachePath, stamped);
 }

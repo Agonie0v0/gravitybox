@@ -30,7 +30,7 @@ import {
 } from './model-catalog.js';
 import {
     calculateEstimatedUsd,
-    matchPricingKeys,
+    lookupPricingEntry,
     PRICING_METADATA,
     resolveContextTierPricing,
     resolvePricingForTimestamp,
@@ -1288,7 +1288,6 @@ function runRequest(payload: {
         let receiptsWritten = 0;
         let localSourceReceiptsWritten = 0;
         let changedRateMinSeq = Number.POSITIVE_INFINITY;
-        const extraPriceKeys = billingPrices ? Object.keys(billingPrices) : [];
 
         const applyRateLockForEvent = (finalKey: string, finalEvent: LedgerEvent) => {
             if (!billingPrices || finalEvent.timestamp_seconds <= 0 || isSyntheticRecoveredDb(finalEvent.db_file)) return;
@@ -1316,13 +1315,18 @@ function runRequest(payload: {
             );
             const canReuseLocked = Boolean(locked && !zeroSentinel && !lockedMissingCw);
             if (canReuseLocked && locked) {
-                const nextUsd = calculateEstimatedUsd(
-                    finalEvent.input_tokens,
-                    finalEvent.output_tokens,
-                    finalEvent.cached_tokens,
-                    locked,
-                    cw
-                );
+                const preservedUsd = !finalEvent.source_id && rawLock?.usd !== undefined && rawLock?.usd !== null
+                    ? Number(rawLock.usd)
+                    : null;
+                const nextUsd = preservedUsd !== null && Number.isFinite(preservedUsd)
+                    ? preservedUsd
+                    : calculateEstimatedUsd(
+                        finalEvent.input_tokens,
+                        finalEvent.output_tokens,
+                        finalEvent.cached_tokens,
+                        locked,
+                        cw
+                    );
                 if (!rawLock || Number(rawLock.usd) !== nextUsd) {
                     saveRateLock.run(finalKey, lockPriceJson!, nextUsd);
                     locksWritten++;
@@ -1334,8 +1338,7 @@ function runRequest(payload: {
                 return;
             }
             const normalizedModel = resolveDatabaseModelFullName(finalEvent.model, null);
-            const matchedKey = matchPricingKeys(normalizedModel, extraPriceKeys);
-            const priceEntry = billingPrices[normalizedModel] ?? billingPrices[matchedKey];
+            const priceEntry = lookupPricingEntry(billingPrices, normalizedModel)?.entry;
             const resolvedPrice = resolvePricingForTimestamp(priceEntry, finalEvent.timestamp_seconds, normalizedModel);
             const effectivePrice = resolvedPrice
                 ? resolveContextTierPricing(resolvedPrice, finalEvent.input_tokens + finalEvent.cached_tokens + cw)

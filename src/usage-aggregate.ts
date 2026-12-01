@@ -25,7 +25,7 @@ import {
     type ThinkingEffortLevel,
 } from './model-identity.js';
 import { computeEventOutputTps, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
-import { DEFAULT_API_PRICES, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
+import { DEFAULT_API_PRICES, computeActivePricingWindowSignature, lookupPricingEntry, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
 import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
 
@@ -1202,7 +1202,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         }
         const key = event.model;
         if (!priceEntries.has(key))
-            priceEntries.set(key, options.prices[key] ?? options.prices[matchPricingKeys(key, extraPriceKeys)]);
+            priceEntries.set(key, lookupPricingEntry(options.prices, key)?.entry);
         const zeroSentinel = isUnpricedZeroSentinel(locked);
         const cw = event.cache_write_tokens ?? 0;
         const lockedMissingCw = Boolean(
@@ -1216,7 +1216,12 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         const canReuseLocked = Boolean(locked && !zeroSentinel && !lockedMissingCw);
         const price = canReuseLocked ? locked : resolvePricingForTimestamp(priceEntries.get(key), event.timestamp_seconds, key);
         const effectivePrice = price ? resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw) : null;
-        if (!price || !effectivePrice || (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))) {
+        if (
+            !price ||
+            (!canReuseLocked && isUnpricedZeroSentinel(price)) ||
+            !effectivePrice ||
+            (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))
+        ) {
             return null;
         }
         const cost = canReuseLocked && !event.source_id && existingUsd !== null && existingUsd !== undefined
@@ -1233,10 +1238,9 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 rowItem.hasRawLock = true;
                 rowItem.lockedPrice = compactPrice as ApiPricing;
                 rowItem.lockedUsd = cost;
-                if (!hasRawLock || zeroSentinel || lockedMissingCw)
-                    changedRateMinSeq = Math.min(changedRateMinSeq, Number(firstSequence!.get(event.event_key)?.seq ?? 0));
+                changedRateMinSeq = Math.min(changedRateMinSeq, Number(firstSequence!.get(event.event_key)?.seq ?? 0));
             }
-            if (!hasRawLock || zeroSentinel || lockedMissingCw) healedUnpricedCount++;
+            if (!canReuseLocked) healedUnpricedCount++;
         }
         return cost;
     };
@@ -1328,7 +1332,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             const isPriced = model.unpriced_tokens === 0;
             const isPartial = model.unpriced_tokens > 0 && model.unpriced_tokens < model.total_tokens;
             const matchedPricingKey = matchPricingKeys(model.model, extraPriceKeys);
-            const entry = options.prices[model.model] ?? options.prices[matchedPricingKey];
+            const entry = lookupPricingEntry(options.prices, model.model)?.entry;
             const price = resolvePricingForTimestamp(entry, now, model.model);
             const speed = speedTracker.summary();
             return {
@@ -1438,12 +1442,14 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         }
     }
 
+    const pricingWindowSig = computeActivePricingWindowSignature(options.prices, now);
     const baseSummaryKey = indexedCache && !dryRunLocks
         ? JSON.stringify([
             selectedAccountId,
             selectedEnvId,
             todayDateStr,
             tzOffset,
+            pricingWindowSig,
             options.prices,
             liveFileSet ? [...liveFileSet].sort() : null,
             options.accounts,
@@ -1934,7 +1940,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                 indexedCache.baseSummaryCache.clear();
             }
         }
-        if (!dryRunLocks && selectedAccountId === 'all' && selectedEnvId === 'all' && (!liveFileSet || liveFileSet.size === 0)) {
+        if (!dryRunLocks && selectedAccountId === 'all' && selectedEnvId === 'all') {
             try {
                 db.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('rates_reconciled_rev',?)").run(`${revision}:${rateRevision}`);
             } catch {

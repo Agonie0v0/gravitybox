@@ -43,18 +43,19 @@
   "prices": {
     "gemini-4-carbon": {
       "model": "gemini-4-carbon",
-      "input": 2,
-      "output": 10,
-      "cached": 0.1,
+      "input": 4,
+      "output": 20,
+      "cached": 0.2,
       "provenance": {
         "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
         "platform": "Google Cloud 标准 Global API",
-        "conditions": "Google Cloud 官方推广期标准 Global API 文本基准（优惠截至2026-11-30）",
+        "conditions": "Google Cloud 官方 Carbon 标准定价（2026-12-01生效）",
         "checkedAt": "2026-11-13",
-        "validUntil": "2026-11-30T23:59:59Z",
+        "validFrom": "2026-12-01T00:00:00Z",
+        "validUntil": null,
         "verification": "confirmed",
         "platformEn": "Google Cloud Standard Global API",
-        "conditionsEn": "Google Cloud official promotional Global API text benchmark (promotional through 2026-11-30)"
+        "conditionsEn": "Google Cloud official Carbon standard pricing (effective 2026-12-01)"
       },
       "intervals": [
         {
@@ -97,15 +98,16 @@
     },
     "gemini-4-carbon-trial": {
       "model": "gemini-4-carbon-trial",
-      "input": 2,
-      "output": 10,
-      "cached": 0.1,
+      "input": 4,
+      "output": 20,
+      "cached": 0.2,
       "provenance": {
         "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
         "platform": "Google Cloud 标准 Global API",
         "conditions": "参考 Gemini 4 Carbon 标准 Global API 文本基准估算",
         "checkedAt": "2026-11-02",
-        "validUntil": "2026-11-30T23:59:59Z",
+        "validFrom": "2026-12-01T00:00:00Z",
+        "validUntil": null,
         "verification": "historical",
         "platformEn": "Google Cloud Standard Global API",
         "conditionsEn": "Estimated from Gemini 4 Carbon standard Global API text benchmark"
@@ -195,7 +197,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "基础 Gemini 3.8 Flash 标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-02",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Base Gemini 3.8 Flash standard list pricing (effective 2027-01-01)"
           }
@@ -301,7 +303,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-12",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -354,7 +356,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-02",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -407,7 +409,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-02",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -513,7 +515,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-02",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -566,7 +568,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-02",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -674,7 +676,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-19",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -728,7 +730,7 @@
             "platform": "Google Cloud 标准 Global API",
             "conditions": "标准全量定价（2027-01-01生效）",
             "checkedAt": "2026-11-19",
-            "verification": "confirmed",
+            "verification": "historical",
             "platformEn": "Google Cloud Standard Global API",
             "conditionsEn": "Standard list pricing (effective 2027-01-01)"
           }
@@ -1075,18 +1077,19 @@
     },
     "gemini-4-argon": {
       "model": "gemini-4-argon",
-      "input": 2,
-      "output": 10,
-      "cached": 0.1,
+      "input": 4,
+      "output": 20,
+      "cached": 0.2,
       "provenance": {
         "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
         "platform": "Google Cloud 标准 Global API",
-        "conditions": "Google Cloud 官方推广期标准 Global API 文本基准（优惠截至2026-11-30）",
+        "conditions": "Google Cloud 官方 Argon 标准定价（2026-12-01生效）",
         "checkedAt": "2026-11-02",
-        "validUntil": "2026-11-30T23:59:59Z",
+        "validFrom": "2026-12-01T00:00:00Z",
+        "validUntil": null,
         "verification": "confirmed",
         "platformEn": "Google Cloud Standard Global API",
-        "conditionsEn": "Google Cloud official promotional Global API text benchmark (promotional through 2026-11-30)"
+        "conditionsEn": "Google Cloud official Argon standard pricing (effective 2026-12-01)"
       },
       "intervals": [
         {
@@ -1128,18 +1131,19 @@
     },
     "gemini-4-argon-trial": {
       "model": "gemini-4-argon-trial",
-      "input": 2,
-      "output": 10,
-      "cached": 0.1,
+      "input": 4,
+      "output": 20,
+      "cached": 0.2,
       "provenance": {
         "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en",
         "platform": "Google Cloud 标准 Global API",
-        "conditions": "参考 Gemini 4 Argon 官方推广期文本基准做等效估算（优惠截至2026-11-30）",
+        "conditions": "参考 Gemini 4 Argon 官方正式定价做等效估算（2026-12-01生效）",
         "checkedAt": "2026-11-02",
-        "validUntil": "2026-11-30T23:59:59Z",
+        "validFrom": "2026-12-01T00:00:00Z",
+        "validUntil": null,
         "verification": "historical",
         "platformEn": "Google Cloud Standard Global API",
-        "conditionsEn": "Estimated from Gemini 4 Argon official promotional text benchmark (promotional through 2026-11-30)"
+        "conditionsEn": "Estimated from Gemini 4 Argon official standard pricing (effective 2026-12-01)"
       },
       "intervals": [
         {
@@ -1419,6 +1423,7 @@
   "aliases": {
     "gemini-pro-orchestrator-g1-pro": "gemini-4-argon",
     "gemini-pro-orchestrator-argon": "gemini-4-argon",
+    "gemini-pro-orchestrator-carbon": "gemini-4-carbon",
     "gemini-pro-orchestrator-neon": "gemini-4-neon",
     "gemini-pro-orchestrator": "gemini-4-argon",
     "orchestrator (argon)": "gemini-4-argon",
@@ -1431,6 +1436,13 @@
     "gemini-flash-worker": "gemini-3.8-flash",
     "Gemini Flash": "gemini-3.8-flash",
     "gemini-flash": "gemini-3.8-flash",
+    "gemini-4-carbon-tiered": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-low": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-medium": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-high": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-xhigh": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-extra": "gemini-4-carbon",
+    "gemini-4-carbon-tiered-extra-high": "gemini-4-carbon",
     "gemini-4-hydrogen-tiered": "gemini-4-hydrogen",
     "gemini-4-hydrogen-tiered-low": "gemini-4-hydrogen",
     "gemini-4-hydrogen-tiered-medium": "gemini-4-hydrogen",
@@ -1451,11 +1463,9 @@
     "MODEL_PLACEHOLDER_M681": "gemini-4-argon"
   },
   "activeModels": [
-    "gemini-4-carbon",
-    "gemini-4-argon",
     "gemini-4-neon",
+    "gemini-4-carbon",
     "gemini-4-hydrogen",
-    "gemini-3.8-flash",
     "claude-opus-5-5",
     "claude-sonnet-5-5"
   ],
@@ -1481,8 +1491,8 @@
     "gemini-2.5-flash-lite",
     "gemini-3.5-flash-lite"
   ],
-  "pricingVersion": "2026-11-19-r2",
-  "pricingUpdatedAt": "2026-11-19T05:00:00Z",
+  "pricingVersion": "2026-12-01-r1",
+  "pricingUpdatedAt": "2026-12-01T06:50:00Z",
   "capacities": {
     "gemini-3.8-flash": 200000,
     "gemini-3.8-flash-n": 200000,
@@ -1509,7 +1519,7 @@
     "gemini-4-carbon": 200000,
     "gemini-4-carbon-trial": 200000,
     "gemini-4-hydrogen": 200000,
-    "gemini-4-neon": 200000,
+    "gemini-4-neon": 512000,
     "claude-opus-5-5": 200000,
     "claude-sonnet-5-5": 200000,
     "claude-opus-4-6": 200000,

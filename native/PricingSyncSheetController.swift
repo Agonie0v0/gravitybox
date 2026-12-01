@@ -581,8 +581,12 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             L10n.t("pricing_sheet.rate.input", ["rate": Self.fmtRate(inputRate)]),
             L10n.t("pricing_sheet.rate.cache_read", ["rate": Self.fmtRate(cachedRate)]),
         ]
-        if let cacheWriteRate, cacheWriteRate > 0 {
-            rateParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(cacheWriteRate)]))
+        if let cacheWriteRate {
+            if cacheWriteRate > 0 {
+                rateParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(cacheWriteRate)]))
+            } else if cacheWriteRate == 0 {
+                rateParts.append(L10n.t("pricing_sheet.rate.cache_write_free"))
+            }
         }
         rateParts.append(L10n.t("pricing_sheet.rate.output", ["rate": Self.fmtRate(outputRate)]))
         let fullRateText = rateParts.joined(separator: " \u{00B7} ")
@@ -591,9 +595,6 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         rateLabel.maximumNumberOfLines = 1
         rateLabel.lineBreakMode = .byTruncatingTail
         rateLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
-        if rateParts.count >= 4 || fullRateText.count > 48 {
-            rateLabel.toolTip = fullRateText
-        }
 
         var trailingMetaViews: [NSView] = []
         if !rowMetaText.isEmpty {
@@ -630,11 +631,50 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             bottomRow = rateLabel
         }
 
-        let cardBody = vertical([topRow, bottomRow], spacing: 5)
+        var bodyRows: [NSView] = [topRow, bottomRow]
+        var tierSummaryParts: [String] = []
+        if let rawTiers = entry["contextTiers"] as? [[String: Any]], !rawTiers.isEmpty {
+            for tier in rawTiers {
+                let threshold = (tier["thresholdTokens"] as? NSNumber)?.intValue ?? 0
+                guard threshold > 0 else { continue }
+                let thresholdStr: String
+                if threshold >= 1_000_000 && threshold % 1_000_000 == 0 {
+                    thresholdStr = "\(threshold / 1_000_000)M"
+                } else if threshold >= 1_000 && threshold % 1_000 == 0 {
+                    thresholdStr = "\(threshold / 1_000)K"
+                } else {
+                    thresholdStr = "\(threshold)"
+                }
+                var tParts = [
+                    L10n.t("pricing_sheet.rate.input", ["rate": Self.fmtRate(doubleVal(tier, "input"))]),
+                    L10n.t("pricing_sheet.rate.cache_read", ["rate": Self.fmtRate(doubleVal(tier, "cached"))]),
+                ]
+                if tier["cacheWrite"] != nil {
+                    let tCw = doubleVal(tier, "cacheWrite")
+                    if tCw > 0 {
+                        tParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(tCw)]))
+                    } else if tCw == 0 {
+                        tParts.append(L10n.t("pricing_sheet.rate.cache_write_free"))
+                    }
+                }
+                tParts.append(L10n.t("pricing_sheet.rate.output", ["rate": Self.fmtRate(doubleVal(tier, "output"))]))
+                let tierText = L10n.t("pricing_sheet.rate.context_tier", [
+                    "threshold": thresholdStr,
+                    "rates": tParts.joined(separator: " \u{00B7} "),
+                ])
+                let tierLabel = text(tierText, size: 10.5, color: Design.secondary, wrap: true)
+                tierLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                bodyRows.append(tierLabel)
+                tierSummaryParts.append(tierText)
+            }
+        }
+
+        let cardBody = vertical(bodyRows, spacing: 5)
         for r in cardBody.arrangedSubviews { fillWidth(r, in: cardBody) }
         let card = makeCardBox(body: cardBody, alpha: alpha)
 
         var summaryLine = "\(key) [\(stateTitle)] \u{00B7} \(rateParts.joined(separator: " \u{00B7} "))"
+        if !tierSummaryParts.isEmpty { summaryLine += " \u{00B7} \(tierSummaryParts.joined(separator: " / "))" }
         if !dateText.isEmpty { summaryLine += " \u{00B7} \(dateText)" }
         if !sourceUrl.isEmpty { summaryLine += " \u{00B7} \(sourceUrl)" }
         if let av = availabilityBadge { summaryLine += " \u{00B7} [\(av.title)]" }
@@ -1143,8 +1183,12 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             }
         }
 
-        let showSectionHeaders = !otherPlanKeys.isEmpty || (!groupedUnpriced.isEmpty && !currentPlanKeys.isEmpty)
-        appendPriceSection(currentPlanKeys, showSectionHeaders ? L10n.t("pricing_sheet.section.current") : nil)
+        let activeTierLabel = currentPlanKeys.compactMap { (modelCatalogState[$0]?["activeTier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
+        let showSectionHeaders = !otherPlanKeys.isEmpty || (!groupedUnpriced.isEmpty && !currentPlanKeys.isEmpty) || (!activeTierLabel.isEmpty && !currentPlanKeys.isEmpty)
+        let currentSectionTitle = activeTierLabel.isEmpty
+            ? L10n.t("pricing_sheet.section.current")
+            : L10n.t("pricing_sheet.section.current_named", ["tier": activeTierLabel])
+        appendPriceSection(currentPlanKeys, showSectionHeaders ? currentSectionTitle : nil)
         appendPriceSection(otherPlanKeys, !otherPlanKeys.isEmpty ? L10n.t("pricing_sheet.section.other_tier") : nil)
 
         var retiredSummary: [String] = []

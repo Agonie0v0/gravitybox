@@ -2174,6 +2174,9 @@ import Cocoa
                     ],
                     "gemini-4-hydrogen": [
                         "input": 1.5, "output": 7.5, "cached": 0.075, "cacheWrite": 0,
+                        "contextTiers": [
+                            ["thresholdTokens": 200000, "input": 3.0, "output": 15.0, "cached": 0.15, "cacheWrite": 0]
+                        ],
                         "provenance": ["platform": "Google Cloud 标准 Global API", "checkedAt": "2026-11-13", "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en"]
                     ]
                 ],
@@ -2188,6 +2191,7 @@ import Cocoa
             check(pricingSheet.summaryPill.title.hasPrefix("已同步 ") && pricingSheet.summaryPill.title.hasSuffix("· 2 款"), "PricingSyncSheetController pill must display latest sync time and active count: \(pricingSheet.summaryPill.title)")
             check(!pricingSheet.historicalNoteLabel.isHidden && pricingSheet.historicalNoteLabel.stringValue.contains("已下架模型"), "PricingSyncSheetController must explain historical pricing retention")
             check(pricingSheet.renderedSummaryLines.contains { $0.contains("官方定价 2026-11-12 · 优惠至 2026-12-31") } && !pricingSheet.renderedSummaryLines.contains { $0.contains("核对 2026") }, "PricingSyncSheetController must use Plan 1 date wording")
+            check(pricingSheet.renderedSummaryLines.contains { $0.contains("缓存写 限免") && $0.contains(">200K 阶梯") }, "PricingSyncSheetController must display zero-rate cacheWrite free label and contextTiers: \(pricingSheet.renderedSummaryLines)")
             try capture(pricingSheet.sheet.contentView!, output.appendingPathComponent("light-pricing-sheet.png"))
             pricingSheet.apply(payload: [
                 "synced": false,

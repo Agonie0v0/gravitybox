@@ -222,6 +222,24 @@ import Foundation
       }
     }
 
+    let shortPrivacy = UsageExportPrivacy(accounts: [["id": "1", "email": email, "name": "Pro", "label": "张三"]], accountId: "1")
+    let shortReport: [String: Any] = [
+      "availableAccounts": [["id": "1", "email": email, "name": "Pro", "label": "张三"]],
+      "selected_account_id": "1",
+      "timestamp": "2026-12-01T12:00:00Z",
+      "byModel": [["model": "gemini-3-pro", "total_tokens": 5]],
+      "summary": ["scanScopeDescription": "User 张三 (Pro)"]
+    ]
+    let shortRedacted = shortPrivacy.record(shortReport)
+    let shortData = try JSONSerialization.data(withJSONObject: shortRedacted, options: [.sortedKeys])
+    let shortText = String(decoding: shortData, as: UTF8.self)
+    assert(shortText.contains("gemini-3-pro"))
+    assert(shortText.contains("2026-12-01T12:00:00Z"))
+    assert(!shortText.contains(email))
+    assert(!shortText.contains("张三"))
+    assert(!shortText.contains("\\"Pro\\""))
+    assert(!shortText.contains("\\"1\\""))
+
     try fm.removeItem(at: alias)
     try fm.createSymbolicLink(at: alias, withDestinationURL: state)
     let existingCSV = state.appendingPathComponent("fixture.csv")
@@ -333,5 +351,20 @@ test('[02] Windows 汇总和流式明细 JSON/CSV 最终文件隐去完整账号
     const contents = await readFile(file, 'utf8');
     for (const raw of Object.values(account)) assert.ok(!contents.includes(raw), file);
   }
+  const shortAccount = { id: '1', email: 'pro-user@example.invalid', name: 'Pro', label: '张三' };
+  const shortMask = csv.createUsageExportMask([shortAccount], shortAccount.id);
+  const shortRedacted = JSON.stringify(csv.redactUsageExport({
+    availableAccounts: [shortAccount],
+    selected_account_id: shortAccount.id,
+    timestamp: '2026-12-01T12:00:00Z',
+    byModel: [{ model: 'gemini-3-pro', total_tokens: 5 }],
+    summary: { scanScopeDescription: 'User 张三 (Pro)' },
+  }, shortMask));
+  assert.ok(shortRedacted.includes('gemini-3-pro'));
+  assert.ok(shortRedacted.includes('2026-12-01T12:00:00Z'));
+  assert.ok(!shortRedacted.includes(shortAccount.email));
+  assert.ok(!shortRedacted.includes('张三'));
+  assert.ok(!shortRedacted.includes('"Pro"'));
+  assert.ok(!shortRedacted.includes('"1"'));
   assert.equal(csv.redactUsageExport(report), report);
 });

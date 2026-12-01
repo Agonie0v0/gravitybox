@@ -387,7 +387,8 @@ test('Release-Audit-P1: 大账本模型归一化搜索、starter 套餐映射、
  const sumB=await uMgr.getUsageSummary(true,'acc-b');
  assert.equal((await uMgr.getUsageEvents('all','',0,10,sumB.snapshot_id)).total,0,'省略 accountId 时应继承单账号快照范围');
  await assert.rejects(uMgr.getUsageEvents('all','',0,10,sumB.snapshot_id,false,false,'acc-a'),/范围不匹配/);
- assert.equal(priceStatus(DEFAULT_API_PRICES['gemini-4-carbon-trial'],Date.parse('2027-01-01T00:00:00Z')),'expired');
+ assert.equal(priceStatus(DEFAULT_API_PRICES['gemini-4-carbon-trial'],Date.parse('2027-01-01T00:00:00Z')),'historical');
+ assert.equal(priceStatus({model:'promo-only-test',input:2,output:10,cached:0.1,provenance:{validUntil:'2026-11-30T23:59:59Z',verification:'confirmed'}},Date.parse('2027-01-01T00:00:00Z')),'expired');
 
  // 4) 未配置可选 Google OAuth 环境变量时给出明确提示而非误报凭据失效，且兼容新旧落盘错误文案归一化
  const prevCid=process.env.GRAVITYBOX_GOOGLE_CLIENT_ID,prevSec=process.env.GRAVITYBOX_GOOGLE_CLIENT_SECRET;

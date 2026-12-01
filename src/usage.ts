@@ -16,10 +16,12 @@ import { UsageLedger, type LedgerEvent } from './usage-ledger.js';
 import { extractThinkingEffort, normalizeThinkingEffort } from './model-identity.js';
 import { computeEventOutputTps, roundOutputTps } from './usage-speed.js';
 import {
+  DEFAULT_API_PRICES,
   DEFAULT_PRICING_FEED_URLS,
   PRICING_METADATA,
   calculateEstimatedUsd,
   canonicalActivePricingKeys,
+  computeActivePricingWindowSignature,
   resolveContextTierPricing,
   resolvePricingFromTable,
   type ApiPricing,
@@ -265,8 +267,14 @@ export class UsageStatsManager {
   setOnPricingUpdated(hook: ((info: { version?: string; healedCount?: number }) => void) | undefined) {
     this.onPricingUpdatedHook = hook;
   }
-  getPricingRevision(): string {
-    return `${this.lastSyncedVersion || PRICING_METADATA.version}|${this.lastSyncedUpdatedAt || PRICING_METADATA.updatedAt}|${this.lastSyncedSha256}|${this.pricingRevisionSeq}`;
+  private lastBillingPricingTable: Record<string, ApiPricingEntry> | null = null;
+
+  getPricingRevision(nowSec = Math.floor(Date.now() / 1000)): string {
+    const windowSig = computeActivePricingWindowSignature(
+      this.lastBillingPricingTable ?? DEFAULT_API_PRICES,
+      nowSec
+    );
+    return `${this.lastSyncedVersion || PRICING_METADATA.version}|${this.lastSyncedUpdatedAt || PRICING_METADATA.updatedAt}|${this.lastSyncedSha256}|${this.pricingRevisionSeq}|${windowSig}`;
   }
   async hydratePricingCatalog(): Promise<void> {
     await this.ensureSyncStateLoaded();
@@ -413,11 +421,14 @@ export class UsageStatsManager {
         prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
       this.rateLocksLoaded = false;
       this.rateLocksFileFatal = false;
+      this.rateLocksDirty = false;
       this.rateLocks = Object.create(null);
       this.rateLocksRevision++;
+      this.pricingRevisionSeq++;
       this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
       this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
+      this.onPricingUpdatedHook?.({ version: this.lastSyncedVersion || PRICING_METADATA.version });
       return result;
     });
   }
@@ -425,9 +436,10 @@ export class UsageStatsManager {
   async restoreRevalueHistory(previewId: string, confirmed = false) {
     return this.mutateHistoricalPricing(async () => {
       const result = await this.ledger.revalue({ action: 'restore', previewId, confirmed, prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
-      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.rateLocksRevision++; this.pendingRemovedLockKeys.clear();
+      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocksDirty = false; this.rateLocks = Object.create(null); this.rateLocksRevision++; this.pricingRevisionSeq++; this.pendingRemovedLockKeys.clear();
       this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
       this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
+      this.onPricingUpdatedHook?.({ version: this.lastSyncedVersion || PRICING_METADATA.version });
       return result;
     });
   }
@@ -511,12 +523,13 @@ export class UsageStatsManager {
     const profiles: ApiPricing[] = [];
     const profileMap = new Map<string, number>();
     const getProfileIndex = (price: ApiPricing): number => {
-      const key = JSON.stringify(price);
+      const { intervals: _intervals, ...compactPrice } = price as ApiPricing & { intervals?: unknown };
+      const key = JSON.stringify(compactPrice);
       let idx = profileMap.get(key);
       if (idx === undefined) {
         idx = profiles.length;
         profileMap.set(key, idx);
-        profiles.push(price);
+        profiles.push(compactPrice);
       }
       return idx;
     };
@@ -553,10 +566,16 @@ export class UsageStatsManager {
       }
     }
     const effectivePrice = price ? resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw) : null;
-    if (!price || !effectivePrice || (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))) return null;
+    if (
+      !price ||
+      isUnpricedZeroSentinel(price) ||
+      !effectivePrice ||
+      (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))
+    ) return null;
     const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
     if (event.event_key) {
-      this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(price) };
+      const { intervals: _intervals, ...compactPrice } = price as ApiPricing & { intervals?: unknown };
+      this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(compactPrice) };
       this.rateLocksRevision++;
       this.pendingRemovedLockKeys.delete(event.event_key);
       this.rateLocksDirty = true;
@@ -1160,6 +1179,7 @@ export class UsageStatsManager {
     try {
       const indexed = await this.ledger.locks();
       for (const [key, value] of Object.entries(indexed)) {
+        if (this.pendingRemovedLockKeys.has(key)) continue;
         if (!this.rateLocksDirty || !this.rateLocks[key]) {
           this.rateLocks[key] = { usd: value.usd, price: this.cachedPriceRef(value.price) };
           this.pendingRemovedLockKeys.delete(key);
@@ -1822,7 +1842,8 @@ export class UsageStatsManager {
   }
 
   async getRawPricingCatalog(): Promise<{ raw: Record<string, ApiPricingEntry>; publicKeys: Set<string> }> {
-    const { merged, warnings, publicKeys } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    const { merged, billingPrices, warnings, publicKeys } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    this.lastBillingPricingTable = billingPrices;
     this.pricingWarnings = this.withStickyPricingWarnings(warnings);
     return { raw: merged, publicKeys };
   }
@@ -1834,6 +1855,7 @@ export class UsageStatsManager {
 
   async getBillingPricingTable(): Promise<Record<string, ApiPricingEntry>> {
     const { billingPrices, warnings } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    this.lastBillingPricingTable = billingPrices;
     this.pricingWarnings = this.withStickyPricingWarnings(warnings);
     return billingPrices;
   }
@@ -2791,7 +2813,9 @@ export class UsageStatsManager {
       const rawPricing = await this.getBillingPricingTable();
       if (this.rateLocksUnavailable && !this.pricingWarnings.some(w => /费率账本|rate ledger/i.test(w))) this.pricingWarnings.push(bt('usage.warn.rate_ledger_unreadable_no_reprice'));
       const revision = await this.ledger.version();
-      const aggregateKey = JSON.stringify([revision, this.calendarKey(), rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]);
+      const nowSecForLarge = Math.floor(Date.now() / 1000);
+      const pricingWindowSig = computeActivePricingWindowSignature(rawPricing, nowSecForLarge);
+      const aggregateKey = JSON.stringify([revision, this.calendarKey(), pricingWindowSig, rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]);
       const prior = this.cachedSummariesByAccount.get(cacheKey)?.data;
       const existingSnapshot = prior?.snapshot_id ? this.snapshots.get(prior.snapshot_id) : undefined;
       const effectiveDbCount = reuseRecentLargeScan ? this.lastLargeLedgerScanMeta!.dbPathsCount : dbPaths.length;
@@ -2948,10 +2972,11 @@ export class UsageStatsManager {
     }
     const now = Math.floor(Date.now() / 1000);
     const pricing = this.resolvePricingTableFromRaw(rawPricing, now);
+    const pricingWindowSig = computeActivePricingWindowSignature(rawPricing, now);
     const calKey = this.calendarKey();
     const knownAccountsSig = this.knownAccounts.map(a => `${a.id}:${a.email || ''}:${a.name || ''}`).join(',');
     const aggKey = allCacheHits && failedDatabasesCount === 0
-      ? `${cacheKey}|rev:${this.remoteSyncRevision}|envs:${this.onlineRemoteEnvSig}|accs:${knownAccountsSig}|${calKey}|${this.lastDiscoveredDatabaseCount}|${dbPaths.map(p => { const c = this.fileCache.get(p); return c ? `${p}:${c.mtimeMs}:${c.size}:${c.walMtimeMs}:${c.walSize}:${c.hasError ? 1 : 0}:${c.skippedLargeRecords}:${c.projectionVersion ?? 0}` : p; }).join(';')}|arch:${archivedStampParts.join(';')}|${JSON.stringify(rawPricing)}|${this.pricingWarnings.join(',')}`
+      ? `${cacheKey}|rev:${this.remoteSyncRevision}|envs:${this.onlineRemoteEnvSig}|accs:${knownAccountsSig}|${calKey}|pw:${pricingWindowSig}|${this.lastDiscoveredDatabaseCount}|${dbPaths.map(p => { const c = this.fileCache.get(p); return c ? `${p}:${c.mtimeMs}:${c.size}:${c.walMtimeMs}:${c.walSize}:${c.hasError ? 1 : 0}:${c.skippedLargeRecords}:${c.projectionVersion ?? 0}` : p; }).join(';')}|arch:${archivedStampParts.join(';')}|${JSON.stringify(rawPricing)}|${this.pricingWarnings.join(',')}`
       : '';
     const cachedByAccEntry = this.cachedSummariesByAccount.get(cacheKey);
     if (aggKey && aggKey === this.lastAggregationKeysByAccount.get(cacheKey) && cachedByAccEntry?.data && this.periodKey === calKey) {
