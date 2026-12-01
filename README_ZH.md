@@ -17,16 +17,15 @@
   <p>
     <a href="https://github.com/Enzoo404/gravitybox/releases/latest"><img src="https://img.shields.io/github/v/release/Enzoo404/gravitybox?style=flat-square&color=2563EB" alt="Latest Release"></a>
     <a href="https://github.com/Enzoo404/gravitybox/releases"><img src="https://img.shields.io/github/downloads/Enzoo404/gravitybox/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads"></a>
-    <a href="#平台与安装"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
+    <a href="#安装与平台"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
   </p>
 
   <p>
-    <a href="#快速安装">快速安装</a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#对话状态栏-hud">对话状态栏 HUD</a> ·
     <a href="#界面预览">界面预览</a> ·
-    <a href="#平台与安装">平台与安装</a> ·
+    <a href="#安装与平台">安装与平台</a> ·
     <a href="#安全与隐私">安全与隐私</a> ·
     <a href="#架构与源码构建">源码构建</a>
   </p>
@@ -37,24 +36,8 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-dark.png" />
     <img src="assets/screenshots/hero.png" alt="GravityBox 主控制台与常驻菜单栏浮窗" width="100%" />
   </picture>
-  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗</em></sub>
+  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗 · <a href="#安装与平台">安装方式：Homebrew / Scoop / Releases ↓</a></em></sub>
 </div>
-
----
-
-## 快速安装
-
-- **macOS 14+ (Apple Silicon)** — Homebrew Cask 安装并完成一次本地签名放行：
-  ```bash
-  brew install --cask enzoo404/tap/gravitybox
-  xattr -cr /Applications/GravityBox.app
-  ```
-- **Windows 10/11 (x64 · Preview)** — 带 `.sha256` 校验的 PowerShell 安装脚本（需系统 WebView2 运行时）：
-  ```powershell
-  irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
-  ```
-
-直接下载 `.dmg` / `-setup.exe` / `.zip`、首次运行放行说明与 Intel（`x86_64`）源码构建指南见 [平台与安装](#平台与安装) 或 [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest)。
 
 ---
 
@@ -62,7 +45,7 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox v1.3.0** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
+**GravityBox** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
 
 ### 为什么选择零侵入方案
 
@@ -284,19 +267,35 @@
 
 ---
 
-## 平台与安装
+## 安装与平台
 
-| 目标平台 | 前端与隔离机制 | 获取与验收状态 |
-| :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · 钥匙串与 `0600` 文件 | **原生主线**：[GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 提供预构建 `GravityBox-<version>-arm64.dmg` |
-| **macOS 14+ (Intel `x86_64`)** | 同源原生 Swift 6 / AppKit 技术栈 | **本机源码构建**：在源码目录运行 `npm ci && npm run package:mac` |
-| **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 助手 · SID 鉴权 Named Pipe · 凭据管理器 | **社区预览版**：随社区验收附挂 `-setup.exe` 与便携 `.zip` 至 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)（免编译使用，各版状态见 [`CHANGELOG.md`](./CHANGELOG.md)） |
+需配合官方正式版 **Antigravity** 使用（各版本 Windows 验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。
 
-- **安装获取**：需配合官方正式版 **Antigravity** 使用（一键安装命令见 [快速安装](#快速安装)）。
-  - **macOS (Apple Silicon)**：通过 Homebrew Cask 安装，或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg` 拖入 **Applications**，首次打开若被 Gatekeeper 拦截，执行一次 `xattr -cr /Applications/GravityBox.app` 放行即可（开源版采用本地签名）。
-  - **Windows x64 (Preview)**：运行带 `.sha256` 校验的一键脚本，或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / 便携包 `.zip`（需系统 WebView2 运行时）。开源版未做商业代码签名，首次弹出 Windows Defender SmartScreen（“Windows 已保护你的电脑”）时点击 **更多信息 → 仍要运行** 即可。
-- **启动连接**：打开 **GravityBox** 后点击 **「打开 Antigravity」**（或开启 **设置 → 启动时自动打开 Antigravity**）；若 `2.33.0+` 从外部直接启动且未开调试端口，点击横幅 **「安全重启以连接」** 即可优雅重连。
-- **升级与卸载**：升级自动保留本地数据（macOS 位于 `~/Library/Application Support/GravityBox`，Windows 位于 `%APPDATA%\GravityBox`）；卸载直接退出并移除应用即可（官方 Antigravity 从未被修改）。
+**macOS 14+ (Apple Silicon)** — Homebrew Cask（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg`）：
+```bash
+brew install --cask enzoo404/tap/gravitybox
+xattr -cr /Applications/GravityBox.app   # 开源版采用本地签名，首次运行前放行一次 Gatekeeper
+```
+
+**Windows 10/11 (x64 · Preview)** — Scoop 便携包（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / `.zip`；需系统 WebView2 运行时）：
+```powershell
+scoop bucket add enzoo404 https://github.com/Enzoo404/scoop-bucket
+scoop install gravitybox
+```
+
+<details>
+<summary>备选方式：零依赖 PowerShell 安装脚本与 SmartScreen 放行说明</summary>
+
+```powershell
+irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+```
+
+开源版未做商业代码签名，首次弹出 Windows Defender SmartScreen（“Windows 已保护你的电脑”）时点击 **更多信息 → 仍要运行** 即可。
+
+</details>
+
+- **macOS (Intel `x86_64`)**：仅支持本机源码构建 — 在源码目录运行 `npm ci && npm run package:mac`。
+- **连接、升级与卸载**：从 **GravityBox** 内打开 Antigravity（若已从外部启动且未开调试端口，点击 **「安全重启以连接」** 即可优雅重连）。升级保留本地数据（macOS 位于 `~/Library/Application Support/GravityBox`，Windows 位于 `%APPDATA%\GravityBox`）；卸载不会影响官方 Antigravity 文件。
 
 ---
 

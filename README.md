@@ -17,16 +17,15 @@
   <p>
     <a href="https://github.com/Enzoo404/gravitybox/releases/latest"><img src="https://img.shields.io/github/v/release/Enzoo404/gravitybox?style=flat-square&color=2563EB" alt="Latest Release"></a>
     <a href="https://github.com/Enzoo404/gravitybox/releases"><img src="https://img.shields.io/github/downloads/Enzoo404/gravitybox/total?style=flat-square&color=0EA5E9&label=Downloads" alt="Total Downloads"></a>
-    <a href="#platforms--install"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
+    <a href="#install--platforms"><img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows-111827?style=flat-square" alt="macOS and Windows"></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
   </p>
 
   <p>
-    <a href="#quick-install">Quick Install</a> ·
     <a href="#features">Features</a> ·
     <a href="#in-ide-telemetry-hud">Telemetry HUD</a> ·
     <a href="#console-previews">Console</a> ·
-    <a href="#platforms--install">Install</a> ·
+    <a href="#install--platforms">Install</a> ·
     <a href="#security--privacy">Security</a> ·
     <a href="#architecture--build">Build</a>
   </p>
@@ -37,24 +36,8 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/en-hero-dark.png" />
     <img src="assets/screenshots/en-hero.png" alt="GravityBox Native Console and Menu Bar Floating Panel" width="100%" />
   </picture>
-  <sub><em>macOS native console &amp; menu bar panel (Swift 6 / AppKit, Light &amp; Dark) — Windows x64 ships a feature-parity Tauri 2 / React console &amp; tray panel</em></sub>
+  <sub><em>macOS native console &amp; menu bar panel (Swift 6 / AppKit, Light &amp; Dark) — Windows x64 ships a feature-parity Tauri 2 / React console &amp; tray panel · <a href="#install--platforms">Install: Homebrew / Scoop / Releases ↓</a></em></sub>
 </div>
-
----
-
-## Quick Install
-
-- **macOS 14+ (Apple Silicon)** — Homebrew Cask + one-time Gatekeeper clear (ad-hoc signed):
-  ```bash
-  brew install --cask enzoo404/tap/gravitybox
-  xattr -cr /Applications/GravityBox.app
-  ```
-- **Windows 10/11 (x64 · Preview)** — `.sha256`-verified PowerShell installer (requires system WebView2):
-  ```powershell
-  irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
-  ```
-
-Direct `.dmg` / `-setup.exe` / `.zip` downloads, SmartScreen / Gatekeeper notes, and Intel (`x86_64`) source builds are in [Platforms &amp; Install](#platforms--install) or [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest).
 
 ---
 
@@ -62,7 +45,7 @@ Direct `.dmg` / `-setup.exe` / `.zip` downloads, SmartScreen / Gatekeeper notes,
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox v1.3.0** brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox** brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
 
 ### Why Zero-Patch?
 
@@ -234,19 +217,35 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 
 ---
 
-## Platforms & Install
+## Install & Platforms
 
-| Platform | Stack & Credential Isolation | Distribution Status |
-| :--- | :--- | :--- |
-| **macOS 14+ (Apple Silicon)** | Swift 6 / AppKit · UDS IPC · Keychain & `0600` files | **Primary Edition**: Prebuilt `GravityBox-<version>-arm64.dmg` on [GitHub Releases](https://github.com/Enzoo404/gravitybox/releases/latest) |
-| **macOS 14+ (Intel `x86_64`)** | Same native Swift 6 / AppKit stack | **Local Source Build**: Build and package natively via `npm ci && npm run package:mac` |
-| **Windows 10/11 (x64 · Preview)** | Tauri 2 / React 19 + Rust Win32 helper · SID-verified Named Pipe · Credential Manager | **Community Preview**: Prebuilt `-setup.exe` & portable `.zip` attached to [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) upon community verification (see [`CHANGELOG.md`](./CHANGELOG.md)) |
+Requires the official stable **Antigravity** app (see [`CHANGELOG.md`](./CHANGELOG.md) for per-release Windows verification status).
 
-- **Install**: Requires the official stable **Antigravity** app (see [Quick Install](#quick-install) for one-line CLI commands).
-  - **macOS (Apple Silicon)**: Install via Homebrew Cask, or download `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest), drag to **Applications**, and run `xattr -cr /Applications/GravityBox.app` once to clear Gatekeeper (ad-hoc signed).
-  - **Windows x64 (Preview)**: Install via the `.sha256`-verified PowerShell script, or download `-setup.exe` / portable `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) (requires system WebView2). Open-source builds are unsigned—if Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**.
-- **Connect**: Open **GravityBox** and click **Open Antigravity** (or enable **Settings → Auto-Open Antigravity on Launch**). If Antigravity `2.33.0+` was launched externally without a debug port, click **Safe Relaunch to Connect** for a graceful restart.
-- **Upgrade & Uninstall**: Upgrades keep your local data (`~/Library/Application Support/GravityBox` on macOS; `%APPDATA%\GravityBox` on Windows). To uninstall, quit and remove GravityBox—official Antigravity files are never touched.
+**macOS 14+ (Apple Silicon)** — Homebrew Cask (or `arm64.dmg` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest)):
+```bash
+brew install --cask enzoo404/tap/gravitybox
+xattr -cr /Applications/GravityBox.app   # one-time Gatekeeper clear (ad-hoc signed)
+```
+
+**Windows 10/11 (x64 · Preview)** — Scoop portable package (or `-setup.exe` / `.zip` from [Releases](https://github.com/Enzoo404/gravitybox/releases/latest); requires system WebView2):
+```powershell
+scoop bucket add enzoo404 https://github.com/Enzoo404/scoop-bucket
+scoop install gravitybox
+```
+
+<details>
+<summary>Alternative: zero-dependency PowerShell installer &amp; SmartScreen note</summary>
+
+```powershell
+irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win.ps1 | iex
+```
+
+Open-source Windows builds are unsigned—if Windows Defender SmartScreen shows *"Windows protected your PC"*, click **More info → Run anyway**.
+
+</details>
+
+- **macOS (Intel `x86_64`)**: Local source build only — requires Node 22 & Xcode CLT, then `npm ci && npm run package:mac`.
+- **Connect, Upgrade & Uninstall**: Launch Antigravity from **GravityBox** (or click **Safe Relaunch to Connect** if already running without a debug port). Upgrades keep your local data (`~/Library/Application Support/GravityBox` · `%APPDATA%\GravityBox`); uninstalling never touches official Antigravity files.
 
 ---
 
