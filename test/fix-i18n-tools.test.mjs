@@ -262,7 +262,12 @@ test('IT-04: release-control 双向拦截缺失 .sha256 的 Windows 发行包', 
     verifyAcceptedFiles(dir, context, dmgSidecar.hash),
     new RegExp(`缺少 ${winZip.replaceAll('.', '\\.')}\\.sha256`)
   );
-  await writeSha256Sidecar(join(dir, winZip));
+  const { hash: windowsHash } = await writeSha256Sidecar(join(dir, winZip));
+  await assert.rejects(verifyAcceptedFiles(dir, context, dmgSidecar.hash), /缺少 Windows 构建来源清单/);
+  await writeFile(join(dir, 'release-manifest-win.json'), JSON.stringify({
+    schema: 1, version, commit: context.commit, windowsDigest: 'f'.repeat(64),
+    assets: { zip: { name: winZip, sha256: windowsHash } },
+  }));
   assert.equal(await verifyAcceptedFiles(dir, context, dmgSidecar.hash), dmgSidecar.hash);
 
   await writeFile(join(dir, winExe), 'windows installer without sidecar');

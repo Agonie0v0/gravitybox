@@ -23,6 +23,8 @@ import { scanDatabaseEvents } from '../dist/usage-scanner.js';
 
 const execFileAsync = promisify(execFile);
 import { parseLocalDateRange } from '../dist/usage-speed.js';
+import { Controller } from '../dist/controller.js';
+import { dictionaryFromEntries } from '../dist/dictionary.js';
 import { CdpHudBridge } from '../dist/hud/hud-bridge.js';
 import { EnvironmentRegistry } from '../dist/ipc-projections.js';
 
@@ -2264,4 +2266,118 @@ test('Windows rejects stale force and Dashboard period replies, including after 
   const freshDashboard = coord.beginDashboardRequest();
   assert.equal(coord.commitDashboardPeriods(freshDashboard, { '7d': weekRow }, 3)['7d'], weekRow);
   assert.match(await readFile(new URL('../windows/app/src/context/AppContext.tsx', import.meta.url), 'utf8'), /commitDashboardPeriods\(usageToken,/);
+});
+
+test('[01] SQLite v2 两列旧写入往返及过渡库别名序号保留', async t => {
+  const dir = await createSandbox(t);
+  const now = Math.floor(Date.now() / 1000);
+  const event = (name) => ({ event_key: shaKey(name), source_id: 'fixture', model: 'gemini-4-neon',
+    input_tokens: 10, output_tokens: 2, cached_tokens: 0, total_tokens: 12, timestamp_seconds: now - 30 });
+  const [first, second, third] = ['old', 'new', 'rollback'].map(event);
+  const known = new UsageLedger(dir);
+  t.after(() => known.close());
+
+  const fixture = new DatabaseSync(known.path);
+  fixture.exec(`
+    PRAGMA user_version = 2;
+    CREATE TABLE events(event_key TEXT PRIMARY KEY,timestamp INTEGER NOT NULL,account_id TEXT,model TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);
+  `);
+  const legacy = shaKey('legacy');
+  fixture.prepare('INSERT INTO events VALUES(?,?,NULL,?,?)').run(first.event_key, first.timestamp_seconds, first.model, JSON.stringify(first));
+  fixture.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)').run(legacy, first.event_key);
+  fixture.close();
+
+  await known.save([second]);
+  await known.recycleWorker();
+  const rollback = new DatabaseSync(known.path);
+  const insert = rollback.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)');
+  insert.run(legacy, first.event_key);
+  insert.run(shaKey('rollback-alias'), third.event_key);
+  rollback.prepare('INSERT INTO events(event_key,timestamp,model,payload) VALUES(?,?,?,?)').run(third.event_key, third.timestamp_seconds, third.model, JSON.stringify(third));
+  rollback.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)').run(third.event_key, third.timestamp_seconds, JSON.stringify(third));
+  rollback.close();
+
+  const options = { prices: {}, accounts: [], now };
+  const snapshot = await known.aggregate(options);
+  while (!(await known.backfillEventIndexStep()).ready) {}
+  const page = await known.events({ snapshot: snapshot.ledger_snapshot, period: 'all', query: '', offset: 0, limit: 10 });
+  assert.equal(snapshot.all_time.totals.total_tokens, 36);
+  assert.equal(page.total, 3);
+  assert.equal(page.rows.length, 3);
+
+  await known.recycleWorker();
+  const transitional = new DatabaseSync(known.path);
+  transitional.exec('DROP TRIGGER alias_sequence_on_insert; DROP TRIGGER alias_sequence_on_delete; ALTER TABLE event_aliases ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0');
+  transitional.prepare('UPDATE event_aliases SET created_seq=41 WHERE legacy_key=?').run(legacy);
+  transitional.close();
+  await known.aggregate(options);
+  await known.recycleWorker();
+  const migrated = new DatabaseSync(known.path);
+  try {
+    assert.equal(migrated.prepare('PRAGMA user_version').get().user_version, 2);
+    assert.deepEqual(migrated.prepare('PRAGMA table_info(event_aliases)').all().map(c => c.name), ['legacy_key', 'event_key']);
+    assert.equal(migrated.prepare('SELECT created_seq FROM event_alias_sequences WHERE legacy_key=?').get(legacy).created_seq, 41);
+    migrated.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)').run(legacy, third.event_key);
+    assert.equal(migrated.prepare('SELECT created_seq FROM event_alias_sequences WHERE legacy_key=?').get(legacy), undefined);
+  } finally {
+    migrated.close();
+  }
+});
+
+test('[04] 小账本游标绑定快照、账号映射及筛选并保留 offset 分页', async t => {
+  const dir = await createSandbox(t);
+  const ledger = new UsageLedger(dir);
+  const now = Math.floor(Date.now() / 1000);
+  const alpha = 'alpha@example.invalid', beta = 'beta@example.invalid';
+  await ledger.save([alpha, alpha, beta, beta].map((email, i) => ({
+    event_key: shaKey(`memory-${i}`), source_id: 'fixture', account_email: email, account_confidence: 'observed',
+    model: 'gemini-4-neon', input_tokens: i + 1, output_tokens: 10, cached_tokens: 0, total_tokens: i + 11, timestamp_seconds: now - i,
+  })));
+  await ledger.close();
+  const manager = new UsageStatsManager({ stateDir: dir, geminiDir: join(dir, 'gemini') });
+  t.after(() => manager.shutdown());
+  const accounts = [{ id: 'account-alpha', email: alpha }, { id: 'account-beta', email: beta }];
+  manager.setKnownAccounts(accounts);
+  const summary = await manager.getUsageSummary(true);
+  const page = (offset, cursor, accountId = accounts[0].id, period = 'all', query = '') =>
+    manager.getUsageEvents(period, query, offset, 1, summary.snapshot_id, false, false, accountId, 'all', undefined, cursor);
+  const first = await page(0);
+  assert.equal(first.total, 2);
+  assert.ok(first.next_cursor);
+  assert.deepEqual((await page(0, first.next_cursor)).rows, (await page(1)).rows);
+  const changed = JSON.parse(Buffer.from(first.next_cursor, 'base64url'));
+  changed.nextOffset = 0;
+  const tampered = Buffer.from(JSON.stringify(changed)).toString('base64url');
+  await assert.rejects(page(0, tampered));
+  await assert.rejects(page(0, first.next_cursor, accounts[1].id));
+  await assert.rejects(page(0, first.next_cursor, accounts[0].id, '30d'));
+  await assert.rejects(page(0, first.next_cursor, accounts[0].id, 'all', 'gemini'));
+  manager.setKnownAccounts([{ id: accounts[0].id, email: beta }]);
+  await assert.rejects(page(0, first.next_cursor));
+});
+
+test('[07] 仅手动 SSH 初次失败只探测一次，明确刷新可恢复', async t => {
+  const dir = await createSandbox(t);
+  const controller = new Controller({ appPath: join(dir, 'fixture.app'), profile: join(dir, 'profile'),
+    dictionary: dictionaryFromEntries({}), hudEnabled: false, onStatus: () => {} });
+  const targetId = 'fixture-remote';
+  let calls = 0;
+  let reply = { ok: false, reason: 'rpc_error' };
+  controller.pages.set(targetId, { targetId, sourceKind: 'remote', remoteKey: targetId,
+    environmentId: 'ssh:fixture', hostLabel: 'fixture', url: 'https://127.0.0.1:44139/',
+    rpcClient: { probeUserAndQuota: async () => { calls++; return reply; } } });
+  for (let n = 0; n < 3; n++) {
+    const [remote] = await controller.probeRemoteSessions({ onlyUnobserved: true });
+    assert.equal(remote.observedAt, null);
+    assert.equal(remote.initialProbeAttempted, true);
+  }
+  assert.equal(calls, 1);
+  reply = { ok: true, data: { email: 'fixture@example.invalid', quota: null } };
+  const [remote] = await controller.probeRemoteSessions({ onlyUnobserved: true, force: true });
+  assert.equal(calls, 2);
+  assert.ok(remote.observedAt);
+  controller.pages.get(targetId).url = 'https://127.0.0.1:44140/';
+  await controller.probeRemoteSessions({ onlyUnobserved: true });
+  assert.equal(calls, 3);
 });

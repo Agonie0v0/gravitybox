@@ -6,7 +6,7 @@ import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { useApp } from '../context/AppContext';
 import { countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
-import { buildUsageSummaryCsv } from '../lib/csv';
+import { buildUsageSummaryCsv, createUsageExportMask, redactUsageExport } from '../lib/csv';
 import {
   bucketDailyTrends,
   defaultCustomDateRange,
@@ -545,6 +545,9 @@ export function UsagePage() {
       period === 'custom' && customStartDate && customEndDate
         ? `custom-${customStartDate}-to-${customEndDate}`
         : period;
+    const exportMask = config.privacyMaskAccounts
+      ? createUsageExportMask([...availableAccountOptions, ...accounts, ...sshEnvironments], accountId)
+      : undefined;
     try {
       if (format === 'csv') {
         const defaultName = t('usage.models.export_csv_filename', { period: periodSlug });
@@ -558,7 +561,7 @@ export function UsagePage() {
           environmentId,
           accountId,
           effortSplit: showEffortSplit,
-          maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
+          maskAccountText: exportMask,
         });
         await saveCsvFile(path, csv);
       } else {
@@ -569,7 +572,7 @@ export function UsagePage() {
           period === 'custom' && !report.customRange && !report.custom_range
             ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
             : report;
-        await saveJsonFile(path, payload);
+        await saveJsonFile(path, redactUsageExport(payload, exportMask));
       }
       showToast(t('usage_log.export.done'));
     } catch (err) {

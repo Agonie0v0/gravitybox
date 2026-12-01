@@ -2482,9 +2482,12 @@ final class UsagePage: NSObject {
         let exportPeriodSlug = (selected == "custom" && !customStartDate.isEmpty && !customEndDate.isEmpty)
             ? "custom-\(customStartDate)-to-\(customEndDate)"
             : selected
+        let privacy = AccountIdentity.isPrivacyMaskEnabled
+            ? UsageExportPrivacy(accounts: UsageFilterSupport.extractAvailableAccounts(from: snapshot) + app.cachedAccounts + app.remoteSessions, accountId: selectedAccountId)
+            : nil
         switch format {
         case .json:
-            saveUsageJSON(snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
+            saveUsageJSON(privacy?.record(snapshot) ?? snapshot, name: L10n.t("usage.models.export_filename", ["period": exportPeriodSlug]), window: window, app: app)
         case .csv:
             let csv = UsageCsvExporter.buildUsageSummaryCsv(
                 report: snapshot,
@@ -2494,7 +2497,8 @@ final class UsagePage: NSObject {
                 environmentId: selectedEnvironmentId,
                 accountId: selectedAccountId,
                 effortSplit: isEffortSplitMode,
-                maskPrivacy: AccountIdentity.isPrivacyMaskEnabled
+                maskPrivacy: privacy != nil,
+                privacy: privacy
             )
             saveUsageCSV(csv, name: L10n.t("usage.models.export_csv_filename", ["period": exportPeriodSlug]), window: window, app: app)
         }

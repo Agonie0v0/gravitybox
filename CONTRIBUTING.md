@@ -150,12 +150,12 @@ Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package
 2. 推送指向该提交的 `vX.Y.Z` 标签，触发 **Release** 工作流（自动完成校验、macOS DMG 打包与 `smoke-test-mac-package.mjs` 实运行冒烟测试）；也可手动输入已存在的标签。当前仅支持数字正式版本，次版本与修订号各不超过 99。Windows 预构建产物（`.zip` 与用户级 NSIS `-setup.exe`）由维护者通过 `Package Windows (Artifact Only)` 工作流产出（`ref` 填写同一个发布标签或已验收提交 SHA，并核对构建日志中的实际提交。默认自动执行 `smoke-test-win-package.mjs` 冒烟测试），并在社区真机验收后随 Release 附挂发布，终端用户无需本地编译。
 3. 工作流验证标签、提交、项目版本、包内版本、源码摘要和 DMG 校验文件，然后创建**草稿 Release**，不会自动公开。已有 Release（含草稿）会被拒绝，不覆盖任何附件。
 4. 从草稿下载 DMG、`.dmg.sha256` 和 `release-manifest.json`，校验 DMG，并实际验证全新安装、从上一正式版升级及账号/设置保留；按变更范围补充实际功能验收。记录实际验收文件的完整 SHA-256。
-5. 将 Windows ZIP 和安装器及各自的 SHA-256 文件上传到同一草稿，合计七件。在 Actions 中从 `main` 运行 **Publish Accepted Release**，填写标签和上述 SHA-256，并勾选验收确认。流程重新下载已有附件，核对文件哈希、清单、远端附件摘要与标签提交后，仅把原草稿转为公开版本，**不重新构建**。
+5. 将 Windows ZIP、安装器、各自的 SHA-256 文件和 `release-manifest-win.json` 上传到同一草稿，合计八件。在 Actions 中从 `main` 运行 **Publish Accepted Release**，填写标签和上述 SHA-256，并勾选验收确认。流程重新下载已有附件，核对文件哈希、清单、远端附件摘要与标签提交后，仅把原草稿转为公开版本，**不重新构建**。
 6. 你日常使用的正式版也从该 Release 安装；已发布版本不移动标签、不替换包，修正使用新版本号。
 
 CI 与构建草稿的验证日志保留为 Actions artifacts（7 天）。如草稿上传中断，先检查已存在的草稿和附件；重跑不会自动删除草稿或覆盖文件，也不能将不完整草稿直接发布。需要重建时由维护者确认如何处理该未公开草稿，或改用新版本号。
 
-要只读检查双端草稿，可从 `main` 手动运行 **Release**，填写标签并勾选 `inspect_only`。该流程检查七件附件并下载校验。草稿通过带权限的 Release 分页列表查找。
+要只读检查双端草稿，可从 `main` 手动运行 **Release**，填写标签并勾选 `inspect_only`。该流程检查八件附件并下载校验。草稿通过带权限的 Release 分页列表查找。
 
 GitHub 只向具备仓库推送权限的身份列出草稿，因此该检查 job 的临时令牌需要 `contents: write`；“只读”指检查脚本实际只执行 GET 查询，不代表令牌本身只有读取权限。权限仅限该 job，不调整全局工作流权限或用户凭据。
 

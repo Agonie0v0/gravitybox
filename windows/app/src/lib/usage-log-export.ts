@@ -2,6 +2,7 @@ import {
   USAGE_EVENTS_CSV_BOM,
   USAGE_EVENTS_CSV_HEADER,
   formatUsageEventsCsvChunk,
+  redactUsageExport,
 } from './csv';
 import type { UsageEventsReply, UsagePeriodKey } from './types';
 
@@ -168,7 +169,7 @@ export async function exportUsageEventsStream(
             scope: exportScope,
             total: lockedTotal!,
           };
-          const metaEntries = Object.entries(meta)
+          const metaEntries = Object.entries(redactUsageExport(meta, opts.maskAccountText))
             .map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)}`)
             .join(',\n');
           await opts.stream.write(sessionId, `{\n${metaEntries},\n  "rows": [\n`);
@@ -189,9 +190,7 @@ export async function exportUsageEventsStream(
           const parts: string[] = [];
           for (let i = 0; i < batch.length; i += 1) {
             const prefix = writtenCount + i > 0 ? ',\n    ' : '    ';
-            parts.push(`${prefix}${JSON.stringify(batch[i], (_key, value) =>
-              opts.maskAccountText && typeof value === 'string' ? opts.maskAccountText(value) : value
-            )}`);
+            parts.push(`${prefix}${JSON.stringify(redactUsageExport(batch[i], opts.maskAccountText))}`);
           }
           await opts.stream.write(sessionId, parts.join(''));
         }

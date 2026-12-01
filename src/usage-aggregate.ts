@@ -747,7 +747,9 @@ export function stepEventIndexBackfill(
             let activeN = readIntMeta('event_index_backfill_active_n', 0);
             const selectMissingBatch = db.prepare(
                 `SELECT e.event_key,
-                        (CASE WHEN ei.event_key IS NULL THEN 1 ELSE 0 END) AS is_missing
+                        (CASE WHEN ei.event_key IS NULL OR ei.last_seq <> COALESCE(
+                            (SELECT MAX(r.seq) FROM event_revisions r WHERE r.event_key=e.event_key), 0
+                        ) THEN 1 ELSE 0 END) AS is_missing
                  FROM events e
                  LEFT JOIN event_aliases a ON a.legacy_key=e.event_key
                  LEFT JOIN event_index ei ON ei.event_key=e.event_key
@@ -2442,13 +2444,12 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             }
             modelClause = `(${parts.join(' OR ')})`;
         }
-        const hasAliasCreatedSeq = (db.prepare('PRAGMA table_info(event_aliases)').all() as Array<{ name?: unknown }>)
-            .some(col => col.name === 'created_seq');
+        const hasAliasSequences = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='event_alias_sequences'").get());
         const conditions = [
             'r.seq<=?',
             'NOT EXISTS(SELECT 1 FROM event_revisions n WHERE n.event_key=r.event_key AND n.seq>r.seq AND n.seq<=?)',
-            hasAliasCreatedSeq
-                ? 'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key AND a.created_seq<=?)'
+            hasAliasSequences
+                ? 'NOT EXISTS(SELECT 1 FROM event_aliases a LEFT JOIN event_alias_sequences seq ON seq.legacy_key=a.legacy_key WHERE a.legacy_key=r.event_key AND COALESCE(seq.created_seq,0)<=?)'
                 : 'NOT EXISTS(SELECT 1 FROM event_aliases a WHERE a.legacy_key=r.event_key)',
             "COALESCE(json_extract(r.payload,'$.db_file'),'') NOT IN ('recovered_session.db','recovered_enterprise_session.db')",
             modelClause,
@@ -2456,7 +2457,7 @@ export function ledgerEventPage(db: DatabaseSync, options: {
         const params: Array<string | number> = [
             snapshot.revision,
             snapshot.revision,
-            ...(hasAliasCreatedSeq ? [snapshot.revision] : []),
+            ...(hasAliasSequences ? [snapshot.revision] : []),
             ...modelClauseParams,
         ];
         if (effectiveLiveFiles.length > 0) {

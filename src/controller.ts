@@ -68,6 +68,7 @@ export interface RemoteSessionState {
   quota: QuotaData | null;
   quotaOverview: Record<string, unknown> | null;
   observedAt: number | null;
+  initialProbeAttempted?: boolean;
   lastIdentityVerifiedAt: number | null;
   needsIdentityVerify?: boolean;
   disconnectedAt: number | null;
@@ -1140,6 +1141,8 @@ export class Controller {
         existing.disconnectedAt = null;
         existing.lastError = '';
         existing.needsIdentityVerify = true;
+        existing.initialProbeAttempted = false;
+        existing.observedAt = null;
       }
       existing.lastFocusedAt = Math.max(existing.lastFocusedAt, session.lastFocusedAt ?? 0);
       if (changed) this.remoteObservedVersion++;
@@ -1477,13 +1480,14 @@ export class Controller {
         if (!livePage?.rpcClient) {
           return;
         }
+        if (!options?.force && options?.onlyUnobserved && (entry.initialProbeAttempted || entry.observedAt !== null)) return;
         const cacheFresh =
           !options?.force &&
           entry.state === 'connected' &&
           !entry.probing &&
           Boolean(entry.email) &&
           entry.observedAt !== null &&
-          (options?.onlyUnobserved === true || nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
+          nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS;
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
             entry.matchedLocalAccountId = options.matchAccountId(entry.email);
@@ -1500,12 +1504,20 @@ export class Controller {
           return;
         }
 
+        const probeOrigin = entry.origin;
+        const currentConnection = () => {
+          const current = this.remoteSessions.get(entry.remoteKey);
+          return current === entry && current.origin === probeOrigin &&
+            current.state !== 'disconnected' && this.pages.get(livePage.targetId) === livePage && !livePage.detaching
+            ? current : undefined;
+        };
         const probeTask = (async () => {
           try {
             const probeNowMs = options?.nowMs ?? Date.now();
             const res = await livePage.rpcClient!.probeUserAndQuota();
-            const current = this.remoteSessions.get(entry.remoteKey);
+            const current = currentConnection();
             if (!current) return;
+            if (res.ok || res.reason !== 'context_unavailable') current.initialProbeAttempted = true;
             if (res.ok) {
               current.state = 'connected';
               current.probing = false;
@@ -1539,15 +1551,16 @@ export class Controller {
               this.remoteObservedVersion++;
             }
           } catch {
-            const current = this.remoteSessions.get(entry.remoteKey);
+            const current = currentConnection();
             if (current) {
+              current.initialProbeAttempted = true;
               current.probing = false;
               current.lastError = 'rpc_error';
               this.remoteObservedVersion++;
             }
           }
         })().finally(() => {
-          const current = this.remoteSessions.get(entry.remoteKey);
+          const current = currentConnection();
           if (current && current.probing && current.lastError) {
             current.probing = false;
           }

@@ -1,5 +1,6 @@
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createUsageExportMask } from '../lib/csv';
 import { Copy, Download, Info, RotateCw, Search } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { BrandIcons } from '../components/ModelIcon';
@@ -91,7 +92,7 @@ export function UsageLogModal({
   availableAccounts?: AvailableAccountUsageOption[];
   onClose: () => void;
 }) {
-  const { t, locale, isDark, config, sshEnvironments, showToast, maskText } = useApp();
+  const { t, locale, isDark, config, sshEnvironments, accounts, showToast, maskText } = useApp();
   const safeInitialAccountId = initialAccountId === 'unattributed' ? 'all' : initialAccountId;
   const [period, setPeriod] = useState<FixedUsagePeriodKey>(
     initialPeriod === 'custom' ? 'today' : initialPeriod,
@@ -429,7 +430,8 @@ export function UsageLogModal({
         query,
         initialSnapshotId: snapshotIdRef.current,
         defaultScope: scope || t('usage_log.scope.default'),
-        maskAccountText: config.privacyMaskAccounts ? maskText : undefined,
+        maskAccountText: config.privacyMaskAccounts
+          ? createUsageExportMask([...availableAccounts, ...accounts, ...sshEnvironments], accountId) : undefined,
         pageSize: EXPORT_PAGE_SIZE,
         signal: ac.signal,
         fetchPage: (payload) => backendRequest<UsageEventsReply>(payload),

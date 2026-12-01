@@ -1400,7 +1400,9 @@ async function run() {
     if (options?.nonBlocking) {
       sessions = controller.getRemoteSessionsSnapshot(nowMs);
       const needsBgProbe = sessions.some(
-        s => s.state === 'connected' && (!s.observedAt || (autoRefreshEnabled && nowMs - s.observedAt >= 30_000))
+        s => s.state === 'connected' && (autoRefreshEnabled
+          ? (!s.observedAt || nowMs - s.observedAt >= 30_000)
+          : !s.observedAt && !s.initialProbeAttempted)
       );
       if (needsBgProbe) {
         void controller.probeRemoteSessions({

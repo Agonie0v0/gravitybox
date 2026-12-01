@@ -11,19 +11,70 @@ enum UsageExportFormat {
     case csv
 }
 
+struct UsageExportPrivacy {
+    private static let identityKeys: Set<String> = [
+        "accountId", "account_id", "selectedAccountId", "selected_account_id",
+        "matchedLocalAccountId", "accountEmail", "account_email", "email",
+        "accountName", "account_name", "accountNickname", "account_nickname", "ownerEmail"
+    ]
+    private static let replacement = "•••"
+    private static let sentinels: Set<String> = ["", "all", "unattributed", "local"]
+    private let pattern: String
+
+    init(accounts: [[String: Any]], accountId: String = "") {
+        let keys = ["id", "email", "name", "label", "accountId", "accountEmail", "accountName", "displayName", "nickname", "account_id", "account_email", "account_name"]
+        let tokens = Set([accountId] + accounts.flatMap { account in keys.compactMap { account[$0] as? String } })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !Self.sentinels.contains($0.lowercased()) }
+            .sorted { $0.count > $1.count }
+            .map(NSRegularExpression.escapedPattern(for:))
+        pattern = (["[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"] + tokens).joined(separator: "|")
+    }
+
+    func text(_ raw: String) -> String {
+        raw.replacingOccurrences(of: pattern, with: Self.replacement, options: [.regularExpression, .caseInsensitive])
+    }
+
+    func account(_ raw: String) -> String {
+        Self.sentinels.contains(raw) ? raw : Self.replacement
+    }
+
+    func record(_ raw: [String: Any]) -> [String: Any] {
+        var safe: [String: Any] = [:]
+        let hasAccount = raw.keys.contains { Self.identityKeys.contains($0) }
+        for (key, value) in raw {
+            if let string = value as? String,
+               Self.identityKeys.contains(key) || (hasAccount && (key == "name" || key == "nickname")) {
+                safe[key] = account(string)
+            } else if key == "query", let string = value as? String {
+                safe[key] = string.isEmpty ? string : Self.replacement
+            } else {
+                safe[key] = redact(value)
+            }
+        }
+        return safe
+    }
+
+    private func redact(_ value: Any) -> Any {
+        if let string = value as? String { return text(string) }
+        if let record = value as? [String: Any] { return self.record(record) }
+        if let list = value as? [Any] { return list.map(redact) }
+        return value
+    }
+}
+
 enum UsageCsvExporter {
     private static let utf8Bom = "\u{FEFF}"
-    private static let formulaLeadingChars: Set<Character> = ["=", "+", "-", "@", "\t", "\r"]
+    private static let formulaLeadingChars: Set<Unicode.Scalar> = ["=", "+", "-", "@", "\t", "\r"]
 
     static func escapeCell(_ raw: String, numeric: Bool = false) -> String {
         var value = raw
         if !numeric {
-            let trimmed = value.trimmingCharacters(in: CharacterSet(charactersIn: " "))
-            if let first = trimmed.first, formulaLeadingChars.contains(first) {
+            if let first = value.unicodeScalars.first(where: { $0.value != 0x20 }), formulaLeadingChars.contains(first) {
                 value = "'" + value
             }
         }
-        let needsQuotes = value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")
+        let needsQuotes = value.unicodeScalars.contains { $0 == "," || $0 == "\"" || $0 == "\n" || $0 == "\r" }
         if needsQuotes {
             return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
         }
@@ -63,11 +114,6 @@ enum UsageCsvExporter {
         return String(format: "%.\(places)f", v)
     }
 
-    private static func sanitizeAccount(_ raw: String, maskPrivacy: Bool) -> String {
-        guard !raw.isEmpty else { return "" }
-        return AccountIdentity.maskEmailsInText(raw, knownEmails: [], masked: maskPrivacy)
-    }
-
     static func buildUsageSummaryCsv(
         report: [String: Any],
         period: String,
@@ -76,8 +122,12 @@ enum UsageCsvExporter {
         environmentId: String,
         accountId: String,
         effortSplit: Bool,
-        maskPrivacy: Bool
+        maskPrivacy: Bool,
+        privacy: UsageExportPrivacy? = nil
     ) -> String {
+        let redactor = privacy ?? (maskPrivacy ? UsageExportPrivacy(accounts: UsageFilterSupport.extractAvailableAccounts(from: report), accountId: accountId) : nil)
+        let report = redactor?.record(report) ?? report
+        let environmentId = redactor?.text(environmentId) ?? environmentId
         let summary = report["summary"] as? [String: Any] ?? [:]
         let rawByEffort = (report["byModelEffort"] as? [[String: Any]])
             ?? (report["by_model_effort"] as? [[String: Any]])
@@ -90,7 +140,7 @@ enum UsageCsvExporter {
         let useEffort = effortSplit && !rawByEffort.isEmpty
         let rows = useEffort ? rawByEffort : rawFolded
         let viewMode = useEffort ? "by_effort" : "folded"
-        let safeAccount = sanitizeAccount(accountId, maskPrivacy: maskPrivacy)
+        let safeAccount = redactor?.account(accountId) ?? accountId
 
         let header = [
             "period", "start_date", "end_date", "environment_id", "account_id", "view_mode",
@@ -202,8 +252,12 @@ enum UsageCsvExporter {
         environmentId: String,
         accountId: String,
         maskPrivacy: Bool,
-        isoFormatter: ISO8601DateFormatter
+        isoFormatter: ISO8601DateFormatter,
+        privacy: UsageExportPrivacy? = nil
     ) -> String {
+        let redactor = privacy ?? (maskPrivacy ? UsageExportPrivacy(accounts: [], accountId: accountId) : nil)
+        let row = redactor?.record(row) ?? row
+        let environmentId = redactor?.text(environmentId) ?? environmentId
         let ts: String
         if let iso = row["timestamp"] as? String, !iso.isEmpty {
             ts = iso
@@ -220,7 +274,7 @@ enum UsageCsvExporter {
         let rawAcc = stringField(row, ["accountEmail", "account_email", "accountId", "account_id"]).isEmpty
             ? accountId
             : stringField(row, ["accountEmail", "account_email", "accountId", "account_id"])
-        let safeAcc = sanitizeAccount(rawAcc, maskPrivacy: maskPrivacy)
+        let safeAcc = redactor?.account(rawAcc) ?? rawAcc
         let modelId = stringField(row, ["modelId", "model_id", "model", "rawModel", "raw_model"])
         let modelName = stringField(row, ["displayName", "display_name", "model"]).isEmpty
             ? modelId
@@ -269,16 +323,42 @@ enum UsageCsvExporter {
         period: String,
         environmentId: String,
         accountId: String,
-        maskPrivacy: Bool
+        maskPrivacy: Bool,
+        privacy: UsageExportPrivacy? = nil
     ) -> String {
         let isoFormatter = ISO8601DateFormatter()
         var lines: [String] = [usageEventsCsvHeader]
         lines.reserveCapacity(rows.count + 1)
         for row in rows {
-            lines.append(formatUsageEventCsvRow(row, period: period, environmentId: environmentId, accountId: accountId, maskPrivacy: maskPrivacy, isoFormatter: isoFormatter))
+            lines.append(formatUsageEventCsvRow(row, period: period, environmentId: environmentId, accountId: accountId, maskPrivacy: maskPrivacy, isoFormatter: isoFormatter, privacy: privacy))
         }
         return utf8Bom + lines.joined(separator: "\r\n") + "\r\n"
     }
+}
+
+private func canonicalPath(_ url: URL) -> URL {
+    let normalized = url.standardizedFileURL
+    // Resolve the existing parent even when the save destination does not exist yet.
+    let parent = normalized.deletingLastPathComponent().resolvingSymlinksInPath()
+    return parent.appendingPathComponent(normalized.lastPathComponent).resolvingSymlinksInPath().standardizedFileURL
+}
+
+func validateUsageExportDestination(_ target: URL, outside directories: [URL]) throws -> URL {
+    let canonical = canonicalPath(target)
+    let targetComponents = canonical.pathComponents.map { $0.lowercased() }
+    for dir in directories {
+        let protected = canonicalPath(dir).pathComponents.map { $0.lowercased() }
+        if targetComponents.starts(with: protected) {
+            throw NSError(domain: "GravityBoxExport", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: L10n.t("usage_log.export.protected_path")
+            ])
+        }
+    }
+    return canonical
+}
+
+private func usageExportProtectedDirectories(state: URL) -> [URL] {
+    [state, FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/GravityBox")]
 }
 
 final class UsageStreamingExportWriter {
@@ -311,30 +391,9 @@ final class UsageStreamingExportWriter {
         NSError(domain: "GravityBoxExport", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.t("usage_log.export.snapshot_changed")])
     }
 
-    private static func canonicalPath(_ url: URL) -> URL {
-        let normalized = url.standardizedFileURL
-        // Resolve the existing parent even when the save destination does not exist yet.
-        let parent = normalized.deletingLastPathComponent().resolvingSymlinksInPath()
-        return parent.appendingPathComponent(normalized.lastPathComponent).resolvingSymlinksInPath().standardizedFileURL
-    }
-
-    private static func validate(_ target: URL, outside directories: [URL]) throws -> URL {
-        let canonical = canonicalPath(target)
-        let targetComponents = canonical.pathComponents.map { $0.lowercased() }
-        for dir in directories {
-            let protected = canonicalPath(dir).pathComponents.map { $0.lowercased() }
-            if targetComponents.starts(with: protected) {
-                throw NSError(domain: "GravityBoxExport", code: 3, userInfo: [
-                    NSLocalizedDescriptionKey: L10n.t("usage_log.export.protected_path")
-                ])
-            }
-        }
-        return canonical
-    }
-
     init(targetURL: URL, format: UsageExportFormat, protectedDirectories: [URL]) throws {
         self.requestedTargetURL = targetURL
-        self.targetURL = try Self.validate(targetURL, outside: protectedDirectories)
+        self.targetURL = try validateUsageExportDestination(targetURL, outside: protectedDirectories)
         self.protectedDirectories = protectedDirectories
         self.format = format
         let parent = self.targetURL.deletingLastPathComponent()
@@ -358,13 +417,6 @@ final class UsageStreamingExportWriter {
         try handle.write(contentsOf: data)
     }
 
-    static func maskExportEmails(_ value: Any) -> Any {
-        if let text = value as? String { return AccountIdentity.maskEmailsInText(text, masked: true) }
-        if let record = value as? [String: Any] { return record.mapValues(maskExportEmails) }
-        if let list = value as? [Any] { return list.map(maskExportEmails) }
-        return value
-    }
-
     private static func jsonString(_ value: String) throws -> String {
         let data = try JSONSerialization.data(withJSONObject: [value], options: [])
         guard let arr = String(data: data, encoding: .utf8), arr.count >= 2 else {
@@ -383,7 +435,8 @@ final class UsageStreamingExportWriter {
         scope: String,
         generatedAt: Int,
         snapshotId: String,
-        total: Int
+        total: Int,
+        privacy: UsageExportPrivacy? = nil
     ) throws {
         guard !headerWritten else { return }
         headerWritten = true
@@ -392,12 +445,12 @@ final class UsageStreamingExportWriter {
             try writeUTF8("\u{FEFF}\(UsageCsvExporter.usageEventsCsvHeader)\r\n")
         case .json:
             var parts: [String] = [
-                "\"accountId\":\(try Self.jsonString(accountId))",
-                "\"environmentId\":\(try Self.jsonString(environmentId))",
+                "\"accountId\":\(try Self.jsonString(privacy?.account(accountId) ?? accountId))",
+                "\"environmentId\":\(try Self.jsonString(privacy?.text(environmentId) ?? environmentId))",
                 "\"generatedAt\":\(generatedAt)",
                 "\"period\":\(try Self.jsonString(period))",
-                "\"query\":\(try Self.jsonString(query))",
-                "\"scope\":\(try Self.jsonString(scope))",
+                "\"query\":\(try Self.jsonString(privacy == nil || query.isEmpty ? query : "•••"))",
+                "\"scope\":\(try Self.jsonString(privacy?.text(scope) ?? scope))",
                 "\"snapshotId\":\(try Self.jsonString(snapshotId))",
                 "\"total\":\(total)"
             ]
@@ -414,9 +467,11 @@ final class UsageStreamingExportWriter {
         period: String,
         environmentId: String,
         accountId: String,
-        maskPrivacy: Bool
+        maskPrivacy: Bool,
+        privacy: UsageExportPrivacy? = nil
     ) throws {
         guard !batch.isEmpty else { return }
+        let redactor = privacy ?? (maskPrivacy ? UsageExportPrivacy(accounts: [], accountId: accountId) : nil)
         switch format {
         case .csv:
             var chunk = ""
@@ -428,7 +483,8 @@ final class UsageStreamingExportWriter {
                     environmentId: environmentId,
                     accountId: accountId,
                     maskPrivacy: maskPrivacy,
-                    isoFormatter: isoFormatter
+                    isoFormatter: isoFormatter,
+                    privacy: redactor
                 )
                 chunk += "\r\n"
             }
@@ -441,7 +497,7 @@ final class UsageStreamingExportWriter {
                     chunk.append(contentsOf: ",\n".utf8)
                 }
                 chunk.append(contentsOf: "    ".utf8)
-                let exportRow = maskPrivacy ? Self.maskExportEmails(row) : row
+                let exportRow = redactor?.record(row) ?? row
                 let rowData = try JSONSerialization.data(withJSONObject: exportRow, options: [.sortedKeys])
                 chunk.append(rowData)
                 rowsWritten += 1
@@ -450,10 +506,21 @@ final class UsageStreamingExportWriter {
         }
     }
 
+    fileprivate static func save(_ data: Data, to url: URL, format: UsageExportFormat, protectedDirectories: [URL]) throws {
+        let writer = try UsageStreamingExportWriter(targetURL: url, format: format, protectedDirectories: protectedDirectories)
+        do {
+            try writer.writeData(data)
+            try writer.commit()
+        } catch {
+            writer.abort()
+            throw error
+        }
+    }
+
     func commit(beforePublish: (() -> Void)? = nil) throws {
         do {
             guard isOpen else { throw Self.closedError() }
-            if format == .json {
+            if format == .json && headerWritten {
                 try writeUTF8(rowsWritten > 0 ? "\n  ]\n}\n" : "  ]\n}\n")
             }
             try handle?.synchronize()
@@ -471,7 +538,7 @@ final class UsageStreamingExportWriter {
         cancelLock.lock()
         defer { cancelLock.unlock() }
         guard state == .open else { throw Self.closedError() }
-        let resolved = try Self.validate(requestedTargetURL, outside: protectedDirectories)
+        let resolved = try validateUsageExportDestination(requestedTargetURL, outside: protectedDirectories)
         guard resolved == targetURL else { throw Self.closedError() }
         state = .committing
         do {
@@ -498,6 +565,15 @@ final class UsageStreamingExportWriter {
 
 }
 
+func saveUsageCSV(_ csv: String, to url: URL, protectedDirectories: [URL]) throws {
+    try UsageStreamingExportWriter.save(Data(csv.utf8), to: url, format: .csv, protectedDirectories: protectedDirectories)
+}
+
+func saveUsageJSON(_ report: [String: Any], to url: URL, protectedDirectories: [URL]) throws {
+    let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+    try UsageStreamingExportWriter.save(data, to: url, format: .json, protectedDirectories: protectedDirectories)
+}
+
 func saveUsageCSV(_ csv: String, name: String, window: NSWindow, app: Assistant, onCompletion: ((Bool) -> Void)? = nil) {
     #if NATIVE_UI_TEST
     if let hook = saveUsageCSVTestHook {
@@ -514,12 +590,11 @@ func saveUsageCSV(_ csv: String, name: String, window: NSWindow, app: Assistant,
             onCompletion?(false)
             return
         }
+        let protectedDirectories = usageExportProtectedDirectories(state: app.state)
         DispatchQueue.global(qos: .userInitiated).async {
             let state = PerformanceSignpost.begin("UsageExportCsvWrite")
             let result = Result {
-                let data = Data(csv.utf8)
-                try data.write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                try saveUsageCSV(csv, to: url, protectedDirectories: protectedDirectories)
             }
             PerformanceSignpost.end("UsageExportCsvWrite", state)
             DispatchQueue.main.async {
@@ -550,12 +625,11 @@ func saveUsageJSON(_ report: [String: Any], name: String, window: NSWindow, app:
             onCompletion?(false)
             return
         }
+        let protectedDirectories = usageExportProtectedDirectories(state: app.state)
         DispatchQueue.global(qos: .userInitiated).async {
             let state = PerformanceSignpost.begin("UsageExportWrite")
             let result = Result {
-                let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
-                try data.write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                try saveUsageJSON(report, to: url, protectedDirectories: protectedDirectories)
             }
             PerformanceSignpost.end("UsageExportWrite", state)
             DispatchQueue.main.async {
@@ -1314,9 +1388,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             let writer: UsageStreamingExportWriter?
             if let targetURL {
                 do {
-                    let defaultState = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/GravityBox")
                     let created = try UsageStreamingExportWriter(
-                        targetURL: targetURL, format: format, protectedDirectories: [currentApp.state, defaultState]
+                        targetURL: targetURL, format: format, protectedDirectories: usageExportProtectedDirectories(state: currentApp.state)
                     )
                     writer = created
                     self.activeExportWriter = created
@@ -1343,6 +1416,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
 
             let exportPageSize = 500
             let maskPrivacy = AccountIdentity.isPrivacyMaskEnabled
+            let privacy = maskPrivacy ? UsageExportPrivacy(accounts: availableAccounts + currentApp.cachedAccounts + currentApp.remoteSessions, accountId: chosenAcc) : nil
             var collectedForTestHook: [[String: Any]] = []
             var writtenCount = 0
             var expectedTotal: Int?
@@ -1521,14 +1595,16 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                                         scope: scopeCopy,
                                         generatedAt: stamp,
                                         snapshotId: snapStr,
-                                        total: lockedTotal
+                                        total: lockedTotal,
+                                        privacy: privacy
                                     )
                                     try writer.appendRows(
                                         batch,
                                         period: chosenPeriod,
                                         environmentId: chosenEnv,
                                         accountId: chosenAcc,
-                                        maskPrivacy: maskPrivacy
+                                        maskPrivacy: maskPrivacy,
+                                        privacy: privacy
                                     )
                                     if isFinalPage {
                                         try writer.commit()
@@ -1588,9 +1664,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                                     "generatedAt": stamp,
                                     "snapshotId": snapshotID ?? "",
                                     "total": exportedCount,
-                                    "rows": maskPrivacy && format == .json
-                                        ? collectedForTestHook.map(UsageStreamingExportWriter.maskExportEmails)
-                                        : collectedForTestHook
+                                    "rows": collectedForTestHook
                                 ]
                                 if chosenCustom, let s = customStartDate, let e = customEndDate {
                                     exportDoc["startDate"] = s
@@ -1610,14 +1684,15 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                                 }
                                 switch format {
                                 case .json:
-                                    saveUsageJSON(exportDoc, name: defaultFilename, window: self.sheet, app: liveApp, onCompletion: onSaveDone)
+                                    saveUsageJSON(privacy?.record(exportDoc) ?? exportDoc, name: defaultFilename, window: self.sheet, app: liveApp, onCompletion: onSaveDone)
                                 case .csv:
                                     let csv = UsageCsvExporter.buildUsageEventsCsv(
                                         rows: collectedForTestHook,
                                         period: chosenPeriod,
                                         environmentId: chosenEnv,
                                         accountId: chosenAcc,
-                                        maskPrivacy: maskPrivacy
+                                        maskPrivacy: maskPrivacy,
+                                        privacy: privacy
                                     )
                                     saveUsageCSV(csv, name: defaultFilename, window: self.sheet, app: liveApp, onCompletion: onSaveDone)
                                 }

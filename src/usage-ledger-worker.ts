@@ -535,6 +535,46 @@ function findMatchingLegacyRows(
 
 const DEDUP_MAINTENANCE_KEY = 'dedup_legacy_aliases_v1';
 
+function prepareAliasWrite(db: DatabaseSync) {
+    const writeAlias = db.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)');
+    const writeSequence = db.prepare('INSERT OR REPLACE INTO event_alias_sequences VALUES(?,?)');
+    return (legacyKey: string, eventKey: string, createdSeq: number) => {
+        const result = writeAlias.run(legacyKey, eventKey);
+        writeSequence.run(legacyKey, createdSeq);
+        return result;
+    };
+}
+
+function ensureAliasSequenceSchema(db: DatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        db.exec('CREATE TABLE IF NOT EXISTS event_alias_sequences(legacy_key TEXT PRIMARY KEY, created_seq INTEGER NOT NULL DEFAULT 0)');
+        const columns = db.prepare('PRAGMA table_info(event_aliases)').all();
+        if (columns.some(column => column.name === 'created_seq')) {
+            db.exec(`
+                INSERT OR IGNORE INTO event_alias_sequences SELECT legacy_key, COALESCE(created_seq,0) FROM event_aliases;
+                CREATE TABLE event_aliases_two_columns(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);
+                INSERT INTO event_aliases_two_columns SELECT legacy_key,event_key FROM event_aliases;
+                DROP TABLE event_aliases;
+                ALTER TABLE event_aliases_two_columns RENAME TO event_aliases;
+            `);
+        }
+        // Old writers can still replace or delete an alias. Clear its sidecar even with recursive_triggers disabled.
+        db.exec(`
+            CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);
+            CREATE TRIGGER IF NOT EXISTS alias_sequence_on_insert BEFORE INSERT ON event_aliases
+            BEGIN DELETE FROM event_alias_sequences WHERE legacy_key=NEW.legacy_key; END;
+            CREATE TRIGGER IF NOT EXISTS alias_sequence_on_delete AFTER DELETE ON event_aliases
+            BEGIN DELETE FROM event_alias_sequences WHERE legacy_key=OLD.legacy_key; END;
+            DELETE FROM event_aliases WHERE legacy_key=event_key;
+            COMMIT;
+        `);
+    } catch (error) {
+        safeRollback(db);
+        throw error;
+    }
+}
+
 function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
     const done = db.prepare('SELECT last_run FROM ledger_maintenance WHERE key=?').get(DEDUP_MAINTENANCE_KEY);
     if (done) return;
@@ -581,7 +621,7 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
         }
     }
 
-    const alias = db.prepare('INSERT OR REPLACE INTO event_aliases(legacy_key,event_key,created_seq) VALUES(?,?,?)');
+    const alias = prepareAliasWrite(db);
     const redirectAlias = db.prepare('UPDATE event_aliases SET event_key=? WHERE event_key=?');
     const deleteSelfAlias = db.prepare('DELETE FROM event_aliases WHERE legacy_key=?');
     const copyLock = db.prepare('INSERT OR IGNORE INTO rate_locks(event_key,unit_price,usd) SELECT ?,unit_price,usd FROM rate_locks WHERE event_key=?');
@@ -656,10 +696,10 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
                 for (let i = 1; i < bucket.length; i++) {
                     const loser = bucket[i]!;
                     copyLock.run(winner.event_key, loser.event_key);
-                    alias.run(loser.event_key, winner.event_key, aliasSeq);
+                    alias(loser.event_key, winner.event_key, aliasSeq);
                     redirectAlias.run(winner.event_key, loser.event_key);
                 }
-                if (leg && leg !== winner.event_key) alias.run(leg, winner.event_key, aliasSeq);
+                if (leg && leg !== winner.event_key) alias(leg, winner.event_key, aliasSeq);
                 deleteSelfAlias.run(winner.event_key);
                 reconciledGroups++;
             }
@@ -904,8 +944,7 @@ function runRequest(payload: {
                 "CREATE INDEX IF NOT EXISTS revisions_key ON event_revisions(event_key,seq);",
                 "CREATE INDEX IF NOT EXISTS revisions_time ON event_revisions(timestamp,seq);",
                 "CREATE TABLE IF NOT EXISTS rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);",
-                "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL,created_seq INTEGER NOT NULL DEFAULT 0);",
-                "CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);",
+                "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);",
                 "CREATE TABLE IF NOT EXISTS rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);",
                 "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
                 "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
@@ -913,9 +952,8 @@ function runRequest(payload: {
                 "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
                 "CREATE TABLE IF NOT EXISTS local_source_receipts(source_id TEXT PRIMARY KEY, mtime_ms REAL NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, wal_mtime_ms REAL NOT NULL DEFAULT 0, wal_size INTEGER NOT NULL DEFAULT 0, projection_version INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
             ].join('\n'));
-            db.exec('DELETE FROM event_aliases WHERE legacy_key = event_key;');
+            ensureAliasSequenceSchema(db);
             if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
-            if (!(db.prepare('PRAGMA table_info(event_aliases)').all() as Array<{ name: string }>).some(column => column.name === 'created_seq')) db.exec('ALTER TABLE event_aliases ADD COLUMN created_seq INTEGER NOT NULL DEFAULT 0');
             db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
             ensureEventIndexSchema(db);
             db.prepare("INSERT OR IGNORE INTO ledger_meta(key,value) VALUES('ledger_instance_id', ?)").run(randomUUID());
@@ -967,18 +1005,20 @@ function runRequest(payload: {
                                   AND EXISTS (
                                       SELECT 1 FROM event_aliases a
                                       JOIN events ce ON ce.event_key = a.event_key
+                                      LEFT JOIN event_alias_sequences seq ON seq.legacy_key = a.legacy_key
                                       WHERE a.legacy_key = event_revisions.event_key
                                         AND a.legacy_key <> a.event_key
-                                        AND a.created_seq <= ?
+                                        AND COALESCE(seq.created_seq,0) <= ?
                                   )`).run(cutoff, cutoff);
                     // Remove superseded alias payload rows from events when no active pinned revision still references them.
                     db.prepare(`DELETE FROM events
                                 WHERE EXISTS (
                                     SELECT 1 FROM event_aliases a
                                     JOIN events ce ON ce.event_key = a.event_key
+                                    LEFT JOIN event_alias_sequences seq ON seq.legacy_key = a.legacy_key
                                     WHERE a.legacy_key = events.event_key
                                       AND a.legacy_key <> a.event_key
-                                      AND a.created_seq <= ?
+                                      AND COALESCE(seq.created_seq,0) <= ?
                                 )
                                 AND NOT EXISTS (
                                     SELECT 1 FROM event_revisions r
@@ -1227,7 +1267,7 @@ function runRequest(payload: {
         const previous = db.prepare('SELECT payload,observed_at FROM events WHERE event_key=?');
         const byLegacyKey = db.prepare("SELECT event_key,payload,observed_at FROM events WHERE json_extract(payload,'$.legacy_event_key')=? AND event_key<>?");
         const copyLock = db.prepare('INSERT OR IGNORE INTO rate_locks(event_key,unit_price,usd) SELECT ?,unit_price,usd FROM rate_locks WHERE event_key=?');
-        const alias = db.prepare('INSERT OR REPLACE INTO event_aliases(legacy_key,event_key,created_seq) VALUES(?,?,?)');
+        const alias = prepareAliasWrite(db);
         const redirectAlias = db.prepare('UPDATE event_aliases SET event_key=? WHERE event_key=?');
         const deleteSelfAlias = db.prepare('DELETE FROM event_aliases WHERE legacy_key=?');
         const selectCanonicalByAlias = db.prepare('SELECT a.event_key, e.payload, e.observed_at FROM event_aliases a JOIN events e ON e.event_key=a.event_key WHERE a.legacy_key=? AND a.event_key<>?');
@@ -1380,7 +1420,7 @@ function runRequest(payload: {
                 copiedLocks += Number(copyLock.run(targetKey, match.event_key).changes ?? 0);
                 const existing = selectExistingAlias.get(match.event_key) as { event_key?: unknown } | undefined;
                 if (!existing) {
-                    aliasesWritten += Number(alias.run(match.event_key, targetKey, effectiveSeq).changes ?? 0);
+                    aliasesWritten += Number(alias(match.event_key, targetKey, effectiveSeq).changes ?? 0);
                 } else if (existing.event_key !== targetKey) {
                     aliasesWritten += Number(redirectAlias.run(targetKey, String(existing.event_key)).changes ?? 0);
                 }
@@ -1390,7 +1430,7 @@ function runRequest(payload: {
             if (legacyKey && legacyKey !== targetKey) {
                 const existing = selectExistingAlias.get(legacyKey) as { event_key?: unknown } | undefined;
                 if (!existing) {
-                    aliasesWritten += Number(alias.run(legacyKey, targetKey, effectiveSeq).changes ?? 0);
+                    aliasesWritten += Number(alias(legacyKey, targetKey, effectiveSeq).changes ?? 0);
                 } else if (existing.event_key !== targetKey) {
                     aliasesWritten += Number(redirectAlias.run(targetKey, String(existing.event_key)).changes ?? 0);
                 }
@@ -1435,7 +1475,7 @@ function runRequest(payload: {
                                         canonicalRevSeq = Number(revInfo.lastInsertRowid ?? 0);
                                         upsertEventIndexIfNeeded({ ...mergedCanonical, event_key: existingCanonical.event_key }, canonicalRevSeq);
                                     }
-                                    aliasesWritten += Number(alias.run(event.legacy_event_key, existingCanonical.event_key, canonicalRevSeq).changes ?? 0);
+                                    aliasesWritten += Number(alias(event.legacy_event_key, existingCanonical.event_key, canonicalRevSeq).changes ?? 0);
                                 } else if (existingLegacy.event_key !== existingCanonical.event_key) {
                                     aliasesWritten += Number(redirectAlias.run(existingCanonical.event_key, String(existingLegacy.event_key)).changes ?? 0);
                                 }

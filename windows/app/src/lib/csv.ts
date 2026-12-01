@@ -3,6 +3,49 @@ import type { ModelUsageRaw, UsageEventRow, UsageSummaryReply } from './types';
 const UTF8_BOM = '\uFEFF';
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
+const PRIVATE_ACCOUNT_FIELDS = new Set([
+  'accountId', 'account_id', 'selectedAccountId', 'selected_account_id', 'matchedLocalAccountId',
+  'accountEmail', 'account_email', 'email', 'accountName', 'account_name', 'accountNickname', 'account_nickname',
+]);
+const ACCOUNT_SENTINELS = new Set(['', 'all', 'unattributed', 'local']);
+const REDACTED = '•••';
+
+function redactAccount(raw: string): string {
+  return ACCOUNT_SENTINELS.has(raw) ? raw : REDACTED;
+}
+
+export function createUsageExportMask(accounts: readonly object[], accountId: string): (text: string) => string {
+  const keys = ['id', 'email', 'name', 'label', 'accountId', 'accountEmail', 'accountName', 'displayName', 'nickname', 'account_id', 'account_email', 'account_name'];
+  const values = accounts.flatMap((account) => keys.map((key) => (account as Record<string, unknown>)[key]));
+  const tokens = [...new Set([accountId, ...values].filter((value): value is string => typeof value === 'string').map((value) => value.trim()))]
+    .filter((value) => !ACCOUNT_SENTINELS.has(value.toLowerCase()))
+    .sort((a, b) => b.length - a.length)
+    .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const pattern = new RegExp([String.raw`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`, ...tokens].join('|'), 'gi');
+  return (text) => text.replace(pattern, REDACTED);
+}
+
+export function redactUsageExport<T>(value: T, maskText?: (text: string) => string): T {
+  if (!maskText) return value;
+  const mask = maskText;
+  function redact(item: unknown): unknown {
+    if (typeof item === 'string') return mask(item);
+    if (Array.isArray(item)) return item.map(redact);
+    if (item && typeof item === 'object') {
+      const fields = Object.entries(item);
+      const hasAccount = fields.some(([key]) => PRIVATE_ACCOUNT_FIELDS.has(key));
+      return Object.fromEntries(fields.map(([key, field]) => [
+        key,
+        typeof field === 'string' && (PRIVATE_ACCOUNT_FIELDS.has(key) || (hasAccount && ['name', 'nickname'].includes(key)))
+          ? redactAccount(field)
+          : key === 'query' && typeof field === 'string' && field ? REDACTED : redact(field),
+      ]));
+    }
+    return item;
+  }
+  return redact(value) as T;
+}
+
 /** RFC 4180 escaping with spreadsheet formula-injection neutralization for text cells. */
 export function escapeCsvCell(raw: string | number | null | undefined, numeric = false): string {
   let value = raw === null || raw === undefined ? '' : String(raw);
@@ -69,7 +112,9 @@ export function buildUsageSummaryCsv(params: {
   effortSplit: boolean;
   maskAccountText?: (value: string) => string;
 }): string {
-  const { report, period, startDate, endDate, environmentId, accountId, effortSplit, maskAccountText } = params;
+  const { period, startDate, endDate, accountId, effortSplit, maskAccountText } = params;
+  const report = redactUsageExport(params.report, maskAccountText);
+  const environmentId = maskAccountText ? maskAccountText(params.environmentId) : params.environmentId;
   const summary = (report.summary ?? {}) as unknown as Record<string, unknown>;
   const reportRec = report as unknown as Record<string, unknown>;
   const rawByEffort: ModelUsageRaw[] = Array.isArray(report.byModelEffort)
@@ -85,7 +130,7 @@ export function buildUsageSummaryCsv(params: {
   const useEffort = effortSplit && rawByEffort.length > 0;
   const rows = useEffort ? rawByEffort : rawFolded;
   const viewMode = useEffort ? 'by_effort' : 'folded';
-  const safeAccount = maskAccountText ? maskAccountText(accountId) : accountId;
+  const safeAccount = maskAccountText ? redactAccount(accountId) : accountId;
 
   const header = [
     'period',
@@ -227,7 +272,9 @@ export function formatUsageEventCsvRow(params: {
   accountId: string;
   maskAccountText?: (value: string) => string;
 }): string {
-  const { row, period, environmentId, accountId, maskAccountText } = params;
+  const { period, accountId, maskAccountText } = params;
+  const row = redactUsageExport(params.row, maskAccountText);
+  const environmentId = maskAccountText ? maskAccountText(params.environmentId) : params.environmentId;
   const rec = row as unknown as Record<string, unknown>;
   let ts = strField(rec, ['timestamp', 'createdAt', 'created_at', 'timeLabel']);
   if (!ts) {
@@ -240,7 +287,7 @@ export function formatUsageEventCsvRow(params: {
   const rowEnv = strField(rec, ['environmentId', 'environment_id']) || environmentId;
   const rowEnvLabel = strField(rec, ['environmentLabel', 'environment_label', 'hostLabel', 'host_label', 'remoteHostLabel', 'remote_host_label']);
   const rawAcc = strField(rec, ['accountEmail', 'account_email', 'accountId', 'account_id']) || accountId;
-  const safeAcc = maskAccountText ? maskAccountText(rawAcc) : rawAcc;
+  const safeAcc = maskAccountText ? redactAccount(rawAcc) : rawAcc;
   const modelId = strField(rec, ['modelId', 'model_id', 'model', 'rawModel', 'raw_model']);
   const modelName = strField(rec, ['displayName', 'display_name', 'model']) || modelId;
   const effort = strField(rec, ['thinkingEffort', 'thinking_effort']);

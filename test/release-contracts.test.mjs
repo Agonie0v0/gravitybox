@@ -400,3 +400,9 @@ describeContractGroup("发行完整性 · release-1.1.1-contracts", { concurrenc
     assert.ok(usesCount >= 3);
   });
 });
+
+test('Windows workflow uploads its checkout-bound provenance manifest', async () => {
+  const workflow = await readFile(new URL('../.github/workflows/package-windows.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /node windows\/tools\/release-manifest\.mjs --installer/);
+  assert.match(workflow, /成品\/release-manifest-win\.json/);
+});

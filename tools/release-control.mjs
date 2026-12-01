@@ -25,10 +25,12 @@ export function releaseAssetNames(version) {
   return [dmg, `${dmg}.sha256`, 'release-manifest.json'];
 }
 
+const WINDOWS_RELEASE_MANIFEST = 'release-manifest-win.json';
+
 export function optionalReleaseAssetNames(version) {
   const zip = `GravityBox-${version}-win-x64.zip`;
   const installer = `GravityBox-${version}-win-x64-setup.exe`;
-  return [zip, `${zip}.sha256`, installer, `${installer}.sha256`];
+  return [zip, `${zip}.sha256`, installer, `${installer}.sha256`, WINDOWS_RELEASE_MANIFEST];
 }
 
 export function assertNewRelease(release) {
@@ -64,7 +66,8 @@ export function validateDraft(release, tag, { requireAllPlatforms = false } = {}
   const hasDuplicates = nameSet.size !== names.length;
   const hasUnexpected = names.some(name => !allowed.has(name));
   const hasOrphanSidecar = optional.some(name => name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(name.slice(0, -'.sha256'.length)));
-  const hasMissingOptionalSidecar = optional.some(name => !name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(`${name}.sha256`));
+  const winPackages = optional.filter(name => /\.(zip|exe)$/.test(name));
+  const hasMissingOptionalSidecar = winPackages.some(name => nameSet.has(name) && !nameSet.has(`${name}.sha256`));
   if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || hasMissingOptionalSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复、缺少 sha256 校验文件或包含非预期文件');
   if (requireAllPlatforms && assets.some(a => !/^sha256:[0-9a-f]{64}$/.test(a.digest ?? ''))) {
     throw Error('草稿附件缺少有效的 SHA-256 摘要');
@@ -131,14 +134,34 @@ export async function verifyAcceptedFiles(directory, context, expectedHash) {
   const sidecar = parseSha256Sidecar(await readFile(join(directory, sidecarName), 'utf8'), dmgName);
   const actual = await fileSha256(join(directory, dmgName));
   if (actual !== expectedHash || actual !== manifest.dmg.sha256 || actual !== sidecar.hash) throw Error('实际 DMG、校验文件、发布清单或人工验收的 SHA-256 不一致');
-  for (const optionalPkg of optionalReleaseAssetNames(context.version).filter(name => !name.endsWith('.sha256'))) {
-    const pkgPath = join(directory, optionalPkg);
-    const sidecarPath = join(directory, `${optionalPkg}.sha256`);
+  const [zipName, , installerName] = optionalReleaseAssetNames(context.version);
+  const present = {};
+  for (const [role, name] of [['zip', zipName], ['installer', installerName]]) {
+    const pkgPath = join(directory, name);
+    const sidecarPath = `${pkgPath}.sha256`;
     const hasPkg = await fileExists(pkgPath);
     const hasSidecar = await fileExists(sidecarPath);
-    if (hasSidecar && !hasPkg) throw Error(`缺少 ${optionalPkg}，无法匹配其 sha256 校验文件`);
-    if (hasPkg && !hasSidecar) throw Error(`缺少 ${optionalPkg}.sha256 校验文件，禁止发布不可校验的 Windows 发行包`);
-    if (hasPkg && hasSidecar) await verifySha256Sidecar(pkgPath, { sidecarPath });
+    if (hasSidecar && !hasPkg) throw Error(`缺少 ${name}，无法匹配其 sha256 校验文件`);
+    if (hasPkg && !hasSidecar) throw Error(`缺少 ${name}.sha256 校验文件，禁止发布不可校验的 Windows 发行包`);
+    if (hasPkg) present[role] = { name, sha256: (await verifySha256Sidecar(pkgPath, { sidecarPath })).hash };
+  }
+  const winManifestPath = join(directory, WINDOWS_RELEASE_MANIFEST);
+  const hasWinManifest = await fileExists(winManifestPath);
+  if (present.zip || present.installer || hasWinManifest) {
+    if (!hasWinManifest) throw Error(`缺少 Windows 构建来源清单 ${WINDOWS_RELEASE_MANIFEST}`);
+    const winManifest = JSON.parse(await readFile(winManifestPath, 'utf8'));
+    if (winManifest?.schema !== 1 || winManifest.version !== context.version ||
+        !/^[0-9a-f]{64}$/.test(winManifest.windowsDigest ?? '') || !present.zip) {
+      throw Error('Windows 构建来源清单或附件格式无效');
+    }
+    if (winManifest.commit !== context.commit) throw Error('Windows 构建提交与标签提交不一致');
+    for (const role of ['zip', 'installer']) {
+      const expected = present[role];
+      const recorded = winManifest.assets?.[role];
+      if (expected ? recorded?.name !== expected.name || recorded.sha256 !== expected.sha256 : recorded !== undefined) {
+        throw Error(`Windows 构建来源清单的 ${role} 与实际附件 SHA-256 不一致`);
+      }
+    }
   }
   return actual;
 }

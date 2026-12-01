@@ -1,7 +1,7 @@
 import { ALLOWED_DATA_DIRECTORY_NAMES, type DataDirectoryName } from './application-target.js';
 import { lstat, readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { atomicJson, atomicText } from './files.js';
@@ -180,6 +180,7 @@ export class UsageStatsManager {
     rateLocksRevision: number;
     pricingRevision: string;
   } | null = null;
+  private readonly memoryCursorKey = randomBytes(32);
   private knownAccounts: Array<{ id: string; email: string; name?: string | null }> = [];
   private remoteSyncRevision = 0;
   private onlineRemoteEnvironments: KnownEnvironmentContext[] = [];
@@ -2281,11 +2282,12 @@ export class UsageStatsManager {
       }
       return matcher(e.model, e.thinking_effort);
     });
+    let targetEmail: string | null = null;
     if (effectiveAccountId === 'unattributed') {
       events = events.filter(e => !e.account_id && !e.account_email);
     } else if (effectiveAccountId && effectiveAccountId !== 'all') {
       const targetOpt = this.knownAccounts.find(a => a.id === effectiveAccountId || (a.email && a.email.toLowerCase() === effectiveAccountId.toLowerCase()));
-      const targetEmail = targetOpt?.email?.toLowerCase() || (effectiveAccountId.includes('@') ? effectiveAccountId.toLowerCase() : null);
+      targetEmail = targetOpt?.email?.toLowerCase() || (effectiveAccountId.includes('@') ? effectiveAccountId.toLowerCase() : null);
       events = events.filter(e => {
         if (e.account_id && e.account_id === effectiveAccountId) return true;
         if (targetEmail && e.account_email && e.account_email.toLowerCase() === targetEmail) return true;
@@ -2295,20 +2297,28 @@ export class UsageStatsManager {
     if (effectiveEnvironmentId && effectiveEnvironmentId !== 'all') {
       events = events.filter(e => normalizeEventEnvironment(e).id === effectiveEnvironmentId);
     }
-    const cleanCursor = typeof cursor === 'string' && cursor.trim().length > 0 ? cursor.trim() : undefined;
+    const scopeDigest = createHash('sha256').update(JSON.stringify([
+      summary.snapshot_id, summary.generated_at, period, cutoff, upper, query,
+      effectiveAccountId, targetEmail, effectiveEnvironmentId, events.length,
+    ])).digest('base64url');
+    const signOffset = (nextOffset: number) => createHmac('sha256', this.memoryCursorKey)
+      .update(JSON.stringify([scopeDigest, nextOffset])).digest('base64url');
     let safeOffset = Math.max(0, Math.floor(offset) || 0);
-    if (cleanCursor) {
-      let decodedNextOffset: number | null = null;
+    if (typeof cursor === 'string' && cursor.trim()) {
       try {
-        const parsed = JSON.parse(Buffer.from(cleanCursor, 'base64url').toString('utf8')) as Record<string, unknown>;
-        if (parsed?.k === 'mem' && typeof parsed.nextOffset === 'number' && Number.isSafeInteger(parsed.nextOffset) && parsed.nextOffset >= 0) {
-          decodedNextOffset = parsed.nextOffset;
+        const parsed = JSON.parse(Buffer.from(cursor.trim(), 'base64url').toString('utf8')) as Record<string, unknown>;
+        const nextOffset = parsed.nextOffset;
+        if (parsed.k !== 'mem' || parsed.f !== scopeDigest || typeof parsed.sig !== 'string' ||
+          typeof nextOffset !== 'number' || !Number.isSafeInteger(nextOffset) || nextOffset < 0 || nextOffset >= events.length) {
+          throw new Error();
         }
-      } catch {}
-      if (decodedNextOffset === null) {
+        const actual = Buffer.from(parsed.sig);
+        const expected = Buffer.from(signOffset(nextOffset));
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new Error();
+        safeOffset = nextOffset;
+      } catch {
         throw Error(bt('usage.err.snapshot_expired'));
       }
-      safeOffset = decodedNextOffset;
     }
     const safeLimit = Math.min(500, Math.max(1, Math.floor(limit) || 200));
     const pricingSource = rawPricing ?? prices;
@@ -2352,8 +2362,9 @@ export class UsageStatsManager {
       await this.saveRateLocks().catch(() => {});
     }
     const hasMore = safeOffset + rows.length < events.length;
+    const nextOffset = safeOffset + rows.length;
     const nextCursor = hasMore
-      ? Buffer.from(JSON.stringify({ k: 'mem', nextOffset: safeOffset + rows.length }), 'utf8').toString('base64url')
+      ? Buffer.from(JSON.stringify({ k: 'mem', nextOffset, f: scopeDigest, sig: signOffset(nextOffset) }), 'utf8').toString('base64url')
       : null;
     return { rows, total: events.length, offset: safeOffset, limit: safeLimit, next_cursor: nextCursor, has_more: hasMore, generated_at: summary.generated_at, snapshot_id: summary.snapshot_id, availability: summary.availability, scope: summary.scan_scope_description };
   }
