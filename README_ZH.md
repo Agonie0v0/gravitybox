@@ -36,7 +36,7 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/hero-dark.png" />
     <img src="assets/screenshots/hero.png" alt="GravityBox 主控制台与常驻菜单栏浮窗" width="100%" />
   </picture>
-  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗 · <a href="#安装与平台">安装方式：Homebrew / Scoop / Releases ↓</a></em></sub>
+  <sub><em>macOS 原生主控制台与菜单栏浮窗（Swift 6 / AppKit，跟随深浅色模式）— Windows x64 端提供功能对等的 Tauri 2 / React 控制台与系统托盘浮窗</em><br /><a href="#安装与平台">安装方式：Homebrew · Scoop · Releases ↓</a></sub>
 </div>
 
 ---
@@ -271,10 +271,10 @@
 
 需配合官方正式版 **Antigravity** 使用（各版本 Windows 验收状态见 [`CHANGELOG.md`](./CHANGELOG.md)）。
 
-**macOS 14+ (Apple Silicon)** — Homebrew Cask（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg`）：
+**macOS 14+ (Apple Silicon)** — Homebrew Cask（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `arm64.dmg`；开源版采用本地签名，首次运行前执行一次 `xattr -cr` 放行 Gatekeeper）：
 ```bash
 brew install --cask enzoo404/tap/gravitybox
-xattr -cr /Applications/GravityBox.app   # 开源版采用本地签名，首次运行前放行一次 Gatekeeper
+xattr -cr /Applications/GravityBox.app
 ```
 
 **Windows 10/11 (x64 · Preview)** — Scoop 便携包（或从 [Releases](https://github.com/Enzoo404/gravitybox/releases/latest) 下载 `-setup.exe` / `.zip`；需系统 WebView2 运行时）：
