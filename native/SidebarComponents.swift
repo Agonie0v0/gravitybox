@@ -202,7 +202,7 @@ final class SidebarLaunchButton: NSButton {
         let accentTint = Design.activeBlue
         if isUpdatePrompt {
             iconView.contentTintColor = accentTint
-            titleField.textColor = isDark ? .white : Design.blue
+            titleField.textColor = accentTint
             badgeLabel.textColor = Design.dynamicAlpha(accentTint, 0.82, 0.88)
         } else {
             iconView.contentTintColor = active ? accentTint : Design.secondary

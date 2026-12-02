@@ -1532,14 +1532,15 @@ import Cocoa
             sha256URL: nil
         ))
         aboutPage.refreshUpdateState()
-        check(!aboutPage.installNowBtn.isHidden && aboutPage.updateStatusLabel.stringValue.contains("v1.1.0"), "About page must display inline update prompt and 立即更新 button when update is available")
-        check(assistant.installUpdateButton?.isHidden == false && assistant.installUpdateButton?.title == "安装更新" && assistant.installUpdateButton?.badgeText == "v1.1.0" && assistant.installUpdateButton?.isUpdatePrompt == true, "Sidebar must display 安装更新 prompt capsule above 打开 Antigravity when update is available")
+        check(!aboutPage.installNowBtn.isHidden && aboutPage.installNowBtn.title == "查看更新" && aboutPage.updateStatusLabel.stringValue.contains("v1.1.0"), "About page must display inline update prompt and 查看更新 button when update is available")
+        check(aboutPage.updateMetaLabel.isHidden && aboutPage.updateMetaLabel.stringValue.isEmpty, "About page must omit published date metadata when update is available")
+        check(assistant.installUpdateButton?.isHidden == false && assistant.installUpdateButton?.title == "发现新版本" && assistant.installUpdateButton?.badgeText == "" && assistant.installUpdateButton?.isUpdatePrompt == true, "Sidebar must display clean 发现新版本 prompt capsule without version suffix above 打开 Antigravity when update is available")
         if let installBtn = assistant.installUpdateButton, let openBtn = assistant.launchApplicationButton, let bStack = installBtn.superview as? NSStackView {
             let installIdx = bStack.arrangedSubviews.firstIndex(of: installBtn) ?? -1
             let openIdx = bStack.arrangedSubviews.firstIndex(of: openBtn) ?? -1
-            check(installIdx >= 0 && openIdx == installIdx + 1, "安装更新 capsule must sit directly above 打开 Antigravity in sidebar bottomStack")
+            check(installIdx >= 0 && openIdx == installIdx + 1, "发现新版本 capsule must sit directly above 打开 Antigravity in sidebar bottomStack")
         }
-        // Capture Hero/Overview with sidebar 安装更新 capsule visible
+        // Capture Hero/Overview with sidebar 发现新版本 capsule visible
         assistant.selectPage(0); window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 960, height: 640)), display: true); pump()
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
@@ -1547,7 +1548,7 @@ import Cocoa
             try capture(window.contentView!, output.appendingPathComponent("\(theme)-hero-install-update-capsule.png"))
         }
         assistant.selectPage(4); pump()
-        check(aboutPage.releaseNotesBtn.title == "更新日志 ↗" && !aboutPage.releaseNotesBtn.isHidden, "About page must display 更新日志 ↗ button when release is available")
+        check(aboutPage.releaseNotesBtn.isHidden, "About page must hide standalone releaseNotesBtn since release notes live inside UpdateSheetController")
         if let rel = assistant.updateManager.availableRelease {
             let formattedNotes = AppUpdateManager.formatReleaseNotes(rel.changelog)
             check(formattedNotes.contains("• 新增 GitHub Release 检查更新"), "Release notes formatter must format markdown list items into bullets")
@@ -1663,14 +1664,65 @@ import Cocoa
             dmgURL: nil,
             sha256URL: nil
         )
-        assistant.updateManager.simulateDownloading(sampleRelease)
+        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 45, completedBytes: 18_874_368, totalBytes: 41_943_040)
         aboutPage.refreshUpdateState()
-        check(aboutPage.cancelDownloadBtn.isHidden == false && aboutPage.updateMetaLabel.stringValue == "下载中", "About page downloading state must show cancel button and 下载中")
+        check(aboutPage.cancelDownloadBtn.isHidden == false && aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看进度" && aboutPage.updateMetaLabel.stringValue == "下载中 45%", "About page downloading state must show 查看进度, cancel button and 下载中 45%")
 
         let fakeReadyDMG = state.appendingPathComponent("fake-ready.dmg")
         assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
         aboutPage.refreshUpdateState()
-        check(aboutPage.installNowBtn.isHidden == false && aboutPage.updateMetaLabel.stringValue == "已校验", "About page readyToInstall state must show installNowBtn and 已校验")
+        check(aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看更新" && aboutPage.updateMetaLabel.isHidden, "About page readyToInstall state must show 查看更新 and omit redundant verified badge")
+
+        // Verify UpdateSheetController 4 states & non-intrusive Star policy (3-version cap + click-to-dismiss)
+        do {
+            var starCfg = AppConfiguration()
+            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Fresh config must allow Star CTA for v1.3.2")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "v1.3.2") == true, "Recording v1.3.2 exposure must return true")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.2") == false, "Duplicate v1.3.2 exposure must not consume another slot")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.3") == true, "Recording v1.3.3 exposure must succeed")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.4") == true, "Recording v1.3.4 exposure must succeed")
+            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.4"), "Already-shown version must stay eligible within same release")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.5"), "4th distinct version must auto-hide Star CTA")
+            starCfg = AppConfiguration()
+            check(starCfg.markStarPromptDismissed() == true, "Clicking Star must mark starPromptDismissed")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Clicked Star must immediately hide Star CTA for all versions")
+
+            assistant.configuration.value.starPromptDismissed = false
+            assistant.configuration.value.starPromptShownVersions = []
+            aboutPage.refreshStarButtonAppearance()
+            check(aboutPage.githubStarBtn.softAccentTint != nil, "About Star button must use warm accent before clicked")
+
+            // State 1: Available (not downloaded) -> pure release notes, no Star button
+            assistant.updateManager.simulateRelease(sampleRelease)
+            assistant.presentUpdateSheet(); pump()
+            let updateSheet = assistant.updateSheetController!
+            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesAvailable, "Clicking sidebar/about update must open UpdateSheetController in notesAvailable mode")
+            check(updateSheet.notesTitleLabel.stringValue == "发现新版本" && updateSheet.notesVersionPill.title == "v1.1.0" && updateSheet.fullNotesLinkBtn.title == "完整日志 ↗", "UpdateSheet notesAvailable header must show title, version badge, and top-right 完整日志 ↗")
+            check(updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "立即更新", "Un-downloaded update notes sheet must hide Star button and show 立即更新")
+
+            // State 2: Downloading -> blue progress + Star button
+            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 60, completedBytes: 25_165_824, totalBytes: 41_943_040)
+            pump()
+            check(updateSheet.displayMode == .progressDownloading && !updateSheet.progressStarBtn.isHidden && updateSheet.progressActionBtn.title == "取消下载", "Downloading state in sheet must show progress, Star CTA and 取消下载")
+            check(assistant.configuration.value.starPromptShownVersions == ["1.1.0"], "Showing Star CTA in update sheet must record version exposure")
+
+            // State 3: Download completed while sheet open -> progressReady with blue 已就绪 pill & 重启并安装
+            assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
+            pump()
+            check(updateSheet.displayMode == .progressReady && !updateSheet.progressReadyPill.isHidden && updateSheet.progressActionBtn.title == "重启并安装", "Completed download in sheet must show 已就绪 pill and 重启并安装")
+
+            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after download flow")
+
+            // State 4: Pre-downloaded silent ready -> opens directly in notesPreDownloadedReady with Star CTA + 重启并安装
+            assistant.presentUpdateSheet(); pump()
+            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesPreDownloadedReady, "Opening sheet for pre-downloaded release must enter notesPreDownloadedReady")
+            check(updateSheet.notesTitleLabel.stringValue == "更新已就绪" && !updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "重启并安装", "Pre-downloaded sheet must show 更新已就绪, Star CTA, and 重启并安装")
+
+            // Clicking Star permanently hides CTA in sheet and softens About Star button
+            assistant.recordStarPromptClicked(); pump()
+            check(assistant.configuration.value.starPromptDismissed == true && updateSheet.notesStarBtn.isHidden && aboutPage.githubStarBtn.softAccentTint == nil, "Clicking Star must permanently hide sheet CTA and soften About Star button")
+            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after pre-downloaded verification")
+        }
 
         assistant.updateManager.simulateFailed("本地校验异常")
         aboutPage.refreshUpdateState()
@@ -1679,11 +1731,10 @@ import Cocoa
         check(!aboutPage.versionSpecLabel.stringValue.isEmpty, "About page versionSpecLabel must not be empty")
         check(aboutPage.versionSpecLabel.stringValue.contains("Antigravity") && !aboutPage.versionSpecLabel.stringValue.contains("Build "), "About page versionSpecLabel must display Antigravity version without Build number")
         let aboutTexts = allTextValues(aboutPage.view)
-        check(aboutTexts.contains("自动检查更新") && aboutTexts.contains("运行信息") && aboutTexts.contains("目标应用") && aboutTexts.contains("GravityBox 数据目录"), "Simplified About page must render 自动检查更新, 运行信息, 目标应用 and GravityBox 数据目录")
+        check(aboutTexts.contains("自动检查更新") && aboutTexts.contains("运行信息") && aboutTexts.contains("开源与支持") && aboutTexts.contains("目标应用") && aboutTexts.contains("GravityBox 数据目录"), "Simplified About page must render 自动检查更新, 运行信息, 开源与支持, 目标应用 and GravityBox 数据目录")
         let aboutArchPill = "macOS · \(AppUpdateManager.releaseArchSuffix)"
         check(!aboutTexts.contains("系统环境") && !aboutTexts.contains("构建与环境") && !aboutTexts.contains("本地数据与隐私原则") && !aboutTexts.contains(aboutArchPill) && !aboutTexts.contains { $0.contains("查看历史发行版本") }, "Simplified About page must omit redundant OS, build, privacy, arch pill and Releases subtitle rows")
         check(aboutPage.revealDataBtn.title == "在访达中显示", "About page revealDataBtn title must be 在访达中显示")
-        check(aboutPage.githubReleasesBtn.title == "Releases", "About page githubReleasesBtn title must be Releases")
         check(aboutPage.githubIssuesBtn.title == "Issues", "About page githubIssuesBtn title must be Issues")
         check(aboutPage.githubStarBtn.title == "Star", "About page githubStarBtn title must be Star")
 

@@ -59,6 +59,7 @@ import type {
   UsageSummaryReply,
 } from '../lib/types';
 import type { ToastMessage } from '../components/Toast';
+import { readStarPromptDismissed, writeStarPromptDismissed } from '../lib/starPrompt';
 
 export interface UpdateCheckState {
   status: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed';
@@ -66,6 +67,7 @@ export interface UpdateCheckState {
   latestVersion?: string | null;
   releaseUrl?: string | null;
   publishedAt?: string | null;
+  changelog?: string | null;
   error?: string;
   checkedAt?: number;
 }
@@ -140,6 +142,11 @@ interface AppContextValue {
   activeSshHosts: string[];
   remoteSyncing: boolean;
   updateCheck: UpdateCheckState;
+  updateModalOpen: boolean;
+  openUpdateModal: () => void;
+  closeUpdateModal: () => void;
+  starPromptDismissed: boolean;
+  markStarClicked: () => void;
 
   quotaRefreshing: boolean;
   refreshingAccountIds: Set<string>;
@@ -232,6 +239,15 @@ export function AppProvider({
   const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [remoteSyncing, setRemoteSyncing] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({ status: 'idle' });
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [starPromptDismissed, setStarPromptDismissed] = useState<boolean>(() => readStarPromptDismissed());
+
+  const openUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
+  const closeUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
+  const markStarClicked = useCallback(() => {
+    writeStarPromptDismissed();
+    setStarPromptDismissed(true);
+  }, []);
   const [configLoaded, setConfigLoaded] = useState(false);
 
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
@@ -648,6 +664,7 @@ export function AppProvider({
             latestVersion: res.latestVersion ?? null,
             releaseUrl: res.releaseUrl ?? null,
             publishedAt: res.publishedAt ?? null,
+            changelog: res.changelog ?? null,
             checkedAt,
           });
         } else {
@@ -1529,6 +1546,11 @@ export function AppProvider({
       activeSshHosts,
       remoteSyncing,
       updateCheck,
+      updateModalOpen,
+      openUpdateModal,
+      closeUpdateModal,
+      starPromptDismissed,
+      markStarClicked,
       quotaRefreshing,
       refreshingAccountIds,
       relaunching,
@@ -1593,6 +1615,11 @@ export function AppProvider({
       activeSshHosts,
       remoteSyncing,
       updateCheck,
+      updateModalOpen,
+      openUpdateModal,
+      closeUpdateModal,
+      starPromptDismissed,
+      markStarClicked,
       quotaRefreshing,
       refreshingAccountIds,
       relaunching,

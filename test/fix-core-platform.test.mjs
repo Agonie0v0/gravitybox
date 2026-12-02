@@ -403,6 +403,22 @@ test('VC-P1-29: checkLatestGitHubRelease 严格 HTTPS-only、零遥测、校验 
     error: null,
   });
 
+  // 携带 release body 时应透出 trimmed changelog 供更新说明弹窗使用
+  const withNotes = await checkLatestGitHubRelease({
+    currentVersion: '1.3.0',
+    fetchImpl: async () => new Response(
+      JSON.stringify({
+        tag_name: 'v1.4.0',
+        html_url: 'https://github.com/Enzoo404/gravitybox/releases/tag/v1.4.0',
+        published_at: '2026-12-01T00:00:00Z',
+        body: '  - 优化更新弹窗  ',
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ),
+  });
+  assert.equal(withNotes.ok, true);
+  assert.equal(withNotes.changelog, '- 优化更新弹窗');
+
   // 严格拦截 https -> http 302 降级重定向，绝不向 http:// 发出第二跳请求
   const downgradeUrls = [];
   const downgradeRes = await checkLatestGitHubRelease({

@@ -31,6 +31,7 @@ export interface ReleaseUpdateCheckReply {
   hasUpdate?: boolean;
   releaseUrl?: string | null;
   publishedAt?: string | null;
+  changelog?: string | null;
   error?: string;
 }
 

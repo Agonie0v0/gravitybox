@@ -45,6 +45,8 @@ final class AppUpdateManager {
     private(set) var availableRelease: AppReleaseInfo?
     private(set) var downloadedDMGURL: URL?
     private(set) var downloadProgressPercent: Int? = nil
+    private(set) var downloadCompletedBytes: Int64 = 0
+    private(set) var downloadTotalBytes: Int64 = 0
     var onStateChanged: (() -> Void)?
     #if NATIVE_UI_TEST
     var checkTransport: ((URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void)?
@@ -160,10 +162,12 @@ final class AppUpdateManager {
         onStateChanged?()
     }
 
-    func simulateDownloading(_ release: AppReleaseInfo, progressPercent: Int? = nil) {
+    func simulateDownloading(_ release: AppReleaseInfo, progressPercent: Int? = nil, completedBytes: Int64 = 0, totalBytes: Int64 = 0) {
         availableRelease = release
         downloadedDMGURL = nil
         downloadProgressPercent = progressPercent
+        downloadCompletedBytes = completedBytes
+        downloadTotalBytes = totalBytes
         state = .downloading(release)
         app.syncUpdatePromptControls()
         onStateChanged?()
@@ -173,6 +177,8 @@ final class AppUpdateManager {
         availableRelease = release
         downloadedDMGURL = dmgURL
         downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
         state = .readyToInstall(release, dmgURL)
         app.syncUpdatePromptControls()
         onStateChanged?()
@@ -612,7 +618,7 @@ final class AppUpdateManager {
         session: URLSession,
         url: URL,
         destination: URL,
-        onProgress: @escaping @Sendable (Int) -> Void
+        onProgress: @escaping @Sendable (Int, Int64, Int64) -> Void
     ) async throws {
         let handle = LockedDownloadHandle()
         try await withTaskCancellationHandler {
@@ -642,7 +648,7 @@ final class AppUpdateManager {
                     guard progress.totalUnitCount > 0 else { return }
                     let pct = max(0, min(100, Int((progress.fractionCompleted * 100.0).rounded(.down))))
                     if handle.shouldReport(percent: pct) {
-                        onProgress(pct)
+                        onProgress(pct, progress.completedUnitCount, progress.totalUnitCount)
                     }
                 }
                 handle.bind(task: task, observation: observation)
@@ -658,16 +664,21 @@ final class AppUpdateManager {
         downloadInFlight = true
         downloadedDMGURL = nil
         downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
         transition(.downloading(release))
         let targetFile = cachedDMGPath(for: release.version)
         let proxyResolution = app.currentProxyResolution()
         downloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let reportProgress: @Sendable (Int) -> Void = { [weak self] pct in
+            let reportProgress: @Sendable (Int, Int64, Int64) -> Void = { [weak self] pct, completed, total in
                 Task { @MainActor [weak self] in
                     guard let self, self.downloadInFlight else { return }
                     if case .downloading = self.state {
                         self.downloadProgressPercent = pct
+                        self.downloadCompletedBytes = max(0, completed)
+                        self.downloadTotalBytes = max(0, total)
+                        self.app.syncUpdatePromptControls()
                         self.onStateChanged?()
                     }
                 }
@@ -720,6 +731,8 @@ final class AppUpdateManager {
             let result = await withTaskCancellationHandler { await preparation.value } onCancel: { preparation.cancel() }
                 self.downloadInFlight = false
                 self.downloadProgressPercent = nil
+                self.downloadCompletedBytes = 0
+                self.downloadTotalBytes = 0
                 let shouldAutoInstall = self.pendingInstallAfterDownload
                 self.pendingInstallAfterDownload = false
                 switch result {
@@ -738,7 +751,31 @@ final class AppUpdateManager {
         }
     }
 
-    func cancelDownload() { pendingInstallAfterDownload = false; downloadProgressPercent = nil; downloadTask?.cancel() }
+    func cancelDownload() {
+        pendingInstallAfterDownload = false
+        downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
+        downloadTask?.cancel()
+    }
+
+    /// 显式下载并校验更新包，完成后停留在 .readyToInstall 由用户确认「重启并安装」。
+    func downloadRelease(_ release: AppReleaseInfo) {
+        guard !installationInFlight else { return }
+        if downloadInFlight {
+            transition(.downloading(release))
+            return
+        }
+        let cached = cachedDMGPath(for: release.version)
+        if FileManager.default.fileExists(atPath: cached.path),
+           (try? Self.verifyCachedDownload(cached)) != nil {
+            downloadedDMGURL = cached
+            transition(.readyToInstall(release, cached))
+            return
+        }
+        pendingInstallAfterDownload = false
+        preDownloadRelease(release, silent: false)
+    }
 
     func installRelease(_ release: AppReleaseInfo) {
         guard !installationInFlight else { return }

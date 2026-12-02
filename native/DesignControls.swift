@@ -38,6 +38,16 @@ class DesignButton: NSButton {
             invalidateIntrinsicContentSize()
         }
     }
+    var softAccentTint: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
+    var softAccentForeground: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
 
     var isActivitySpinning: Bool { false }
 
@@ -261,6 +271,15 @@ class DesignButton: NSButton {
             if isEnabled {
                 Design.drawSpecularBevel(in: rect, cornerRadius: cornerR, isDark: isDark)
             }
+        } else if let accentTint = softAccentTint {
+            let enableScale: CGFloat = isEnabled ? 1.0 : 0.45
+            let fillAlpha: CGFloat = (isDark ? (0.14 + 0.07 * hp - 0.03 * pp) : (0.10 + 0.06 * hp - 0.02 * pp)) * enableScale
+            let strokeAlpha: CGFloat = (isDark ? (0.34 + 0.10 * hp) : (0.32 + 0.10 * hp)) * enableScale
+            accentTint.withAlphaComponent(max(0, fillAlpha)).setFill()
+            path.fill()
+            accentTint.withAlphaComponent(max(0, strokeAlpha)).setStroke()
+            path.lineWidth = 0.85
+            path.stroke()
         } else {
             // 主窗口轻玻璃立体胶囊按钮（与左侧毛玻璃导航栏和菜单栏质感拉齐）
             let enableScale: CGFloat = isEnabled ? 1.0 : (isActivitySpinning ? 0.88 : 0.45)
@@ -327,6 +346,8 @@ class DesignButton: NSButton {
             } else {
                 baseFg = hp > 0.25 ? Design.primary : Design.secondary
             }
+        } else if let accentFg = softAccentForeground ?? softAccentTint {
+            baseFg = accentFg
         } else {
             baseFg = Design.primary
         }

@@ -1,11 +1,10 @@
-import { CheckCircle2, Copy, Cpu, ExternalLink, Folder, RotateCw, ShieldCheck, Star } from 'lucide-react';
+import { CheckCircle2, Copy, Cpu, Folder, RotateCw, ShieldCheck, Star } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
 import { openExternalUrl, openFolder } from '../lib/tauri';
 
 const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
-const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
 const ISSUES_URL = 'https://github.com/Enzoo404/gravitybox/issues';
 
 export function AboutPage() {
@@ -19,6 +18,9 @@ export function AboutPage() {
     status,
     updateCheck,
     checkForUpdates,
+    openUpdateModal,
+    starPromptDismissed,
+    markStarClicked,
     maskText,
     showToast,
   } = useApp();
@@ -38,9 +40,9 @@ export function AboutPage() {
     }
   };
 
-  const handleOpenReleaseUrl = (url?: string | null) => {
-    const target = url && url.startsWith('https://github.com/') ? url : RELEASES_URL;
-    void openExternalUrl(target).catch((e) => showToast(String(e), true));
+  const handleOpenStarRepo = () => {
+    markStarClicked();
+    void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true));
   };
 
   return (
@@ -119,16 +121,13 @@ export function AboutPage() {
                 </>
               )}
               {updateCheck.status === 'available' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
-                    {t('about.status.available', { tag: updateCheck.latestVersion || '' })}
-                  </span>
-                  {updateCheck.publishedAt && (
-                    <span className="tabular" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
-                      {t('about.status.published_at', { date: updateCheck.publishedAt.slice(0, 10) })}
-                    </span>
-                  )}
-                </div>
+                <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                  {t('about.status.available', {
+                    tag: updateCheck.latestVersion
+                      ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
+                      : '',
+                  })}
+                </span>
               )}
               {updateCheck.status === 'failed' && (
                 <span style={{ color: 'var(--warning)' }}>
@@ -141,10 +140,9 @@ export function AboutPage() {
               <button
                 type="button"
                 className="gb-btn gb-btn-primary gb-btn-sm"
-                onClick={() => handleOpenReleaseUrl(updateCheck.releaseUrl)}
+                onClick={openUpdateModal}
               >
-                <span>{t('about.release_notes').replace(/\s*↗\s*$/, '')}</span>
-                <ExternalLink size={11} />
+                <span>{t('about.view_update')}</span>
               </button>
             )}
             {updateCheck.status === 'failed' && (
@@ -247,61 +245,70 @@ export function AboutPage() {
         </div>
       </div>
 
-      {/* Open Source & Privacy Card */}
-      <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: '1 1 240px' }}>
-            <div
-              className="gb-icon-badge"
-              style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
-            >
-              <Star size={14} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>{t('about.project.title')}</div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-                {t('about.project.subtitle')}
+      {/* Open Source & Support Card */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
+          {t('about.section.open_source')}
+        </div>
+        <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: '1 1 240px' }}>
+              <div
+                className="gb-icon-badge"
+                style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
+              >
+                <Star size={14} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13, fontWeight: 600 }}>{t('about.project.title')}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {t('about.project.subtitle')}
+                </div>
               </div>
             </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                onClick={() => void openExternalUrl(ISSUES_URL).catch((e) => showToast(String(e), true))}
+              >
+                <span>Issues</span>
+              </button>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                onClick={handleOpenStarRepo}
+                style={
+                  starPromptDismissed
+                    ? undefined
+                    : {
+                        background: 'var(--warning-soft)',
+                        borderColor: 'var(--warning-border)',
+                        color: 'var(--warning)',
+                        fontWeight: 600,
+                      }
+                }
+              >
+                {!starPromptDismissed && <Star size={11.5} fill="currentColor" />}
+                <span>Star</span>
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(RELEASES_URL).catch((e) => showToast(String(e), true))}
-            >
-              <span>Releases</span>
-            </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(ISSUES_URL).catch((e) => showToast(String(e), true))}
-            >
-              <span>Issues</span>
-            </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              onClick={() => void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true))}
-            >
-              <span>Star</span>
-            </button>
-          </div>
-        </div>
 
-        <div className="gb-divider" />
+          <div className="gb-divider" />
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-          <div
-            className="gb-icon-badge"
-            style={{ background: 'var(--success-soft)', border: '0.5px solid var(--success-border)', color: 'var(--success)' }}
-          >
-            <ShieldCheck size={14} />
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-            {locale === 'en'
-              ? 'Zero third-party telemetry. Antigravity binaries and app.asar are never modified; credentials remain stored locally in Windows Credential Manager.'
-              : '零第三方遥测外联。绝不修改官方 Antigravity.exe 与 app.asar，所有账号凭据均仅安全存储于本机 Windows Credential Manager。'}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
+            <div
+              className="gb-icon-badge"
+              style={{ background: 'var(--success-soft)', border: '0.5px solid var(--success-border)', color: 'var(--success)' }}
+            >
+              <ShieldCheck size={14} />
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+              {locale === 'en'
+                ? 'Zero third-party telemetry. Antigravity binaries and app.asar are never modified; credentials remain stored locally in Windows Credential Manager.'
+                : '零第三方遥测外联。绝不修改官方 Antigravity.exe 与 app.asar，所有账号凭据均仅安全存储于本机 Windows Credential Manager。'}
+            </div>
           </div>
         </div>
       </div>

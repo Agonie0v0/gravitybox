@@ -1702,8 +1702,9 @@ extension Assistant {
     }
     func syncUpdatePromptControls() {
         aboutPage?.refreshUpdateState()
-        if let release = updateManager.availableRelease {
-            installUpdateButton?.badgeText = "v\(release.version)"
+        updateSheetController?.refreshState()
+        if updateManager.availableRelease != nil {
+            installUpdateButton?.badgeText = ""
             installUpdateButton?.toolTip = nil
             installUpdateButton?.isHidden = false
         } else {
@@ -1713,16 +1714,35 @@ extension Assistant {
         }
     }
 
-    @objc func installUpdateFromSidebar() {
-        guard let release = updateManager.availableRelease else {
+    func presentUpdateSheet() {
+        guard updateManager.availableRelease != nil else {
             checkForUpdatesFromMenu()
             return
         }
-        if window?.activeSheetWindow != nil {
+        showPanel()
+        guard let hostWindow = window else { return }
+        if let active = hostWindow.activeSheetWindow, active !== updateSheetController?.sheet {
             dismissAllSheetsAndPopovers()
         }
-        showAbout()
-        updateManager.installRelease(release)
+        let controller = updateSheetController ?? UpdateSheetController(app: self)
+        updateSheetController = controller
+        controller.show(in: hostWindow)
+    }
+
+    func recordStarPromptClicked() {
+        if configuration.value.markStarPromptDismissed() {
+            try? configuration.save()
+        }
+        aboutPage?.refreshStarButtonAppearance()
+        updateSheetController?.refreshState(animatedResize: false)
+    }
+
+    @objc func installUpdateFromSidebar() {
+        guard updateManager.availableRelease != nil else {
+            checkForUpdatesFromMenu()
+            return
+        }
+        presentUpdateSheet()
     }
     func configureAutoUpdateTimer() {
         autoUpdateTimer?.invalidate()

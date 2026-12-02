@@ -106,6 +106,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     var cachePage: CachePage?
     var preferencesController: PreferencesController?
     var aboutPage: AboutPage?
+    var updateSheetController: UpdateSheetController?
     var cachedDashboardBootstrapSummary: [String: Any]?
     var cachedAccountsBootstrapPayload: [String: Any]?
     var bootstrappedAccounts = false
@@ -1258,7 +1259,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             ])
 
             let installBtn = SidebarLaunchButton(
-                title: L10n.t("sidebar.install_update", fallback: "安装更新"),
+                title: L10n.t("sidebar.install_update", fallback: "发现新版本"),
                 symbolName: "arrow.down.app",
                 isUpdatePrompt: true,
                 target: self,
@@ -1506,7 +1507,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 sidebar.selectRowIndexes(IndexSet(integer: currentPage), byExtendingSelection: false)
             }
             updateNavigationAppearance()
-            installUpdateButton?.setDisplayTitle(L10n.t("sidebar.install_update", fallback: "安装更新"))
+            installUpdateButton?.setDisplayTitle(L10n.t("sidebar.install_update", fallback: "发现新版本"))
             launchApplicationButton?.setDisplayTitle(L10n.t("sidebar.open_antigravity", fallback: "打开 Antigravity"))
             if hasActiveSheet {
                 pendingLocalizedRebuildAfterMaintenance = true
@@ -1534,6 +1535,7 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                     preferencesController?.update()
                 }
                 aboutPage = nil
+                updateSheetController = nil
                 navigate(currentPage, force: true)
             }
         }

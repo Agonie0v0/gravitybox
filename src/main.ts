@@ -433,6 +433,7 @@ export interface ReleaseUpdateCheckResult {
   hasUpdate: boolean;
   releaseUrl: string;
   publishedAt: string | null;
+  changelog?: string | null;
   error: string | null;
 }
 
@@ -584,6 +585,8 @@ export async function checkLatestGitHubRelease(options?: {
     const publishedAt = typeof body.published_at === 'string' && body.published_at.trim()
       ? body.published_at.trim()
       : null;
+    const rawChangelog = typeof body.body === 'string' ? body.body.trim() : '';
+    const changelog = rawChangelog ? rawChangelog.slice(0, 16_384) : undefined;
     return {
       ok: true,
       currentVersion,
@@ -591,6 +594,7 @@ export async function checkLatestGitHubRelease(options?: {
       hasUpdate: isNewerSemver(latestVersion, currentVersion),
       releaseUrl,
       publishedAt,
+      ...(changelog ? { changelog } : {}),
       error: null,
     };
   } catch (error) {
