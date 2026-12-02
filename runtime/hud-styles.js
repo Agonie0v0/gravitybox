@@ -1098,7 +1098,9 @@ export const HUD_STYLES_CSS = `
 #val-ttft-latest,
 #val-tps-latest,
 #val-est-cost,
-#val-cache-saved {
+#val-cache-saved,
+#val-ctx-step-cache,
+#val-ctx-compactions {
   white-space: nowrap;
 }
 

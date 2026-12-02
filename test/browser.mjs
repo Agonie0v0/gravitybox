@@ -1702,17 +1702,29 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       const capRect = sr.querySelector('#pop-ctx-capacity').getBoundingClientRect();
       return {
         popWidth: Math.round(popCtx.getBoundingClientRect().width),
+        popHeight: Math.round(popCtx.getBoundingClientRect().height),
         layoutAttr: popCtx.getAttribute('data-layout-width'),
         innerOverflowX: popInner.scrollWidth > popInner.clientWidth + 1,
         headerSingleLine: Math.abs(prefixRect.top - capRect.top) < 6 && capRect.left >= prefixRect.right - 0.5,
+        stepCacheVisible: !sr.querySelector('#row-ctx-step-cache').hasAttribute('hidden'),
+        stepCacheVal: sr.querySelector('#val-ctx-step-cache').textContent.trim(),
+        compactionsVisible: !sr.querySelector('#row-ctx-compactions').hasAttribute('hidden'),
+        compactionsVal: sr.querySelector('#val-ctx-compactions').textContent.trim(),
+        summaryDividerPresent: Boolean(sr.querySelector('#divider-ctx-summary')),
         modelRowVisible: !sr.querySelector('#row-ctx-model').hasAttribute('hidden'),
         modelVal: sr.querySelector('#val-ctx-model').textContent.trim(),
       };
     })()`);
     assert.equal(singleModelCtxLayout.popWidth, 296, '未启用 Orchestrator 的单模型上下文弹窗应收窄为 296px');
+    assert.ok(singleModelCtxLayout.popHeight >= 205, `单模型上下文弹窗应与对话统计/Token 卡片保持接近高度，实际 ${singleModelCtxLayout.popHeight}px`);
     assert.equal(singleModelCtxLayout.layoutAttr, 'compact');
     assert.equal(singleModelCtxLayout.innerOverflowX, false, '296px 单模型上下文弹窗不得横向溢出');
     assert.equal(singleModelCtxLayout.headerSingleLine, true, '296px 单模型上下文弹窗顶部应单行对齐无重叠');
+    assert.equal(singleModelCtxLayout.stepCacheVisible, true);
+    assert.equal(singleModelCtxLayout.stepCacheVal, '91.3%');
+    assert.equal(singleModelCtxLayout.compactionsVisible, true);
+    assert.equal(singleModelCtxLayout.compactionsVal, '0 次');
+    assert.equal(singleModelCtxLayout.summaryDividerPresent, true);
     assert.equal(singleModelCtxLayout.modelRowVisible, true);
     assert.equal(singleModelCtxLayout.modelVal, 'Gemini 4 Neon (High)');
 

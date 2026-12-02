@@ -1895,9 +1895,20 @@ export class HudInstance {
               </span>
               <span class="hud-popover-val" id="val-seg-msg">0 tok</span>
             </div>
+            <div class="hud-popover-row" id="row-ctx-step-cache">
+              <span class="hud-popover-label" id="lbl-ctx-step-cache">${this.t('lblCtxStepCache')}</span>
+              <span class="hud-popover-val" id="val-ctx-step-cache">—</span>
+            </div>
+          </div>
+          <div class="hud-popover-divider-dashed" id="divider-ctx-summary" aria-hidden="true"></div>
+          <div class="hud-popover-grid">
             <div class="hud-popover-row" id="row-ctx-peak">
               <span class="hud-popover-label" id="lbl-ctx-peak">${this.t('lblCtxPeak')}</span>
               <span class="hud-popover-val" id="val-ctx-peak">0 tok</span>
+            </div>
+            <div class="hud-popover-row" id="row-ctx-compactions">
+              <span class="hud-popover-label" id="lbl-ctx-compactions">${this.t('lblCtxCompactions')}</span>
+              <span class="hud-popover-val" id="val-ctx-compactions">—</span>
             </div>
             <div class="hud-popover-row" id="row-ctx-model">
               <span class="hud-popover-label" id="lbl-ctx-model">${this.t('lblCtxModel')}</span>
@@ -2000,6 +2011,11 @@ export class HudInstance {
       stagesListEl.innerHTML = '';
     }
     this.getShadowEl('#row-ctx-model')?.removeAttribute?.('hidden');
+    this.getShadowEl('#row-ctx-compactions')?.removeAttribute?.('hidden');
+    const stepCacheResetEl = this.getShadowEl('#val-ctx-step-cache');
+    if (stepCacheResetEl) stepCacheResetEl.textContent = '—';
+    const compactionsResetEl = this.getShadowEl('#val-ctx-compactions');
+    if (compactionsResetEl) compactionsResetEl.textContent = '—';
     const latestTpsEl = this.getShadowEl('#val-tps-latest');
     if (latestTpsEl) {
       latestTpsEl.textContent = '—';
@@ -3085,9 +3101,27 @@ export class HudInstance {
     setTxt('#val-seg-tool', hasContextUsage ? formatTokenCount(b.uncachedContextTokens ?? b.toolTokens, b.uncachedContextFormatted || b.toolTokensCompact) : '—');
     setTxt('#lbl-seg-msg', this.t('lblSegMsg'));
     setTxt('#val-seg-msg', hasContextUsage ? formatTokenCount(b.latestOutputTokens ?? b.messageTokens, b.latestOutputFormatted || b.messageTokensCompact) : '—');
+    setTxt('#lbl-ctx-step-cache', this.t('lblCtxStepCache'));
+    if (!hasContextUsage) {
+      setTxt('#val-ctx-step-cache', '—');
+    } else {
+      const cachedStepTok = Number(b.cachedContextTokens ?? b.systemTokens);
+      const usedStepTok = Number(c.usedTokens);
+      let stepCacheRatio = isRawNumber(c.stepCacheRatio) ? Number(c.stepCacheRatio) : null;
+      if (stepCacheRatio === null && Number.isFinite(cachedStepTok) && cachedStepTok >= 0 && Number.isFinite(usedStepTok) && usedStepTok > 0) {
+        stepCacheRatio = Math.max(0, Math.min(1, cachedStepTok / usedStepTok));
+      }
+      setTxt(
+        '#val-ctx-step-cache',
+        stepCacheRatio !== null || (typeof c.stepCacheRatioFormatted === 'string' && c.stepCacheRatioFormatted.trim())
+          ? formatPopoverPercent(stepCacheRatio, c.stepCacheRatioFormatted)
+          : '—'
+      );
+    }
 
     const effectivePeakCompCount = effectiveModelCompCount;
     const peakRow = q('#row-ctx-peak');
+    const compPopText = formatDetailCompactNumber(effectivePeakCompCount);
     if (peakRow) {
       setTxt('#lbl-ctx-peak', showMultiModel ? this.t('lblCtxModelPeak') : this.t('lblCtxPeak'));
       const hasPeakData = hasContextUsage || (isRawNumber(c.peakContextTokens) && c.peakContextTokens > 0);
@@ -3098,10 +3132,23 @@ export class HudInstance {
           c.peakContextTokens ?? c.usedTokens,
           c.peakContextFormatted || c.usedTokensFormatted
         );
-        const compPopText = formatDetailCompactNumber(effectivePeakCompCount);
+        // 单模型状态下由独立「上下文压缩」行展示，不再在峰值后重复拼接；多模型阶段列表开启时隐藏独立行并保留模型峰值压缩后缀
         const compSuffix =
-          effectivePeakCompCount > 0 ? this.t('ctxPeakCompSuffix', { count: compPopText }) : '';
+          showMultiModel && effectivePeakCompCount > 0 ? this.t('ctxPeakCompSuffix', { count: compPopText }) : '';
         setTxt('#val-ctx-peak', `${peakVal}${compSuffix}`);
+      }
+    }
+    const compactionsRow = q('#row-ctx-compactions');
+    if (compactionsRow) {
+      setTxt('#lbl-ctx-compactions', this.t('lblCtxCompactions'));
+      if (showMultiModel) {
+        compactionsRow.setAttribute('hidden', '');
+      } else {
+        compactionsRow.removeAttribute('hidden');
+        setTxt(
+          '#val-ctx-compactions',
+          hasTelemetry ? this.t('ctxCompactionsCount', { count: compPopText }) : '—'
+        );
       }
     }
     const modelRow = q('#row-ctx-model');
@@ -3248,7 +3295,8 @@ export class HudInstance {
       stagesWrapEl?.setAttribute('hidden', '');
       this.renderModelStagesList(stagesListEl, [], isDark);
       modelRow?.removeAttribute('hidden');
-      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-peak']) setTxt(sel, '—');
+      compactionsRow?.removeAttribute('hidden');
+      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
     } else if (isRemoteUnbridged) {
       const cleanHost = typeof metrics.remoteHostLabel === 'string' ? metrics.remoteHostLabel.trim() : '';
       const hostLabel = cleanHost
@@ -3283,7 +3331,8 @@ export class HudInstance {
       stagesWrapEl?.setAttribute('hidden', '');
       this.renderModelStagesList(stagesListEl, [], isDark);
       modelRow?.removeAttribute('hidden');
-      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-peak']) setTxt(sel, '—');
+      compactionsRow?.removeAttribute('hidden');
+      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
       setTxt('#val-turn-dur', hasObservedDur ? durationText(observedSec, locale) : '—');
     }
     if (this.activePopoverId) this.repositionActivePopover(shouldForcePopoverReposition);
