@@ -3843,9 +3843,6 @@ export class HudInstance {
     if (!capsule || !popover) return;
 
     const standardWidth = this.resolvePopoverWidth(id);
-    if (id === 'context' && popover.style && popover.style.width !== `${standardWidth}px`) {
-      popover.style.width = `${standardWidth}px`;
-    }
     const calcFn =
       typeof computeUpwardPopoverPosition === 'function'
         ? computeUpwardPopoverPosition
@@ -3856,6 +3853,16 @@ export class HudInstance {
         : globalThis.__GRAVITYBOX_HUD_POPOVER__?.applyPopoverGeometry;
 
     if (typeof calcFn === 'function') {
+      // 5-01: 先依据分栏约束计算实际目标宽度，再用该受限宽度测量内容高度，
+      // 避免先把 popover.style.width 覆写为 standardWidth 后又因命中几何缓存而残留溢出。
+      const initialPos = calcFn(capsule, standardWidth, 195, 12, 8, 12);
+      const targetWidth =
+        initialPos && typeof initialPos.width === 'number' && initialPos.width > 0
+          ? initialPos.width
+          : standardWidth;
+      if (popover.style && popover.style.width !== `${targetWidth}px`) {
+        popover.style.width = `${targetWidth}px`;
+      }
       const inner = this.getShadowEl(`#hud-popover-${id} .hud-popover-inner`);
       const innerHeight = typeof inner?.scrollHeight === 'number' && inner.scrollHeight > 40 ? inner.scrollHeight : 0;
       const rawHeight = innerHeight || (typeof popover.scrollHeight === 'number' && popover.scrollHeight > 40 ? popover.scrollHeight : 0);

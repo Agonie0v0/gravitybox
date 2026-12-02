@@ -821,8 +821,12 @@ function runRequest(payload: {
                 throw Error(bt('ledger.err.unsupported_version'));
             const hasReceipts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='sync_receipts'").get()?.ok);
             if (!hasReceipts) return {};
+            const hasIncompleteCol = (db.prepare('PRAGMA table_info(sync_receipts)').all() as Array<{ name: string }>).some(c => c.name === 'incomplete');
+            const selectSql = hasIncompleteCol
+                ? 'SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,incomplete FROM sync_receipts'
+                : 'SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,0 AS incomplete FROM sync_receipts';
             return Object.fromEntries(
-                db.prepare('SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at FROM sync_receipts').all().map(row => [
+                db.prepare(selectSql).all().map(row => [
                     String(row.source_id),
                     {
                         source_id: String(row.source_id),
@@ -832,6 +836,7 @@ function runRequest(payload: {
                         last_modified_sec: Number(row.last_modified_sec ?? 0),
                         step_count: Number(row.step_count ?? 0),
                         committed_at: Number(row.committed_at ?? 0),
+                        ...(Number(row.incomplete ?? 0) === 1 ? { incomplete: true } : {}),
                     } satisfies SyncReceipt,
                 ])
             );
@@ -949,10 +954,11 @@ function runRequest(payload: {
                 "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
                 "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
                 "CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
-                "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
+                "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0);",
                 "CREATE TABLE IF NOT EXISTS local_source_receipts(source_id TEXT PRIMARY KEY, mtime_ms REAL NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, wal_mtime_ms REAL NOT NULL DEFAULT 0, wal_size INTEGER NOT NULL DEFAULT 0, projection_version INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
             ].join('\n'));
             ensureAliasSequenceSchema(db);
+            if (!(db.prepare('PRAGMA table_info(sync_receipts)').all() as Array<{ name: string }>).some(column => column.name === 'incomplete')) db.exec('ALTER TABLE sync_receipts ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0');
             if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
             db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
             ensureEventIndexSchema(db);
@@ -1278,7 +1284,7 @@ function runRequest(payload: {
         const saveRateLock = db.prepare('INSERT INTO rate_locks(event_key,unit_price,usd) VALUES(?,?,?) ON CONFLICT(event_key) DO UPDATE SET unit_price=excluded.unit_price,usd=excluded.usd');
         const firstSequence = db.prepare('SELECT MIN(seq) AS seq FROM event_revisions WHERE event_key=?');
         const upsertReceipt = db.prepare(
-            'INSERT INTO sync_receipts(source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET environment_id=excluded.environment_id,cursor_offset=excluded.cursor_offset,step_offset=excluded.step_offset,last_modified_sec=excluded.last_modified_sec,step_count=excluded.step_count,committed_at=excluded.committed_at'
+            'INSERT INTO sync_receipts(source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,incomplete) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET environment_id=excluded.environment_id,cursor_offset=excluded.cursor_offset,step_offset=excluded.step_offset,last_modified_sec=excluded.last_modified_sec,step_count=excluded.step_count,committed_at=excluded.committed_at,incomplete=excluded.incomplete'
         );
         const upsertLocalSourceReceipt = db.prepare(
             'INSERT INTO local_source_receipts(source_id,mtime_ms,size,wal_mtime_ms,wal_size,projection_version,committed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET mtime_ms=excluded.mtime_ms,size=excluded.size,wal_mtime_ms=excluded.wal_mtime_ms,wal_size=excluded.wal_size,projection_version=excluded.projection_version,committed_at=excluded.committed_at'
@@ -1597,7 +1603,8 @@ function runRequest(payload: {
                     rec.step_offset,
                     rec.last_modified_sec,
                     rec.step_count,
-                    rec.committed_at
+                    rec.committed_at,
+                    rec.incomplete ? 1 : 0
                 );
                 receiptsWritten++;
             }

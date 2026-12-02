@@ -1147,18 +1147,16 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await assertViewHealthy(main, '用量页-按思考档', mainErrors);
       await captureShot(main, screenshotDir, '05-usage-thinking.png');
 
-      // Switch to 1.3.0 custom date range and open Apple-style DatePicker
+      // Switch to hybrid custom date range popover (official cycles + embedded calendar)
       const switchedCustom = await main.evaluate(`(() => {
-        const btns = Array.from(document.querySelectorAll('.gb-usage-sticky-header .gb-segmented-btn'));
-        const target = btns.find(b => /自定义|Custom/i.test(b.textContent || ''));
-        if (!target) return false;
-        target.click();
+        const trigger = document.querySelector('[data-testid="win-usage-custom-trigger"]')
+          || Array.from(document.querySelectorAll('.gb-usage-sticky-header button')).find(b => /自定义|Custom/i.test(b.textContent || ''));
+        if (!trigger) return false;
+        trigger.click();
         return true;
       })()`);
       assert.equal(switchedCustom, true, '未找到「自定义」日期区间按钮');
-      await waitUntil(async () => main.evaluate(`document.querySelectorAll('.gb-datepicker-main, [data-testid^="win-usage-"]').length > 0 || document.querySelectorAll('button[aria-haspopup="dialog"]').length > 0`), 5000, 'custom datepicker controls');
-      await main.evaluate(`(document.querySelector('[data-testid="win-usage-start-picker"] button[aria-haspopup="dialog"]') || document.querySelector('button[aria-haspopup="dialog"]'))?.click()`);
-      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[role="dialog"]'))`), 5000, 'datepicker popover');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-popover"], [role="dialog"]'))`), 5000, 'custom range popover');
       await assertViewHealthy(main, '用量页-自定义日历', mainErrors);
       await captureShot(main, screenshotDir, '06-usage-custom-datepicker.png');
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);

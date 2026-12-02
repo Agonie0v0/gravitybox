@@ -5015,6 +5015,22 @@ import Cocoa
             check(m2AccCell?.visualStyle == .headerPill && m2AccCell?.customHeight == 26 && m2AccCell?.fitsSelectedTitleOnly == true && m2AccCell?.isActiveState == false && m2Usage.accountPopup.toolTip == nil, "M2: accountPopup must use .headerPill 26pt DesignPopUpCell with fitsSelectedTitleOnly, inactive default state, and nil toolTip")
             check(m2Usage.accountPopup.constraints.first(where: { $0.identifier == "usage-popup-max-width" })?.constant == 210, "M2: accountPopup maxWidth constraint must be 210")
             check(m2Usage.accountPopup.itemTitles.contains("remote@example.invalid"), "M2: accountPopup must list available accounts")
+            check(abs(m2Usage.accountPopup.frame.height - 26.0) <= 0.5 && abs(m2Usage.environmentPill.frame.height - 26.0) <= 0.5, "M2: accountPopup and environmentPill must match 26pt height (acc=\(m2Usage.accountPopup.frame.height), env=\(m2Usage.environmentPill.frame.height))")
+
+            // 悬停柱状图回归断言：展示悬停详情行时，右侧「今日用量」标题顶边位置必须保持 0px 位移，不得被挤下一行
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleBeforeHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            m2Usage.trendChart.onHoverPoint?(UsageTrendChartView.Point(label: "20时", tokens: 0, tooltipLabel: "今日 20:00", isFuture: true))
+            pump()
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleDuringHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            check(!m2Usage.trendHoverDetailLabel.isHidden, "Hovering trend chart point must show trendHoverDetailLabel")
+            check(abs(titleDuringHover.minY - titleBeforeHover.minY) <= 0.5, "Hovering trend bar must not shift trendTitleLabel vertically (before=\(titleBeforeHover.minY), during=\(titleDuringHover.minY))")
+            m2Usage.trendChart.onHoverPoint?(nil)
+            pump()
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleAfterHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            check(abs(titleAfterHover.minY - titleBeforeHover.minY) <= 0.5, "Leaving trend bar must keep trendTitleLabel vertically anchored (before=\(titleBeforeHover.minY), after=\(titleAfterHover.minY))")
 
             let findViewById: (NSView, String) -> NSView? = { root, id in
                 var queue: [NSView] = [root]
@@ -8075,47 +8091,59 @@ import Cocoa
                 v130Sticky.layoutSubtreeIfNeeded()
             }
 
-            // D5: 自定义日期默认 7 天、非法区间拦截、单日小时柱状图、多日每日柱状图、详情弹窗只读继承
+            // D5: 融合两行自定义日期、非法区间拦截、单日小时柱状图、多日每日柱状图、官方 5h/每周多池周期与详情弹窗只读继承
             let expectedDef = UsagePage.defaultCustomDateRange()
-            v130Usage.periodSegment.selectedSegment = 4
-            v130Usage.periodChanged(v130Usage.periodSegment)
+            v130Usage.applyCustomDateRange(startDate: expectedDef.start, endDate: expectedDef.end)
             waitUntil(step: 0.01, description: "v130Usage switch to custom period") { !v130Usage.loading && v130SummaryReqs.last?["period"] as? String == "custom" }
-            check(!v130Usage.customDateRow.isHidden && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must expand customDateRow pre-filled with 7-day range")
+            check(v130Usage.currentPeriod == "custom" && v130Usage.periodSegment.selectedSegment == -1 && v130Usage.customRangeButton.isActiveState && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must activate customRangeButton and deselect 4-segment periodSegment")
             check(v130SummaryReqs.last?["startDate"] as? String == expectedDef.start && v130SummaryReqs.last?["endDate"] as? String == expectedDef.end, "v1.3.0 D5: custom usage_summary IPC must carry startDate and endDate")
 
             let countBeforeInvalid = v130SummaryReqs.count
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-26", endDate: "2026-11-20")
             pump()
-            check(!v130Usage.customDateErrorLabel.isHidden && v130Usage.customDateSummaryBadge.isHidden && v130Usage.startDatePicker.isInvalid && v130Usage.endDatePicker.isInvalid && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, hide summary badge, mark pickers invalid, disable export, and block usage_summary IPC")
+            check(!v130Usage.requestDetailsButton.isEnabled && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must disable requestDetails/export and block usage_summary IPC")
 
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-25", endDate: "2026-11-25")
             waitUntil(step: 0.01, description: "v130 single-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 24 }
-            check(v130Usage.customDateErrorLabel.isHidden && !v130Usage.customDateSummaryBadge.isHidden && v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.single_day") && !v130Usage.startDatePicker.isInvalid && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day badge and render 24 hourly bars")
+            check(v130Usage.requestDetailsButton.isEnabled && v130Usage.trendRangeSubtitleLabel.stringValue.contains(L10n.t("usage.custom.single_day")) && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day subtitle and render 24 hourly bars")
 
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-20", endDate: "2026-11-25")
             waitUntil(step: 0.01, description: "v130 multi-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 6 }
-            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 6]) && v130Usage.startDatePicker.formattedDateString() == "2026-11-20" && v130Usage.endDatePicker.formattedDateString() == "2026-11-25", "v1.3.0 D5: DesignDatePicker formattedDateString and 6-day summary badge must stay aligned")
+            check(v130Usage.trendRangeSubtitleLabel.stringValue.contains(L10n.t("usage.custom.days_count", ["days": 6])), "v1.3.0 D5: Multi-day custom range must display 6-day subtitle")
 
-            // 测试右侧一体式微调步进与小日历 Popover 选日闭环
-            v130Usage.endDatePicker.stepDay(by: 1)
-            waitUntil(step: 0.01, description: "v130 stepper increment fetch") { !v130Usage.loading && v130Usage.customEndDate == "2026-11-26" }
-            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 7]), "v1.3.0 D5: stepDay(+1) must advance endDate and update 7-day badge")
-            v130Usage.endDatePicker.openPopover()
-            check(v130Usage.endDatePicker.activePopover != nil && v130Usage.endDatePicker.calendarController != nil, "v1.3.0 D5: openPopover must initialize DesignCalendarPopoverViewController")
-            v130Usage.startDatePicker.openPopover()
-            check(v130Usage.endDatePicker.activePopover == nil && v130Usage.startDatePicker.activePopover != nil, "v1.3.0 D5: Opening start calendar popover must dismiss end calendar popover")
-            v130Usage.startDatePicker.calendarController?.gridView.selectDate(UsagePage.parseIsoDay("2026-11-21")!)
-            waitUntil(step: 0.01, description: "v130 calendar grid pick") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-21" }
-            check(v130Usage.startDatePicker.activePopover == nil && v130Usage.customStartDate == "2026-11-21", "v1.3.0 D5: Selecting date inside calendar grid must update value and auto-dismiss popover")
-            v130Usage.startDatePicker.stepDay(by: -1)
-            v130Usage.endDatePicker.stepDay(by: -1)
-            waitUntil(step: 0.01, description: "v130 restore 20..25 range") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-20" && v130Usage.customEndDate == "2026-11-25" }
+            // 验证融合方案双栏 Popover 与多池 5h/每周周期目录
+            v130Usage.openCustomRangePopover()
+            check(v130Usage.customRangePopover != nil && v130Usage.customRangePopoverController != nil, "v1.3.0 D5: openCustomRangePopover must present UsageCustomRangePopoverController")
+            v130Usage.dismissCustomRangePopover()
+            check(v130Usage.customRangePopover == nil, "v1.3.0 D5: dismissCustomRangePopover must clear popover reference")
+
+            // 验证 UsageQuotaCycleCatalog：同步合并 vs 错开分列（含 100% 未启动）
+            let cycleNow = Date(timeIntervalSince1970: 1_796_200_000)
+            let isoFmt = ISO8601DateFormatter()
+            let splitQuotaRaw: [String: Any] = [
+                "quotaGroups": [
+                    [
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 0.98, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(4 * 3600 + 48 * 60))],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.86, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(5 * 86_400 + 22 * 3600))]
+                        ]
+                    ],
+                    [
+                        "key": "claude",
+                        "displayName": "Claude/GPT",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 1.0, "stale": false],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.66, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(1 * 86_400 + 2 * 3600))]
+                        ]
+                    ]
+                ]
+            ]
+            let splitOpts = UsageQuotaCycleCatalog.buildOptions(contract: QuotaPresentation.contract(splitQuotaRaw), targetAccountId: "acc-1", now: cycleNow)
+            check(splitOpts.contains(where: { $0.id == "gemini:5h" && $0.isAvailable }), "Cycle catalog must expose available Gemini 5h")
+            check(splitOpts.contains(where: { $0.id == "idle:claude:5h" && !$0.isAvailable }), "Cycle catalog must mark 100% idle Claude 5h as unavailable")
+            check(splitOpts.contains(where: { $0.id == "gemini:weekly" && $0.isAvailable }) && splitOpts.contains(where: { $0.id == "claude:weekly" && $0.isAvailable }), "Cycle catalog must split staggered Gemini and Claude weekly cycles")
 
             v130Usage.showLog()
             pump()
@@ -8151,8 +8179,7 @@ import Cocoa
             let v130EnUsage = UsagePage(app: v130Host)
             v130Win.contentView = v130EnUsage.view
             v130Win.setContentSize(NSSize(width: 670, height: 760))
-            v130EnUsage.periodSegment.selectedSegment = 4
-            v130EnUsage.periodChanged(v130EnUsage.periodSegment)
+            v130EnUsage.applyCustomDateRange(startDate: expectedDef.start, endDate: expectedDef.end)
             waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
             v130Win.contentView?.layoutSubtreeIfNeeded()
             check(v130EnUsage.effortModeSegment.labels == ["By Model", "By Effort"], "v1.3.0 D3: English effort segment must show By Model | By Effort (got \(v130EnUsage.effortModeSegment.labels))")
@@ -8161,26 +8188,21 @@ import Cocoa
                let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
                 let tF = titleV.convert(titleV.bounds, to: hdr)
                 let pF = v130EnUsage.periodSegment.convert(v130EnUsage.periodSegment.bounds, to: hdr)
+                let cF = v130EnUsage.customRangeButton.convert(v130EnUsage.customRangeButton.bounds, to: hdr)
                 let rF = v130EnUsage.refreshButton.convert(v130EnUsage.refreshButton.bounds, to: hdr)
                 let eF = v130EnUsage.exportButton.convert(v130EnUsage.exportButton.bounds, to: hdr)
-                check(tF.maxX <= pF.minX + 0.5 && pF.maxX <= rF.minX + 0.5 && rF.maxX <= eF.minX + 0.5 && eF.maxX <= hdr.bounds.width + 0.5, "v1.3.0 D5: 880pt English 5-segment UsagePage header must not overlap or overflow")
+                check(tF.maxX <= pF.minX + 0.5 && pF.maxX <= cF.minX + 0.5 && cF.maxX <= rF.minX + 0.5 && rF.maxX <= eF.minX + 0.5 && eF.maxX <= hdr.bounds.width + 0.5, "v1.3.0 D5: 880pt English hybrid UsagePage header must not overlap or overflow")
             } else {
                 check(false, "v1.3.0 D5: Missing English UsagePage header")
             }
-            let endPickerFrame = v130EnUsage.endDatePicker.convert(v130EnUsage.endDatePicker.bounds, to: v130EnUsage.customDateRow)
-            check(endPickerFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateRow pickers must fit within 880pt window width")
-            let summaryBadgeFrame = v130EnUsage.customDateSummaryBadge.convert(v130EnUsage.customDateSummaryBadge.bounds, to: v130EnUsage.customDateRow)
-            check(v130EnUsage.customDateSummaryBadge.isHidden || summaryBadgeFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateSummaryBadge must fit within 880pt window width")
-            v130EnUsage.startDatePicker.openPopover()
-            if let calVC = v130EnUsage.startDatePicker.calendarController {
-                calVC.view.layoutSubtreeIfNeeded()
-                let calLeaks = allTextValues(calVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
-                check(calLeaks.isEmpty, "v1.3.0 English DesignCalendarPopoverViewController must contain zero Chinese characters: \(calLeaks)")
-                check(calVC.monthTitleLabel.stringValue.range(of: "[A-Za-z]+ \\d{4}", options: .regularExpression) != nil, "v1.3.0 English calendar month title must match 'MMMM yyyy' (got '\(calVC.monthTitleLabel.stringValue)')")
-                calVC.todayPressed()
-                check(v130EnUsage.startDatePicker.activePopover == nil && v130EnUsage.customStartDate == UsagePage.isoDayString(from: Date()), "v1.3.0 Clicking Today in calendar popover must select today and dismiss")
+            v130EnUsage.openCustomRangePopover()
+            if let popVC = v130EnUsage.customRangePopoverController {
+                popVC.view.layoutSubtreeIfNeeded()
+                let popLeaks = allTextValues(popVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(popLeaks.isEmpty, "v1.3.0 English UsageCustomRangePopoverController must contain zero Chinese characters: \(popLeaks)")
+                v130EnUsage.dismissCustomRangePopover()
             } else {
-                check(false, "v1.3.0 English startDatePicker.openPopover must build calendarController")
+                check(false, "v1.3.0 English openCustomRangePopover must build UsageCustomRangePopoverController")
             }
             let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
             check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom) must contain zero Chinese characters: \(v130EnLeaks)")
@@ -8363,19 +8385,13 @@ import Cocoa
                 u2bWin.orderOut(nil)
             }
             // VC-P2-40: inverted custom range disables requestDetailsButton and guards showLog
-            u2bUsage.periodSegment.selectedSegment = 4
-            u2bUsage.periodChanged(u2bUsage.periodSegment)
-            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
-            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            u2bUsage.applyCustomDateRange(startDate: "2026-11-26", endDate: "2026-11-20")
             check(!u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: invalid custom range must disable requestDetailsButton")
             u2bUsage.showLog()
             check(u2bUsage.logController == nil, "VC-P2-40: showLog must guard against inverted custom range")
 
             // VC-P2-25: valid custom range opens UsageLogController with 5th 'custom' segment selected, clicking 0 reverts to 4 segments
-            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            u2bUsage.applyCustomDateRange(startDate: "2026-11-20", endDate: "2026-11-25")
             check(u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: valid custom range must re-enable requestDetailsButton")
             u2bUsage.showLog()
             pump()

@@ -1465,6 +1465,31 @@ pub(crate) fn validate_close_prefix(prefix: &str) -> Result<String, HelperError>
     Ok(normalized)
 }
 
+fn is_terminable_antigravity_role(role: &str) -> bool {
+    role == "ui"
+}
+
+fn should_include_process_for_close(
+    pid: u32,
+    exe_path: &str,
+    cmd_line: &str,
+    has_vm_read: bool,
+    parent_map: &HashMap<u32, u32>,
+    exe_name_map: &HashMap<u32, String>,
+) -> bool {
+    let exe_lower = path_file_name_lower(exe_path);
+    if exe_lower == "chrome_crashpad_handler.exe" {
+        return false;
+    }
+    if !has_vm_read && !exe_lower.starts_with("antigravity") {
+        // Without VM_READ we cannot verify whether a non-Antigravity executable (e.g., sidecar/node)
+        // belongs to the UI process tree or is a detached daemon; conservatively exclude it.
+        return false;
+    }
+    let role = classify_app_process_role(pid, exe_path, cmd_line, parent_map, exe_name_map);
+    is_terminable_antigravity_role(&role)
+}
+
 fn find_matching_processes(
     prefixes: &[String],
     self_sid: *mut c_void,
@@ -1473,6 +1498,14 @@ fn find_matching_processes(
     let entries = snapshot_processes()?;
     let process_sessions = snapshot_process_sessions();
     let current_session_id = process_sessions.get(&self_pid).copied();
+    let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(entries.len());
+    let mut exe_name_map: HashMap<u32, String> = HashMap::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.pid != 0 {
+            parent_map.insert(entry.pid, entry.parent_pid);
+            exe_name_map.insert(entry.pid, entry.exe_name.clone());
+        }
+    }
     let mut matched = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1485,10 +1518,9 @@ fn find_matching_processes(
         if other_session {
             continue;
         }
-        let handle = match OwnedHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) {
-            Some(h) => h,
-            None => {
-                let err = unsafe { GetLastError() };
+        let (handle, has_vm_read) = match open_process_for_inspect_checked(pid) {
+            Ok(pair) => pair,
+            Err(err) => {
                 if !other_session
                     && err == ERROR_ACCESS_DENIED
                     && is_antigravity_related_exe_name(&entry.exe_name)
@@ -1508,16 +1540,29 @@ fn find_matching_processes(
         let Some(exe_path) = query_process_exe_path(handle.as_raw()) else {
             continue;
         };
-        if path_file_name_lower(&exe_path) == "chrome_crashpad_handler.exe" {
+        if !prefixes.iter().any(|p| path_matches_prefix(&exe_path, p)) {
             continue;
         }
-        if prefixes.iter().any(|p| path_matches_prefix(&exe_path, p)) {
-            matched.push(MatchedProcess {
-                pid,
-                parent_pid: entry.parent_pid,
-                creation_time: query_process_creation_time(handle.as_raw()),
-            });
+        let cmd_line = if has_vm_read {
+            read_peb_cmdline_and_csrf(handle.as_raw(), false).0
+        } else {
+            String::new()
+        };
+        if !should_include_process_for_close(
+            pid,
+            &exe_path,
+            &cmd_line,
+            has_vm_read,
+            &parent_map,
+            &exe_name_map,
+        ) {
+            continue;
         }
+        matched.push(MatchedProcess {
+            pid,
+            parent_pid: entry.parent_pid,
+            creation_time: query_process_creation_time(handle.as_raw()),
+        });
     }
 
     matched.sort_by_key(|m| m.pid);
@@ -1657,10 +1702,20 @@ fn terminate_matching_pid(
     if pid == 0 || pid == self_pid {
         return;
     }
-    let Some(handle) = OwnedHandle::new(unsafe {
-        OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-    }) else {
-        return;
+    let (handle, has_vm_read) = match OwnedHandle::new(unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            0,
+            pid,
+        )
+    }) {
+        Some(h) => (h, true),
+        None => match OwnedHandle::new(unsafe {
+            OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        }) {
+            Some(h) => (h, false),
+            None => return,
+        },
     };
     if !process_has_same_user_sid(handle.as_raw(), self_sid) {
         return;
@@ -1673,10 +1728,33 @@ fn terminate_matching_pid(
     let Some(exe_path) = query_process_exe_path(handle.as_raw()) else {
         return;
     };
-    if path_file_name_lower(&exe_path) == "chrome_crashpad_handler.exe" {
+    if !prefixes.iter().any(|p| path_matches_prefix(&exe_path, p)) {
         return;
     }
-    if !prefixes.iter().any(|p| path_matches_prefix(&exe_path, p)) {
+    let Ok(entries) = snapshot_processes() else {
+        return;
+    };
+    let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(entries.len());
+    let mut exe_name_map: HashMap<u32, String> = HashMap::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.pid != 0 {
+            parent_map.insert(entry.pid, entry.parent_pid);
+            exe_name_map.insert(entry.pid, entry.exe_name.clone());
+        }
+    }
+    let cmd_line = if has_vm_read {
+        read_peb_cmdline_and_csrf(handle.as_raw(), false).0
+    } else {
+        String::new()
+    };
+    if !should_include_process_for_close(
+        pid,
+        &exe_path,
+        &cmd_line,
+        has_vm_read,
+        &parent_map,
+        &exe_name_map,
+    ) {
         return;
     }
     unsafe {
@@ -2666,5 +2744,86 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn close_candidate_filter_excludes_detached_daemon_crashpad_and_unverifiable_non_ui() {
+        let mut parents = HashMap::new();
+        let mut names = HashMap::new();
+        parents.insert(10, 1);
+        parents.insert(11, 10);
+        parents.insert(12, 10);
+        parents.insert(20, 1);
+        parents.insert(21, 1);
+        parents.insert(22, 10);
+        names.insert(1, "explorer.exe".to_string());
+        names.insert(10, "Antigravity.exe".to_string());
+        names.insert(11, "Antigravity.exe".to_string());
+        names.insert(12, "language_server_windows_x64.exe".to_string());
+        names.insert(20, "language_server_windows_x64.exe".to_string());
+        names.insert(21, "node.exe".to_string());
+        names.insert(22, "node.exe".to_string());
+
+        // Main UI & attached Chromium child are closable.
+        assert!(should_include_process_for_close(
+            10,
+            r"C:\Antigravity\Antigravity.exe",
+            "",
+            false,
+            &parents,
+            &names
+        ));
+        assert!(should_include_process_for_close(
+            11,
+            r"C:\Antigravity\Antigravity.exe",
+            "--type=renderer",
+            true,
+            &parents,
+            &names
+        ));
+        // Attached language_server under Antigravity.exe tree with readable VM is UI-owned.
+        assert!(should_include_process_for_close(
+            12,
+            r"C:\Antigravity\resources\language_server_windows_x64.exe",
+            "",
+            true,
+            &parents,
+            &names
+        ));
+        // Detached language_server & detached sidecar must NEVER be included in close candidates.
+        assert!(!should_include_process_for_close(
+            20,
+            r"C:\Antigravity\resources\language_server_windows_x64.exe",
+            "",
+            true,
+            &parents,
+            &names
+        ));
+        assert!(!should_include_process_for_close(
+            21,
+            r"C:\Antigravity\resources\node.exe",
+            "node.exe sidecar_sdk/index.js",
+            true,
+            &parents,
+            &names
+        ));
+        // Without VM_READ, non-antigravity executables cannot be verified and must be excluded.
+        assert!(!should_include_process_for_close(
+            22,
+            r"C:\Antigravity\resources\node.exe",
+            "",
+            false,
+            &parents,
+            &names
+        ));
+        // Crashpad is always excluded.
+        assert!(!should_include_process_for_close(
+            30,
+            r"C:\Antigravity\chrome_crashpad_handler.exe",
+            "",
+            true,
+            &parents,
+            &names
+        ));
     }
 }

@@ -78,6 +78,9 @@ export function UsageLogModal({
   initialPeriod,
   initialCustomStartDate,
   initialCustomEndDate,
+  initialCustomStartSec,
+  initialCustomEndExclusiveSec,
+  initialCustomRangeLabel,
   initialEnvironmentId = 'all',
   initialAccountId = 'all',
   availableAccounts = [],
@@ -87,6 +90,9 @@ export function UsageLogModal({
   initialPeriod: UsagePeriodKey;
   initialCustomStartDate?: string;
   initialCustomEndDate?: string;
+  initialCustomStartSec?: number;
+  initialCustomEndExclusiveSec?: number;
+  initialCustomRangeLabel?: string;
   initialEnvironmentId?: string;
   initialAccountId?: string;
   availableAccounts?: AvailableAccountUsageOption[];
@@ -98,7 +104,13 @@ export function UsageLogModal({
     initialPeriod === 'custom' ? 'today' : initialPeriod,
   );
   const [usingCustomRange, setUsingCustomRange] = useState<boolean>(false);
-  const [customRange, setCustomRange] = useState<{ startDate: string; endDate: string } | null>(null);
+  const [customRange, setCustomRange] = useState<{
+    startDate: string;
+    endDate: string;
+    startSec?: number;
+    endExclusiveSec?: number;
+    label?: string;
+  } | null>(null);
   const [environmentId, setEnvironmentId] = useState<string>(initialEnvironmentId);
   const [accountId, setAccountId] = useState<string>(safeInitialAccountId);
   const [query, setQuery] = useState('');
@@ -182,6 +194,8 @@ export function UsageLogModal({
       period: UsagePeriodKey;
       startDate?: string;
       endDate?: string;
+      startSec?: number;
+      endExclusiveSec?: number;
       environmentId: string;
       accountId: string;
       query: string;
@@ -199,9 +213,18 @@ export function UsageLogModal({
           offset: opts.offset,
           limit: PAGE_SIZE,
         };
-        if (opts.period === 'custom' && opts.startDate && opts.endDate) {
-          payload.startDate = opts.startDate;
-          payload.endDate = opts.endDate;
+        if (opts.period === 'custom') {
+          if (
+            typeof opts.startSec === 'number' &&
+            typeof opts.endExclusiveSec === 'number' &&
+            opts.endExclusiveSec > opts.startSec
+          ) {
+            payload.startSec = opts.startSec;
+            payload.endExclusiveSec = opts.endExclusiveSec;
+          } else if (opts.startDate && opts.endDate) {
+            payload.startDate = opts.startDate;
+            payload.endDate = opts.endDate;
+          }
         }
         if (opts.environmentId && opts.environmentId !== 'all') {
           payload.environmentId = opts.environmentId;
@@ -246,9 +269,28 @@ export function UsageLogModal({
     if (open) {
       const start = (initialCustomStartDate ?? '').trim();
       const end = (initialCustomEndDate ?? '').trim();
-      const hasCustom = initialPeriod === 'custom' && Boolean(start) && Boolean(end);
+      const hasExact =
+        initialPeriod === 'custom' &&
+        typeof initialCustomStartSec === 'number' &&
+        typeof initialCustomEndExclusiveSec === 'number' &&
+        initialCustomEndExclusiveSec > initialCustomStartSec;
+      const hasCustom = hasExact || (initialPeriod === 'custom' && Boolean(start) && Boolean(end));
       setUsingCustomRange(hasCustom);
-      setCustomRange(hasCustom ? { startDate: start, endDate: end } : null);
+      setCustomRange(
+        hasCustom
+          ? {
+              startDate: start,
+              endDate: end,
+              ...(hasExact
+                ? {
+                    startSec: initialCustomStartSec,
+                    endExclusiveSec: initialCustomEndExclusiveSec,
+                    label: initialCustomRangeLabel,
+                  }
+                : {}),
+            }
+          : null,
+      );
       setPeriod(initialPeriod === 'custom' ? 'today' : initialPeriod);
       setEnvironmentId(initialEnvironmentId);
       setAccountId(safeInitialAccountId);
@@ -258,6 +300,8 @@ export function UsageLogModal({
         period: hasCustom ? 'custom' : initialPeriod === 'custom' ? 'today' : initialPeriod,
         startDate: hasCustom ? start : undefined,
         endDate: hasCustom ? end : undefined,
+        startSec: hasExact ? initialCustomStartSec : undefined,
+        endExclusiveSec: hasExact ? initialCustomEndExclusiveSec : undefined,
         environmentId: initialEnvironmentId,
         accountId: safeInitialAccountId,
         query: '',
@@ -276,6 +320,9 @@ export function UsageLogModal({
     initialPeriod,
     initialCustomStartDate,
     initialCustomEndDate,
+    initialCustomStartSec,
+    initialCustomEndExclusiveSec,
+    initialCustomRangeLabel,
     initialEnvironmentId,
     safeInitialAccountId,
     fetchRows,
@@ -296,6 +343,8 @@ export function UsageLogModal({
         period: activeRequestPeriod,
         startDate: customRange?.startDate,
         endDate: customRange?.endDate,
+        startSec: customRange?.startSec,
+        endExclusiveSec: customRange?.endExclusiveSec,
         environmentId,
         accountId,
         query: val,
@@ -624,7 +673,7 @@ export function UsageLogModal({
               className="gb-pill gb-pill-blue tabular"
               style={{ height: 24, fontSize: 11, padding: '0 8px', flexShrink: 0 }}
             >
-              {customRange.startDate} – {customRange.endDate}
+              {customRange.label || `${customRange.startDate} – ${customRange.endDate}`}
             </span>
           )}
           <div className="gb-segmented">

@@ -127,10 +127,14 @@ final class AboutPage: NSObject {
         versionSpecLabel.lineBreakMode = .byTruncatingMiddle
         versionSpecLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        #if NATIVE_UI_TEST
+        let displayStatePath = "~/Library/Application Support/GravityBox"
+        #else
         let displayStatePath = app.state.path.replacingOccurrences(
             of: FileManager.default.homeDirectoryForCurrentUser.path,
             with: "~"
         )
+        #endif
         let dataPathLabel = text(displayStatePath, size: 12, weight: .regular, color: Design.secondary)
         dataPathLabel.lineBreakMode = .byTruncatingMiddle
         dataPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)

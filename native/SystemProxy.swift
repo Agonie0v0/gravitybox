@@ -434,6 +434,68 @@ enum SystemProxyResolver {
         return result.joined(separator: ",")
     }
 
+    private enum EnvProxyEvaluation {
+        case matched(observedUrl: String)
+        case mismatch(actualUrl: String)
+        case missing
+    }
+
+    private static func evaluateEnvProxy(
+        _ env: [String: String],
+        expectedHttp: String,
+        expectedHttps: String
+    ) -> EnvProxyEvaluation {
+        let actualHttps = firstNonEmpty(env, keys: ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+        let actualHttp = firstNonEmpty(env, keys: ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+        let normExpHttps = normalizeForComparison(expectedHttps)
+        let normExpHttp = normalizeForComparison(expectedHttp)
+        let splitProtocols = !normExpHttp.isEmpty && !normExpHttps.isEmpty && normExpHttp != normExpHttps
+
+        if actualHttps == nil && actualHttp == nil {
+            return .missing
+        }
+
+        if splitProtocols {
+            guard let httpsVal = actualHttps, let httpVal = actualHttp else {
+                if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != normExpHttps {
+                    return .mismatch(actualUrl: httpsVal)
+                }
+                if let httpVal = actualHttp, normalizeForComparison(httpVal) != normExpHttp {
+                    return .mismatch(actualUrl: httpVal)
+                }
+                return .missing
+            }
+            if normalizeForComparison(httpsVal) != normExpHttps {
+                return .mismatch(actualUrl: httpsVal)
+            }
+            if normalizeForComparison(httpVal) != normExpHttp {
+                return .mismatch(actualUrl: httpVal)
+            }
+            return .matched(observedUrl: httpsVal)
+        }
+
+        let targetNorm = !normExpHttps.isEmpty ? normExpHttps : normExpHttp
+        if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != targetNorm {
+            return .mismatch(actualUrl: httpsVal)
+        }
+        if let httpVal = actualHttp, normalizeForComparison(httpVal) != targetNorm {
+            return .mismatch(actualUrl: httpVal)
+        }
+        if let observed = actualHttps ?? actualHttp {
+            return .matched(observedUrl: observed)
+        }
+        return .missing
+    }
+
+    private static func firstNonEmpty(_ env: [String: String], keys: [String]) -> String? {
+        for key in keys {
+            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+        }
+        return nil
+    }
+
     static func classifyRunningProxyState(
         expectedHttp: String,
         expectedHttps: String,
@@ -444,23 +506,28 @@ enum SystemProxyResolver {
             return .notRunning
         }
 
-        let appProxy = appEnv.flatMap(effectiveProxyValue(from:))
-        let appMatches = appProxy.map { matchesExpected($0, expectedHttp: expectedHttp, expectedHttps: expectedHttps) } ?? false
+        let appEval = appEnv.map { evaluateEnvProxy($0, expectedHttp: expectedHttp, expectedHttps: expectedHttps) }
+        let appObservedMatch: String? = {
+            if case .matched(let url) = appEval { return url }
+            return nil
+        }()
 
         if !languageServerEnvs.isEmpty {
             var firstMismatch: String?
+            var firstMatched: String?
             var hasMissing = false
             for lsEnv in languageServerEnvs {
-                if let lsProxy = effectiveProxyValue(from: lsEnv) {
-                    if !matchesExpected(lsProxy, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
-                        if firstMismatch == nil { firstMismatch = lsProxy }
-                    }
-                } else {
+                switch evaluateEnvProxy(lsEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
+                case .matched(let url):
+                    if firstMatched == nil { firstMatched = url }
+                case .mismatch(let actualUrl):
+                    if firstMismatch == nil { firstMismatch = actualUrl }
+                case .missing:
                     hasMissing = true
                 }
             }
             if let lsMismatch = firstMismatch {
-                if appMatches, let appInjected = appProxy {
+                if let appInjected = appObservedMatch {
                     return .overriddenByShell(
                         lsActualUrl: redactProxyUrl(lsMismatch),
                         appInjectedUrl: redactProxyUrl(appInjected),
@@ -472,16 +539,23 @@ enum SystemProxyResolver {
             if hasMissing {
                 return .missing
             }
-            return .matched(activeUrl: redactProxyUrl(expectedHttps))
+            if case .mismatch(let appMismatch) = appEval {
+                return .mismatch(actualUrl: redactProxyUrl(appMismatch), expectedUrl: redactProxyUrl(expectedHttps))
+            }
+            return .matched(activeUrl: redactProxyUrl(firstMatched ?? expectedHttps))
         }
 
-        guard let appProxy else {
+        guard let appEval else {
             return .missing
         }
-        if appMatches {
-            return .matched(activeUrl: redactProxyUrl(expectedHttps))
+        switch appEval {
+        case .matched(let observedUrl):
+            return .matched(activeUrl: redactProxyUrl(observedUrl))
+        case .mismatch(let actualUrl):
+            return .mismatch(actualUrl: redactProxyUrl(actualUrl), expectedUrl: redactProxyUrl(expectedHttps))
+        case .missing:
+            return .missing
         }
-        return .mismatch(actualUrl: redactProxyUrl(appProxy), expectedUrl: redactProxyUrl(expectedHttps))
     }
 
     private static func findAntigravityPids(

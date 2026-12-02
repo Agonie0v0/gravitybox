@@ -25,6 +25,11 @@ export interface CustomDateRange {
   endExclusiveSec: number;
   isSingleDay: boolean;
   dayCount: number;
+  isExactTimestamp?: boolean;
+  useHourly?: boolean;
+  cycleWindow?: '5h' | 'weekly';
+  cycleFamily?: string;
+  cycleResetTime?: string;
 }
 
 export interface TokenUsageTotals {
@@ -90,6 +95,7 @@ export interface SyncReceipt {
   last_modified_sec: number;
   step_count: number;
   committed_at: number;
+  incomplete?: boolean;
 }
 
 export interface LocalSourceReceipt {

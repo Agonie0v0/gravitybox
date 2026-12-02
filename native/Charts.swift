@@ -407,6 +407,43 @@ final class UsageTrendChartView: NSView {
         return pts
     }
 
+    private static let exactHourParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.timeZone = .current
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    static func exactHourlyPoints(_ hourly: [[String: Any]], now: Date = Date()) -> [Point] {
+        guard !hourly.isEmpty else { return [] }
+        let cal = Calendar.current
+        let currentHourStart = cal.date(from: cal.dateComponents([.year, .month, .day, .hour], from: now)) ?? now
+        var distinctDates = Set<String>()
+        var parsed: [(datePart: String, timePart: String, hourNum: Int, tokens: Int, date: Date?)] = []
+        for h in hourly {
+            guard let raw = (h["hour"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+            let parts = raw.split(separator: " ")
+            let datePart = parts.count >= 2 ? String(parts[0]) : ""
+            let timePart = String(parts.last ?? "")
+            if !datePart.isEmpty { distinctDates.insert(datePart) }
+            let hr = Int(timePart.prefix(2)) ?? 0
+            let tokens = max(0, (h["total_tokens"] as? Int) ?? (h["totalTokens"] as? Int) ?? 0)
+            let dt = exactHourParser.date(from: raw)
+            parsed.append((datePart, timePart, hr, tokens, dt))
+        }
+        let crossesMidnight = distinctDates.count > 1
+        return parsed.map { item in
+            let hh = String(format: "%02d", locale: Locale(identifier: "en_US_POSIX"), item.hourNum)
+            let label = L10n.t("menu_panel.trend.hour_label", ["hour": hh], fallback: "\(hh)时")
+            let shortDate = item.datePart.count >= 10 ? String(item.datePart.suffix(5)) : item.datePart
+            let tip = (crossesMidnight && !shortDate.isEmpty) ? "\(shortDate) \(item.timePart)" : (item.datePart.isEmpty ? item.timePart : "\(shortDate) \(item.timePart)")
+            let isFuture = item.tokens == 0 && (item.date.map { $0 > currentHourStart } ?? false)
+            return .init(label: label, tokens: item.tokens, tooltipLabel: tip, isFuture: isFuture)
+        }
+    }
+
     private static let dailyIsoParser: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -422,7 +459,7 @@ final class UsageTrendChartView: NSView {
         return cal
     }()
 
-    static func dailyPoints(_ daily: [[String: Any]]) -> [Point] {
+    static func dailyPoints(_ daily: [[String: Any]], markFutureAfter todayIso: String? = nil) -> [Point] {
         let parsed: [(date: String, tokens: Int)] = daily.map { d in
             let dateStr = (d["date"] as? String) ?? ""
             let tokens = (d["total_tokens"] as? Int) ?? (d["totalTokens"] as? Int) ?? 0
@@ -476,7 +513,8 @@ final class UsageTrendChartView: NSView {
 
         return parsed.map { item in
             let shortDate = item.date.count >= 10 ? String(item.date.suffix(5)) : item.date
-            return .init(label: shortDate, tokens: item.tokens, tooltipLabel: item.date)
+            let isFuture = item.tokens == 0 && (todayIso.map { !item.date.isEmpty && item.date > $0 } ?? false)
+            return .init(label: shortDate, tokens: item.tokens, tooltipLabel: item.date, isFuture: isFuture)
         }
     }
 
@@ -738,7 +776,8 @@ final class UsageTrendChartView: NSView {
 
         let count = points.count
         let slotWidth = usableWidth / CGFloat(count)
-        let barWidth = min(22, max(1.0, min(slotWidth * 0.82, max(slotWidth < 4 ? slotWidth * 0.72 : 4, slotWidth * 0.62))))
+        let maxBarW: CGFloat = count <= 8 ? 30 : 22
+        let barWidth = min(maxBarW, max(1.0, min(slotWidth * 0.82, max(slotWidth < 4 ? slotWidth * 0.72 : 4, slotWidth * 0.62))))
         let labelAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular),
             .foregroundColor: Design.secondary
@@ -798,13 +837,18 @@ final class UsageTrendChartView: NSView {
             let cx = leftPad + (CGFloat(idx) + 0.5) * slotWidth
             let isHovered = (hoveredIndex == idx)
 
-            // 0 柱位浅灰基槽（未到达时段留空，对齐菜单栏表现）
+            // 0 柱位浅灰基槽；5h 精确短周期（桶数 <= 8）下为尚未到来的小时也绘制极浅虚线槽位，直观呈现本轮窗口进度
             if !pt.isFuture {
                 let baseH: CGFloat = 2.5
                 let baseRect = NSRect(x: cx - barWidth / 2, y: chartBottom + 1, width: barWidth, height: baseH)
                 let basePath = NSBezierPath(roundedRect: baseRect, xRadius: min(1.25, barWidth / 2), yRadius: min(1.25, barWidth / 2))
                 baseSlotFill.setFill()
                 basePath.fill()
+            } else if count <= 8 {
+                let futureRect = NSRect(x: cx - barWidth / 2, y: chartBottom + 1.5, width: barWidth, height: 2.0)
+                let futurePath = NSBezierPath(roundedRect: futureRect, xRadius: 1.0, yRadius: 1.0)
+                NSColor.labelColor.withAlphaComponent(isDark ? 0.055 : 0.04).setFill()
+                futurePath.fill()
             }
 
             // 悬停即时跟随微光光标

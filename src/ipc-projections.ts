@@ -422,7 +422,7 @@ export function projectSingleUsagePeriod(
       : (days ? safeDailyTrends.slice(-days) : safeDailyTrends);
   const selectedHourly =
     periodInput === 'custom'
-      ? (custom_range?.isSingleDay && Array.isArray(custom_hourly) ? custom_hourly : [])
+      ? ((custom_range?.isSingleDay || custom_range?.useHourly) && Array.isArray(custom_hourly) ? custom_hourly : [])
       : (periodInput === 'today' ? safeTodayHourly : []);
   return {
     ok: true,

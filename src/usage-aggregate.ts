@@ -24,7 +24,7 @@ import {
     THINKING_EFFORT_OR_LATEST_SUFFIX_RE,
     type ThinkingEffortLevel,
 } from './model-identity.js';
-import { computeEventOutputTps, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
+import { computeEventOutputTps, formatCustomRangeCacheKey, WeightedSpeedTracker, roundOutputTps } from './usage-speed.js';
 import { DEFAULT_API_PRICES, computeActivePricingWindowSignature, lookupPricingEntry, resolveContextTierPricing, resolvePricingForTimestamp, matchPricingKeys, calculateEstimatedUsd, priceStatus, type ApiPricing, type ApiPricingEntry } from './pricing.js';
 import { bt, getActiveLocale } from './i18n.js';
 import { cleanHostLabel } from './ssh-context.js';
@@ -1147,7 +1147,8 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
     const periodSpeedTrackers = periods.map(() => new WeightedSpeedTracker());
     const daily = new Map<string, any>(), hourly = new Map<string, any>();
     const customDaily = customRange ? new Map<string, DailyTokenUsage>() : null;
-    const customHourly = customRange?.isSingleDay ? new Map<string, HourlyTokenUsage>() : null;
+    const customHourlyEnabled = Boolean(customRange && (customRange.isSingleDay || customRange.useHourly));
+    const customHourly = customHourlyEnabled ? new Map<string, HourlyTokenUsage>() : null;
     const accounts = new Map<string, AvailableAccountUsageOption>();
     accounts.set('all', { id: 'all', label: bt('usage.all_accounts'), type: 'all', total_tokens: 0, request_count: 0 });
     for (const account of options.accounts)
@@ -1420,6 +1421,17 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
                     customDaily.set(key, { date: key, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
                 }
                 cur.setDate(cur.getDate() + 1);
+            }
+        }
+        if (customRange?.isExactTimestamp && customRange.useHourly && customHourly) {
+            const firstHourSec = Math.floor(customRange.startSec / 3600) * 3600;
+            const lastHourSec = Math.floor(Math.max(customRange.startSec, customRange.endExclusiveSec - 1) / 3600) * 3600;
+            const maxSlots = 48;
+            for (let ts = firstHourSec, count = 0; ts <= lastHourSec && count < maxSlots; ts += 3600, count++) {
+                const { localHour } = resolveLocalDateParts(ts);
+                if (localHour && !customHourly.has(localHour)) {
+                    customHourly.set(localHour, { hour: localHour, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
+                }
             }
         }
     };
@@ -1764,7 +1776,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             customRange,
             ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
         };
-        const customHashPart = [`custom:${customRange.startDate}:${customRange.endDate}`];
+        const customHashPart = [formatCustomRangeCacheKey(customRange)];
         const hashInput = selectedEnvId === 'all'
             ? [revision, rateRevision, selectedAccountId, todayDateStr, tzOffset, options.prices, ...customHashPart]
             : [revision, rateRevision, selectedAccountId, selectedEnvId, todayDateStr, tzOffset, options.prices, ...customHashPart];
@@ -1783,7 +1795,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             custom: customResult,
             custom_range: customRange,
             custom_daily_trends: customDaily ? [...customDaily.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
-            ...(customRange.isSingleDay && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+            ...(customHourlyEnabled && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
             daily_trends: cachedBase.daily_trends,
             today_hourly: cachedBase.today_hourly,
             available_accounts: cachedBase.available_accounts,
@@ -2045,7 +2057,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
         ...(customRange ? { customRange } : {}),
         ...(liveFileSet && liveFileSet.size > 0 ? { liveFiles: [...liveFileSet].sort() } : {}),
     };
-    const customHashPart = customRange ? [`custom:${customRange.startDate}:${customRange.endDate}`] : [];
+    const customHashPart = customRange ? [formatCustomRangeCacheKey(customRange)] : [];
     const hashInput = selectedEnvId === 'all'
         ? [revision, rateRevision, accountId, todayDateStr, tzOffset, options.prices, ...customHashPart]
         : [revision, rateRevision, accountId, selectedEnvId, todayDateStr, tzOffset, options.prices, ...customHashPart];
@@ -2060,7 +2072,7 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             custom: periods[4]!,
             custom_range: customRange,
             custom_daily_trends: customDaily ? [...customDaily.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
-            ...(customRange.isSingleDay && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+            ...(customHourlyEnabled && customHourly ? { custom_hourly: [...customHourly.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
         } : {}),
         daily_trends: sortedDailyTrends, today_hourly: sortedTodayHourly,
         available_accounts: availableAccountsList, selected_account_id: accountId,

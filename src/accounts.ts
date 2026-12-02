@@ -185,9 +185,11 @@ export class AccountsManager {
   private inFlightRefreshes = new Map<string, Promise<Account>>();
   private mutex = new ReentrantMutex();
   private liveProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
+  private identityProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
   private runtimeCacheEpoch = 0;
   private liveProbeGeneration = 0;
   private inFlightProbe: Promise<LiveLanguageServerStatus | null> | null = null;
+  private inFlightIdentityProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private inFlightForceProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private probeLiveOnceOverride?: typeof probeLiveLanguageServerOnce;
   private indexCache: { mtimeMs: number; size: number; index: AccountIndex } | null = null;
@@ -216,6 +218,7 @@ export class AccountsManager {
   public invalidateRuntimeCaches(): void {
     this.runtimeCacheEpoch += 1;
     this.liveProbeCache = null;
+    this.identityProbeCache = null;
     clearLiveEndpointCache();
     this.desktopEmailCache = null;
     this.vscdbEmailCache = null;
@@ -1807,19 +1810,29 @@ export class AccountsManager {
   /**
    * 探测运行中的 Antigravity language_server 本地 RPC 端口与 CSRF Token (双接口免密联动)
    */
-  async probeLiveLanguageServer(fetchImpl: typeof fetch = globalThis.fetch, options: { forceRefresh?: boolean } = {}): Promise<LiveLanguageServerStatus | null> {
+  async probeLiveLanguageServer(fetchImpl: typeof fetch = globalThis.fetch, options: { forceRefresh?: boolean; identityOnly?: boolean } = {}): Promise<LiveLanguageServerStatus | null> {
     if (process.env.GRAVITYBOX_PROBE_LS === 'false') return null;
     const now = Date.now();
     const forceRefresh = options.forceRefresh === true;
-    if (fetchImpl === globalThis.fetch && !forceRefresh && this.liveProbeCache && now < this.liveProbeCache.expiresAt) {
-      return this.liveProbeCache.status;
+    const identityOnly = !forceRefresh && options.identityOnly === true;
+    if (fetchImpl === globalThis.fetch && !forceRefresh) {
+      if (this.liveProbeCache && now < this.liveProbeCache.expiresAt) {
+        return this.liveProbeCache.status;
+      }
+      if (identityOnly && this.identityProbeCache && now < this.identityProbeCache.expiresAt) {
+        return this.identityProbeCache.status;
+      }
     }
     if (fetchImpl === globalThis.fetch) {
-      const activeFlight = forceRefresh ? this.inFlightForceProbe : (this.inFlightForceProbe ?? this.inFlightProbe);
+      const activeFlight = forceRefresh
+        ? this.inFlightForceProbe
+        : identityOnly
+          ? (this.inFlightForceProbe ?? this.inFlightProbe ?? this.inFlightIdentityProbe)
+          : (this.inFlightForceProbe ?? this.inFlightProbe);
       if (activeFlight) return await activeFlight;
     }
 
-    const doProbe = () => (this.probeLiveOnceOverride ?? probeLiveLanguageServerOnce)(this.target, fetchImpl, options, {
+    const doProbe = () => (this.probeLiveOnceOverride ?? probeLiveLanguageServerOnce)(this.target, fetchImpl, { ...options, identityOnly }, {
       modelQuotaFromNormalized,
       groupToQuotaGroup,
     });
@@ -1832,16 +1845,25 @@ export class AccountsManager {
     const startGen = ++this.liveProbeGeneration;
     const probePromise = doProbe();
     if (forceRefresh) this.inFlightForceProbe = probePromise;
+    else if (identityOnly) this.inFlightIdentityProbe = probePromise;
     else this.inFlightProbe = probePromise;
     try {
       const res = await probePromise;
       if (this.runtimeCacheEpoch === startEpoch && (forceRefresh || startGen === this.liveProbeGeneration)) {
-        this.liveProbeCache = res !== null ? { status: res, expiresAt: Date.now() + 30_000 } : null;
+        const entry = res !== null ? { status: res, expiresAt: Date.now() + 30_000 } : null;
+        if (identityOnly) {
+          this.identityProbeCache = entry;
+        } else {
+          this.liveProbeCache = entry;
+          this.identityProbeCache = entry;
+        }
       }
       return res;
     } finally {
       if (forceRefresh) {
         if (this.inFlightForceProbe === probePromise) this.inFlightForceProbe = null;
+      } else if (identityOnly) {
+        if (this.inFlightIdentityProbe === probePromise) this.inFlightIdentityProbe = null;
       } else if (this.inFlightProbe === probePromise) {
         this.inFlightProbe = null;
       }

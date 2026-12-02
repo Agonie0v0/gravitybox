@@ -166,6 +166,13 @@ interface AppContextValue {
     accountId?: string,
     startDate?: string,
     endDate?: string,
+    exactRange?: {
+      startSec: number;
+      endExclusiveSec: number;
+      cycleWindow?: '5h' | 'weekly';
+      cycleFamily?: string;
+      cycleResetTime?: string;
+    },
   ) => Promise<UsageSummaryReply | null>;
   fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
@@ -479,11 +486,17 @@ export function AppProvider({
   );
 
   // VC-P1-31: Status fingerprint comparison avoids unnecessary full-tree re-renders
+  const quotaRefreshMinutesRef = useRef<number>(config.quotaRefreshMinutes);
+  useEffect(() => {
+    quotaRefreshMinutesRef.current = config.quotaRefreshMinutes;
+  }, [config.quotaRefreshMinutes]);
+
   const fetchStatus = useCallback(async (): Promise<boolean> => {
     try {
       const res = await backendRequest<{ ok?: boolean; status?: LiveStatus }>({
         command: 'status',
         includeTasks: false,
+        skipLiveQuotaProbe: quotaRefreshMinutesRef.current === 0,
       });
       if (!mountedRef.current) return true;
       setReachable(true);
@@ -507,7 +520,10 @@ export function AppProvider({
         const scoped = Boolean(environmentId && environmentId !== 'all');
         const coordinator = usageCacheCoordinatorRef.current;
         const usageToken = scoped ? null : coordinator.beginDashboardRequest();
-        const payload: Record<string, unknown> = { command: 'dashboard_summary' };
+        const payload: Record<string, unknown> = {
+          command: 'dashboard_summary',
+          skipLiveQuotaProbe: !_force && quotaRefreshMinutesRef.current === 0,
+        };
         if (scoped) {
           payload.environmentId = environmentId;
         }
@@ -569,14 +585,32 @@ export function AppProvider({
       accountId?: string,
       startDate?: string,
       endDate?: string,
+      exactRange?: {
+        startSec: number;
+        endExclusiveSec: number;
+        cycleWindow?: '5h' | 'weekly';
+        cycleFamily?: string;
+        cycleResetTime?: string;
+      },
     ): Promise<UsageSummaryReply | null> => {
       const isAllEnv = !environmentId || environmentId === 'all';
       const isAllAcc = !accountId || accountId === 'all';
       const cleanStart = (startDate ?? '').trim();
       const cleanEnd = (endDate ?? '').trim();
+      const hasExact =
+        period === 'custom' &&
+        Boolean(exactRange) &&
+        Number.isFinite(exactRange!.startSec) &&
+        Number.isFinite(exactRange!.endExclusiveSec) &&
+        exactRange!.endExclusiveSec > exactRange!.startSec;
       const resolvedEnv = isAllEnv ? 'all' : environmentId;
       const resolvedAcc = isAllAcc ? 'all' : accountId;
-      const periodToken = period === 'custom' ? `custom:${cleanStart}..${cleanEnd}` : period;
+      const periodToken =
+        period === 'custom'
+          ? hasExact
+            ? `custom:ts:${exactRange!.startSec}..${exactRange!.endExclusiveSec}`
+            : `custom:${cleanStart}..${cleanEnd}`
+          : period;
       const cacheKey = isAllEnv && isAllAcc ? periodToken : `${periodToken}|env=${resolvedEnv}|acc=${resolvedAcc}`;
       const currentRev = remoteSyncRevisionRef.current;
 
@@ -600,8 +634,18 @@ export function AppProvider({
           const res = await backendRequest<UsageSummaryReply>({
             command: 'usage_summary',
             period,
-            ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
-            ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
+            ...(hasExact
+              ? {
+                  startSec: exactRange!.startSec,
+                  endExclusiveSec: exactRange!.endExclusiveSec,
+                  ...(exactRange!.cycleWindow ? { cycleWindow: exactRange!.cycleWindow } : {}),
+                  ...(exactRange!.cycleFamily ? { cycleFamily: exactRange!.cycleFamily } : {}),
+                  ...(exactRange!.cycleResetTime ? { cycleResetTime: exactRange!.cycleResetTime } : {}),
+                }
+              : {
+                  ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
+                  ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
+                }),
             ...(force ? { force: true } : {}),
             ...(!isAllEnv ? { environmentId } : {}),
             ...(!isAllAcc ? { accountId } : {}),
@@ -658,8 +702,9 @@ export function AppProvider({
           } catch {
             // Ignore storage unavailable
           }
+          const hasApplicableWindowsUpdate = Boolean(res.hasUpdate) && res.windowsAssetAvailable !== false;
           setUpdateCheck({
-            status: res.hasUpdate ? 'available' : 'upToDate',
+            status: hasApplicableWindowsUpdate ? 'available' : 'upToDate',
             currentVersion: res.currentVersion,
             latestVersion: res.latestVersion ?? null,
             releaseUrl: res.releaseUrl ?? null,

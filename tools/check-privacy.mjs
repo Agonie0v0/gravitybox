@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
@@ -407,6 +407,32 @@ async function walkDirectory(dir, baseRoot, options = {}) {
   return collected;
 }
 
+function readStagedGitObjectText(repoRoot, rel) {
+  return new Promise((resolveDone, rejectDone) => {
+    const child = spawn('git', ['show', `:${rel}`], {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const chunks = [];
+    let stderr = '';
+    child.stdout.on('data', chunk => {
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 4096) stderr += String(chunk);
+    });
+    child.on('error', rejectDone);
+    child.on('close', code => {
+      if (code !== 0) {
+        rejectDone(new Error(stderr.trim() || `git show exited with code ${code}`));
+        return;
+      }
+      const buf = Buffer.concat(chunks);
+      resolveDone(buf.toString('utf8'));
+    });
+  });
+}
+
 export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) {
   const issues = [];
   let scannedCount = 0;
@@ -417,12 +443,14 @@ export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) 
     for (const rel of stagedFiles) {
       let content = '';
       try {
-        const { stdout } = await execFileAsync('git', ['show', `:${rel}`], {
-          cwd: repoRoot,
-          maxBuffer: 16 * 1024 * 1024,
+        content = await readStagedGitObjectText(repoRoot, rel);
+      } catch (err) {
+        issues.push({
+          code: 'UNREADABLE_STAGED_FILE',
+          file: rel,
+          line: 1,
+          detail: `无法读取暂存文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
         });
-        content = stdout;
-      } catch {
         continue;
       }
       scannedCount++;
@@ -444,7 +472,14 @@ export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) 
     let content;
     try {
       content = await readFile(join(repoRoot, rel), 'utf8');
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      issues.push({
+        code: 'UNREADABLE_WORKSPACE_FILE',
+        file: rel,
+        line: 1,
+        detail: `无法读取工作区文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
+      });
       continue;
     }
     scannedCount++;

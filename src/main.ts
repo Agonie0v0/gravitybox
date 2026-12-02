@@ -6,7 +6,7 @@ import { AccountsManager, accountCredentialReadiness, accountErrorCode, cleanAnd
 import { UsageStatsManager } from './usage.js';
 import { getModelMappingEpoch } from './model-catalog.js';
 import { closeSqliteReadPool } from './sqlite-read.js';
-import { parseLocalDateRange } from './usage-speed.js';
+import { parseCustomTimeRange } from './usage-speed.js';
 import {
   buildPricingCatalogPayloadSnapshot,
   readInstalledAppBundleVersion,
@@ -587,6 +587,19 @@ export async function checkLatestGitHubRelease(options?: {
       : null;
     const rawChangelog = typeof body.body === 'string' ? body.body.trim() : '';
     const changelog = rawChangelog ? rawChangelog.slice(0, 16_384) : undefined;
+    let windowsAssetAvailable: boolean | undefined;
+    if (Array.isArray(body.assets)) {
+      const assetNames = new Set(
+        body.assets
+          .map((item: unknown) => (item && typeof item === 'object' ? (item as { name?: unknown }).name : null))
+          .filter((name): name is string => typeof name === 'string' && name.length > 0)
+      );
+      const winZip = `GravityBox-${latestVersion}-win-x64.zip`;
+      const winSetup = `GravityBox-${latestVersion}-win-x64-setup.exe`;
+      windowsAssetAvailable =
+        (assetNames.has(winZip) && assetNames.has(`${winZip}.sha256`)) ||
+        (assetNames.has(winSetup) && assetNames.has(`${winSetup}.sha256`));
+    }
     return {
       ok: true,
       currentVersion,
@@ -595,6 +608,7 @@ export async function checkLatestGitHubRelease(options?: {
       releaseUrl,
       publishedAt,
       ...(changelog ? { changelog } : {}),
+      ...(windowsAssetAvailable !== undefined ? { windowsAssetAvailable } : {}),
       error: null,
     };
   } catch (error) {
@@ -788,9 +802,23 @@ async function run() {
       .catch(() => {});
     await liveSnapshotWriteChain;
   }
-  async function probeLiveCached() {
-    const live = await accountsManager.probeLiveLanguageServer();
-    await persistLiveIdeModelsIfPresent(live);
+  let cachedConfigQuotaManual: { checkedAt: number; manualOnly: boolean } | null = null;
+  async function isManualOnlyQuotaRefreshConfigured(): Promise<boolean> {
+    const now = Date.now();
+    if (cachedConfigQuotaManual && now - cachedConfigQuotaManual.checkedAt < 2000) {
+      return cachedConfigQuotaManual.manualOnly;
+    }
+    const cfg = await readOptionalJson<{ quotaRefreshMinutes?: unknown }>(join(stateDir, 'config.json'), 'config.json').catch(() => null);
+    const manualOnly = typeof cfg?.quotaRefreshMinutes === 'number' && cfg.quotaRefreshMinutes === 0;
+    cachedConfigQuotaManual = { checkedAt: now, manualOnly };
+    return manualOnly;
+  }
+  async function probeLiveCached(options?: { identityOnly?: boolean }) {
+    const identityOnly = options?.identityOnly === true || await isManualOnlyQuotaRefreshConfigured();
+    const live = await accountsManager.probeLiveLanguageServer(globalThis.fetch, identityOnly ? { identityOnly: true } : {});
+    if (!identityOnly) {
+      await persistLiveIdeModelsIfPresent(live);
+    }
     return live;
   }
   const accountLogin = new GoogleAccountLogin((token, signal) => accountsManager.addAccountFromOAuth(token, signal));
@@ -1582,15 +1610,16 @@ async function run() {
   const server = createServer(client => {
     // 首行请求接收前采用 10s 短超时；解析出合法指令后再切换至 120s 长操作超时
     client.setTimeout(10_000, () => client.destroy());
-    let input = ''; let received = 0; let handled = false; let parsed: any; let ownsIdempotency=false;
+    let input = ''; let received = 0; let handled = false; let parsed: any; let idempotencyToken: symbol | undefined;
     const reply = (value: unknown, onFlushed?: () => void) => {
-      if (ownsIdempotency) {
-        ownsIdempotency = false;
+      if (idempotencyToken !== undefined) {
+        const token = idempotencyToken;
+        idempotencyToken = undefined;
         const key = String(parsed.idempotencyKey);
         if (value && typeof value === 'object' && (value as { ok?: unknown }).ok === false) {
-          idempotencyStore.fail(key, value);
+          idempotencyStore.fail(key, value, token);
         } else {
-          idempotencyStore.complete(key, value);
+          idempotencyStore.complete(key, value, token);
         }
       }
       if (client.destroyed) {
@@ -1625,10 +1654,10 @@ async function run() {
       if (parsed.idempotencyKey) {
         if(typeof parsed.idempotencyKey!=='string'||parsed.idempotencyKey.length>256){reply({ok:false,error:bt('main.idempotency_invalid')});return;}
         const fingerprint=createHash('sha256').update(JSON.stringify(canonicalPayload(parsed))).digest('hex');
-        const state=idempotencyStore.reserve(parsed.idempotencyKey,fingerprint,reply,{ok:false,error:bt('main.request_timeout')});
-        if(state==='waiting')return;
-        if(state!=='owner'){reply({ok:false,error:state==='conflict'?bt('main.idempotency_conflict'):bt('main.too_many_requests')});return;}
-        ownsIdempotency=true;
+        const reservation=idempotencyStore.reserveWithToken(parsed.idempotencyKey,fingerprint,reply,{ok:false,error:bt('main.request_timeout')});
+        if(reservation.state==='waiting')return;
+        if(reservation.state!=='owner'){reply({ok:false,error:reservation.state==='conflict'?bt('main.idempotency_conflict'):bt('main.too_many_requests')});return;}
+        idempotencyToken=reservation.token;
       }
       if (command === 'set_application_channel') {
         try {
@@ -1653,7 +1682,7 @@ async function run() {
           const remoteCandidatesForStatus = toRemoteQuotaCandidates(controller.getRemoteSessionsSnapshot(statusNowMs));
           if (parsed.includeAccounts !== false) {
             try {
-              const liveLs = await probeLiveCached().catch(() => null);
+              const liveLs = await probeLiveCached({ identityOnly: parsed.skipLiveQuotaProbe === true }).catch(() => null);
               const listRes = await accountsManager.listAccounts({ liveEmailHint: liveLs?.email ?? null });
               accountsRevision = listRes.revision;
               usageManager.setKnownAccounts(listRes.accounts.map(a => ({ id: a.id, email: a.email, name: a.name ?? null })));
@@ -1786,7 +1815,7 @@ async function run() {
         const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId.trim() ? parsed.environmentId.trim() : undefined;
         const counts = store.layerCounts;
         const dictTotal = (counts?.builtin ?? 0) + (counts?.incremental ?? 0) + (counts?.personal ?? 0);
-        const livePromise = probeLiveCached().catch(() => null);
+        const livePromise = probeLiveCached({ identityOnly: parsed.skipLiveQuotaProbe === true }).catch(() => null);
         const pricingSyncPromise = Promise.all([
           syncActiveOfficialModelsToUsageManager(),
           syncActiveAccountToUsageManager().catch(() => {}),
@@ -2202,9 +2231,21 @@ async function run() {
           if (command === 'usage_events') {
             const period = ['today', '7d', '30d', 'all', 'custom'].includes(String(parsed.period)) ? String(parsed.period) : 'today';
             const hasSnapshotId = typeof parsed.snapshotId === 'string' && parsed.snapshotId.trim().length > 0;
-            const hasExplicitDates = parsed.startDate !== undefined || parsed.endDate !== undefined;
+            const hasExplicitDates =
+              parsed.startDate !== undefined ||
+              parsed.endDate !== undefined ||
+              parsed.startSec !== undefined ||
+              parsed.endExclusiveSec !== undefined;
             const customRange = period === 'custom' && (hasExplicitDates || !hasSnapshotId)
-              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              ? parseCustomTimeRange({
+                  startDate: parsed.startDate,
+                  endDate: parsed.endDate,
+                  startSec: parsed.startSec,
+                  endExclusiveSec: parsed.endExclusiveSec,
+                  cycleWindow: parsed.cycleWindow,
+                  cycleFamily: parsed.cycleFamily,
+                  cycleResetTime: parsed.cycleResetTime,
+                })
               : undefined;
             const force = Boolean(parsed.force);
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
@@ -2241,7 +2282,15 @@ async function run() {
             const force = Boolean(parsed.force);
             const rawPeriod = parsed.period;
             const customRange = rawPeriod === 'custom'
-              ? parseLocalDateRange(parsed.startDate, parsed.endDate)
+              ? parseCustomTimeRange({
+                  startDate: parsed.startDate,
+                  endDate: parsed.endDate,
+                  startSec: parsed.startSec,
+                  endExclusiveSec: parsed.endExclusiveSec,
+                  cycleWindow: parsed.cycleWindow,
+                  cycleFamily: parsed.cycleFamily,
+                  cycleResetTime: parsed.cycleResetTime,
+                })
               : undefined;
             const targetAccountId = typeof parsed.accountId === 'string' && parsed.accountId ? parsed.accountId : undefined;
             const targetEnvironmentId = typeof parsed.environmentId === 'string' && parsed.environmentId ? parsed.environmentId : undefined;

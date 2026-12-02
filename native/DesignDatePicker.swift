@@ -1362,16 +1362,17 @@ final class DesignCalendarGridView: NSView {
             ]
             let title = "\(cell.dayNumber)"
             let sz = (title as NSString).size(withAttributes: attrs)
-            let textY = round(cellRect.midY - sz.height / 2.0) - (cell.isToday && !isSelected ? 1.0 : 0)
+            let textY = round(cellRect.midY - sz.height / 2.0) - (cell.isToday && !isSelected ? 1.5 : 0)
             (title as NSString).draw(
                 in: NSRect(x: cellRect.minX, y: textY, width: cellRect.width, height: ceil(sz.height) + 1),
                 withAttributes: attrs
             )
 
-            // 今日指示小圆点
+            // 今日指示小圆点（避免贴近端点圆环底边）
             if cell.isToday && !isSelected {
-                let dotD: CGFloat = 3.0
-                let dotRect = NSRect(x: cellRect.midX - dotD / 2.0, y: circleRect.maxY - 4.0, width: dotD, height: dotD)
+                let dotD: CGFloat = 2.6
+                let dotBottomInset: CGFloat = (isPairedEndpoint && !isInvalid) ? 5.6 : 4.8
+                let dotRect = NSRect(x: cellRect.midX - dotD / 2.0, y: circleRect.maxY - dotBottomInset, width: dotD, height: dotD)
                 (isDark ? Design.activeBlue : Design.blue).setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
             }

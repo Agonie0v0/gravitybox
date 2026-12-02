@@ -1,6 +1,19 @@
 const STAR_DISMISSED_KEY = 'gb.starPromptDismissed';
 const STAR_SHOWN_VERSIONS_KEY = 'gb.starPromptShownVersions';
+const STAR_STORAGE_PROBE_KEY = 'gb.starPromptStorageProbe';
 export const MAX_STAR_PROMPT_VERSIONS = 3;
+
+export function isStarPromptStorageAvailable(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(STAR_STORAGE_PROBE_KEY, '1');
+    const ok = localStorage.getItem(STAR_STORAGE_PROBE_KEY) === '1';
+    localStorage.removeItem(STAR_STORAGE_PROBE_KEY);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 function normalizeVersionKey(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -45,7 +58,7 @@ export function readStarPromptShownVersions(): string[] {
 }
 
 export function shouldShowUpdateModalStar(version: string | null | undefined, dismissed = readStarPromptDismissed()): boolean {
-  if (dismissed) return false;
+  if (dismissed || !isStarPromptStorageAvailable()) return false;
   const key = normalizeVersionKey(version);
   if (!key) return false;
   const shown = readStarPromptShownVersions();

@@ -311,7 +311,8 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   const hourlyMap = new Map<string, HourlyTokenUsage>();
   const dailyMap = new Map<string, DailyTokenUsage>();
   const customDailyMap = customRange ? new Map<string, DailyTokenUsage>() : null;
-  const customHourlyMap = customRange?.isSingleDay ? new Map<string, HourlyTokenUsage>() : null;
+  const customHourlyEnabled = Boolean(customRange && (customRange.isSingleDay || customRange.useHourly));
+  const customHourlyMap = customHourlyEnabled ? new Map<string, HourlyTokenUsage>() : null;
   let earliestStartDate = new Date(thirtyDaysDate);
   const maxBackfillDate = new Date(todayDate);
   maxBackfillDate.setDate(maxBackfillDate.getDate() - 365);
@@ -551,6 +552,25 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       cur.setDate(cur.getDate() + 1);
     }
   }
+  if (customRange?.isExactTimestamp && customRange.useHourly && customHourlyMap) {
+    const firstHourSec = Math.floor(customRange.startSec / 3600) * 3600;
+    const lastHourSec = Math.floor(Math.max(customRange.startSec, customRange.endExclusiveSec - 1) / 3600) * 3600;
+    const maxSlots = 48;
+    for (let ts = firstHourSec, count = 0; ts <= lastHourSec && count < maxSlots; ts += 3600, count++) {
+      const d = new Date(ts * 1000);
+      const key = `${formatLocalDate(d)} ${String(d.getHours()).padStart(2, '0')}:00`;
+      if (!customHourlyMap.has(key)) {
+        customHourlyMap.set(key, {
+          hour: key,
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_tokens: 0,
+          total_tokens: 0,
+          request_count: 0,
+        });
+      }
+    }
+  }
 
   const { availableEnvironments, offlineSshHosts } = buildAvailableEnvironments(
     envStats,
@@ -706,7 +726,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       custom: customPeriod,
       custom_range: customRange,
       custom_daily_trends: customDailyMap ? [...customDailyMap.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
-      ...(customRange.isSingleDay && customHourlyMap ? { custom_hourly: [...customHourlyMap.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+      ...(customHourlyEnabled && customHourlyMap ? { custom_hourly: [...customHourlyMap.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
     } : {}),
     unattributed_requests: effectiveUnattributedRequests,
     unattributed_tokens: effectiveUnattributedTokens,

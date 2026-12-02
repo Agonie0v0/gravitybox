@@ -1940,7 +1940,8 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         var request: [String: Any] = [
             "command": "status", "includeTasks": needTasks, "includeAccounts": includeAccounts,
             "tasksSince": reachable ? lastTaskRevision : -1,
-            "environmentsSince": reachable && statusEnvironmentInstanceId != nil ? statusEnvironmentRevision : -1
+            "environmentsSince": reachable && statusEnvironmentInstanceId != nil ? statusEnvironmentRevision : -1,
+            "skipLiveQuotaProbe": (configuration?.value.quotaRefreshMinutes ?? 0) == 0
         ]
         if reachable, let instance = statusEnvironmentInstanceId {
             request["environmentsInstanceIdSince"] = instance

@@ -1052,7 +1052,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     const target = this.targets.get(targetId);
     if (!target) return false;
     const contextId = target.getContextId();
-    if (contextId === undefined) return false;
+    if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId) || contextId <= 0) return false;
     const serialized = JSON.stringify(metrics);
     try {
       const accepted = await target.cdp.evaluate(

@@ -156,14 +156,23 @@ jobs:
       - name: Write Windows provenance manifest and SHA-256 summary
         env:
           INCLUDE_INSTALLER: ${{ inputs.include_installer }}
+          RUN_SMOKE_TEST: ${{ inputs.run_smoke_test }}
         run: |
           $ErrorActionPreference = 'Stop'
           $pkg = Get-Content package.json -Raw | ConvertFrom-Json
           $ver = [string]$pkg.version
           if ($env:INCLUDE_INSTALLER -eq 'true') {
-            node windows/tools/release-manifest.mjs --installer
+            if ($env:RUN_SMOKE_TEST -eq 'true') {
+              node windows/tools/release-manifest.mjs --installer --installer-smoke-passed
+            } else {
+              node windows/tools/release-manifest.mjs --installer
+            }
           } else {
-            node windows/tools/release-manifest.mjs
+            if ($env:RUN_SMOKE_TEST -eq 'true') {
+              node windows/tools/release-manifest.mjs --smoke-passed
+            } else {
+              node windows/tools/release-manifest.mjs
+            }
           }
           if ($LASTEXITCODE -ne 0) { throw 'Cannot generate Windows release manifest' }
           $files = @(

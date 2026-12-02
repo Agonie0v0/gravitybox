@@ -18,8 +18,21 @@ async function asset(name) {
 }
 
 const assets = { zip: await asset(`GravityBox-${version}-win-x64.zip`) };
-if (process.argv.includes('--installer')) {
+const includeInstaller = process.argv.includes('--installer');
+if (includeInstaller) {
   assets.installer = await asset(`GravityBox-${version}-win-x64-setup.exe`);
 }
-const manifest = { schema: 1, version, commit, windowsDigest: await windowsSourceDigest(root), assets };
+const installerSmokePassed = process.argv.includes('--installer-smoke-passed');
+const zipSmokePassed = installerSmokePassed || process.argv.includes('--smoke-passed');
+const manifest = {
+  schema: 1,
+  version,
+  commit,
+  windowsDigest: await windowsSourceDigest(root),
+  smokeTest: {
+    executed: zipSmokePassed,
+    installerSmokePassed: includeInstaller && installerSmokePassed,
+  },
+  assets,
+};
 await writeFile(join(output, 'release-manifest-win.json'), JSON.stringify(manifest, null, 2) + '\n');

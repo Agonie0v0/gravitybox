@@ -361,25 +361,27 @@ export class CacheMaintenance {
   }
 
   private async recoverPendingSnapshots(): Promise<void> {
-    if (await this.probeHostState() !== 'stopped') return;
-    for (const vaultRoot of this.candidateTrashDirs()) {
-      let names: string[];
-      try {
-        names = await readdir(vaultRoot);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT' || isTrashPermissionError(error)) continue;
-        throw error;
-      }
-      for (const id of names.filter(name => /^GravityBox-缓存-\d+$/.test(name))) {
-        const dir = join(vaultRoot, id), file = join(dir, '恢复清单.json');
-        const stat = await lstat(dir).catch(() => null);
-        if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+    await this.mutex.run(async () => {
+      if (await this.probeHostState() !== 'stopped') return;
+      for (const vaultRoot of this.candidateTrashDirs()) {
+        let names: string[];
         try {
-          const manifest = await readMaintenanceManifest(file);
-          await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move));
-        } catch { /* Keep the prepared plan visible; explicit restore can retry after conflicts are resolved. */ }
+          names = await readdir(vaultRoot);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT' || isTrashPermissionError(error)) continue;
+          throw error;
+        }
+        for (const id of names.filter(name => /^GravityBox-缓存-\d+$/.test(name))) {
+          const dir = join(vaultRoot, id), file = join(dir, '恢复清单.json');
+          const stat = await lstat(dir).catch(() => null);
+          if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+          try {
+            const manifest = await readMaintenanceManifest(file);
+            await reconcileMoves(file, manifest, move => this.guardJournalMove(dir, move));
+          } catch { /* Keep the prepared plan visible; explicit restore can retry after conflicts are resolved. */ }
+        }
       }
-    }
+    }, { label: bt('maintenance.lock.clear') });
   }
 
   private async ensureSafeAncestors(rootDir: string, targetPath: string): Promise<void> {

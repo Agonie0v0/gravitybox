@@ -145,14 +145,86 @@ Section "$(SEC_CoreTitle)" SecCore
   ; Block overwrite while GravityBox or its bundled Node backend is still running
   !insertmacro EnsureAppNotLocked
 
-  ; Clean previous packaged resources on upgrade only after verifying sentinel files
-  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-  ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
-    RMDir /r "$INSTDIR\resources"
+  ; 9-03: Stage new payload into a same-volume temporary directory first and validate sentinel
+  ; files before touching the existing installation, rolling back on rename failure.
+  RMDir /r "$INSTDIR\.gb-upgrade-stage"
+  RMDir /r "$INSTDIR\.gb-upgrade-backup"
+
+  ClearErrors
+  CreateDirectory "$INSTDIR\.gb-upgrade-stage"
+  SetOutPath "$INSTDIR\.gb-upgrade-stage"
+  File /r "${STAGE_DIR}\*"
+  ${If} ${Errors}
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    Abort
   ${EndIf}
 
+  ${IfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\${APP_EXE}"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\core\dist\main.js"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\runtime\node.exe"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\gravitybox-win-helper.exe"
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    Abort
+  ${EndIf}
+
+  StrCpy $R1 "0"
+  StrCpy $R2 "0"
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+  ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+    CreateDirectory "$INSTDIR\.gb-upgrade-backup"
+    ClearErrors
+    Rename "$INSTDIR\resources" "$INSTDIR\.gb-upgrade-backup\resources"
+    ${If} ${Errors}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      Abort
+    ${EndIf}
+    StrCpy $R1 "1"
+
+    ClearErrors
+    Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+    ${If} ${Errors}
+      Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      Abort
+    ${EndIf}
+    StrCpy $R2 "1"
+  ${EndIf}
+
+  ClearErrors
+  Rename "$INSTDIR\.gb-upgrade-stage\resources" "$INSTDIR\resources"
+  ${If} ${Errors}
+    ${If} $R2 == "1"
+      Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+    ${EndIf}
+    ${If} $R1 == "1"
+      Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+    ${EndIf}
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    RMDir /r "$INSTDIR\.gb-upgrade-backup"
+    Abort
+  ${EndIf}
+
+  ClearErrors
+  Rename "$INSTDIR\.gb-upgrade-stage\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+  ${If} ${Errors}
+    RMDir /r "$INSTDIR\resources"
+    ${If} $R2 == "1"
+      Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+    ${EndIf}
+    ${If} $R1 == "1"
+      Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+    ${EndIf}
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    RMDir /r "$INSTDIR\.gb-upgrade-backup"
+    Abort
+  ${EndIf}
+
+  ; Move any remaining top-level files from stage (if any) and clean up temp dirs.
   SetOutPath "$INSTDIR"
-  File /r "${STAGE_DIR}\*"
+  RMDir /r "$INSTDIR\.gb-upgrade-stage"
+  RMDir /r "$INSTDIR\.gb-upgrade-backup"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 

@@ -1245,6 +1245,7 @@ final class DesignSegmentedControl: NSControl {
     private var segmentButtons: [SegmentButton] = []
     private let segmentStack = NSStackView()
     private var _selectedSegment: Int = 0
+    var allowsNoSelection: Bool = false
     private var slidePosition: CGFloat = 0
     private let slideMotion = DesignMotion()
     private let compact: Bool
@@ -1498,6 +1499,17 @@ final class DesignSegmentedControl: NSControl {
 
     private func setSelected(_ index: Int, animated: Bool) {
         guard !labels.isEmpty else { return }
+        if allowsNoSelection && index < 0 {
+            _selectedSegment = -1
+            slideMotion.cancel()
+            for btn in segmentButtons {
+                btn.isSelectedSegment = false
+                btn.setAccessibilityValue(0)
+            }
+            needsDisplay = true
+            return
+        }
+        let wasDeselected = _selectedSegment < 0
         let clamped = max(0, min(labels.count - 1, index))
         _selectedSegment = clamped
         for (idx, btn) in segmentButtons.enumerated() {
@@ -1505,7 +1517,7 @@ final class DesignSegmentedControl: NSControl {
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
         }
         let targetPos = CGFloat(clamped)
-        if animated {
+        if animated && !wasDeselected {
             slideMotion.animate(in: self, from: slidePosition, to: targetPos, curve: .spring, threshold: 0.01) { [weak self] pos in
                 self?.slidePosition = pos
                 self?.needsDisplay = true
@@ -1578,6 +1590,7 @@ final class DesignSegmentedControl: NSControl {
         outerPath.lineWidth = 0.5
         outerPath.stroke()
 
+        if _selectedSegment < 0 { return }
         let thumbRect = interpolatedThumbRect().insetBy(dx: 0.5, dy: 0.5)
         guard thumbRect.width > 1 && thumbRect.height > 1 else { return }
         let thumbPath = NSBezierPath(roundedRect: thumbRect, xRadius: thumbRadius, yRadius: thumbRadius)

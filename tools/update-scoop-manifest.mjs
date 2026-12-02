@@ -19,6 +19,24 @@ function normalizeVersion(raw) {
   return cleaned;
 }
 
+function compareSemver(a, b) {
+  const pa = normalizeVersion(a).split('.').map(Number);
+  const pb = normalizeVersion(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+function extractScoopVersion(content) {
+  try {
+    const parsed = JSON.parse(String(content ?? ''));
+    return typeof parsed?.version === 'string' ? normalizeVersion(parsed.version) : null;
+  } catch {
+    return null;
+  }
+}
+
 function normalizeSha256(raw) {
   const cleaned = String(raw ?? '').trim().toLowerCase();
   if (!SHA256_RE.test(cleaned)) {
@@ -148,6 +166,7 @@ export async function updateScoopManifest({
   manifestPath = null,
   sidecarPath = null,
   allowVersionMismatch = false,
+  allowDowngrade = false,
   check = false,
 } = {}) {
   const inputs = await resolveScoopReleaseInputs({
@@ -179,6 +198,12 @@ export async function updateScoopManifest({
 
   await mkdir(dirname(resolvedOut), { recursive: true });
   const existing = existsSync(resolvedOut) ? await readFile(resolvedOut, 'utf8') : null;
+  if (existing !== null && !allowDowngrade) {
+    const existingVersion = extractScoopVersion(existing);
+    if (existingVersion && compareSemver(inputs.version, existingVersion) < 0) {
+      throw new Error(`拒绝将 Scoop manifest 从 v${existingVersion} 降级至 v${inputs.version}（如需强制回退请显式传入 --allow-downgrade）`);
+    }
+  }
   const changed = existing !== content;
   if (changed) {
     const tmpPath = `${resolvedOut}.tmp-${process.pid}-${Date.now()}`;
@@ -224,6 +249,7 @@ async function main() {
     templatePath: cliFlagValue(argv, '--template') ?? join(root, DEFAULT_SCOOP_TEMPLATE_REL),
     outPath: cliFlagValue(argv, '--out') ?? join(root, DEFAULT_SCOOP_OUTPUT_REL),
     allowVersionMismatch: argv.includes('--allow-version-mismatch'),
+    allowDowngrade: argv.includes('--allow-downgrade'),
     check: argv.includes('--check'),
   });
 

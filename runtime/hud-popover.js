@@ -235,6 +235,7 @@ export function applyPopoverGeometry(popoverEl, arrowEl, pos, options = {}) {
     !force &&
     prevCached &&
     prevCached.width === pos.width &&
+    popoverEl.style?.width === `${pos.width}px` &&
     prevCached.maxHeight === pos.maxHeight &&
     prevCached.direction === pos.direction &&
     Math.abs(prevCached.left - pos.left) <= 3 &&

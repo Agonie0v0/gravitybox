@@ -540,9 +540,9 @@ enum Design {
                 field.drawsBackground = false
                 field.focusRingType = .none
                 field.cell?.focusRingType = .none
-            }
-            if !field.constraints.contains(where: { $0.identifier == "design-input-height" }) {
-                let height = field.heightAnchor.constraint(greaterThanOrEqualToConstant: 28); height.identifier = "design-input-height"; height.isActive = true
+                if !field.constraints.contains(where: { $0.identifier == "design-input-height" }) {
+                    let height = field.heightAnchor.constraint(greaterThanOrEqualToConstant: 28); height.identifier = "design-input-height"; height.isActive = true
+                }
             }
 
         }

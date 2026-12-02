@@ -448,11 +448,19 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
                 diffDb.close();
             }
 
+            let candidateFeesDigest: string;
+            const candCheckDb = new DatabaseSync(candidate);
+            try {
+                candidateFeesDigest = feesDigest(candCheckDb);
+            } finally {
+                candCheckDb.close();
+            }
+
             if (revision(db) !== sourceRevision || feesDigest(db) !== sourceFeesDigest)
                 throw Error(bt('revalue.err.usage_changed'));
             const roundedBefore = Math.round(before * 1e8) / 1e8;
             const roundedAfter = Math.round(after * 1e8) / 1e8;
-            const receipt = { schema: 1, previewId: id, sourceRevision, sourceFeesDigest, rateDigest, priceDigest: digest(options.prices), backup, candidate, mode: options.mode ?? 'force_all', before: roundedBefore, after: roundedAfter, changedCount, unverifiableCount: unknown, samples: changes, requiresConfirmation: true };
+            const receipt = { schema: 1, previewId: id, sourceRevision, sourceFeesDigest, candidateFeesDigest, rateDigest, priceDigest: digest(options.prices), backup, candidate, mode: options.mode ?? 'force_all', before: roundedBefore, after: roundedAfter, changedCount, unverifiableCount: unknown, samples: changes, requiresConfirmation: true };
             writeFileSync(receiptFile, JSON.stringify(receipt, null, 2), { mode: 0o600, flag: 'wx' });
             return receipt;
         } catch (err) {
@@ -541,9 +549,14 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         db.exec(`ATTACH DATABASE '${selected.replace(/'/g, "''")}' AS reviewed`);
         try {
             db.exec("BEGIN IMMEDIATE; DELETE FROM rate_locks; INSERT INTO rate_locks SELECT * FROM reviewed.rate_locks; INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),0); DELETE FROM ledger_meta WHERE key='rates_reconciled_rev';");
+            const appliedFeesDigest = feesDigest(db);
+            const expectedReviewedDigest = applying ? receipt.candidateFeesDigest : receipt.sourceFeesDigest;
+            if (typeof expectedReviewedDigest === 'string' && expectedReviewedDigest.length > 0 && appliedFeesDigest !== expectedReviewedDigest) {
+                throw Error(bt('revalue.err.restore_path_invalid'));
+            }
             nextJournal = {
                 previewId, phase, sourceRevision: currentRev, sourceFeesDigest: receipt.sourceFeesDigest,
-                appliedFeesDigest: feesDigest(db),
+                appliedFeesDigest,
                 appliedRateDigest: applying ? prepareAppliedMirror() : appliedRateDigest ?? sourceRateDigest,
                 completedAt: new Date().toISOString(),
             };

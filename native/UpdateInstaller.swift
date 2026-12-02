@@ -284,10 +284,14 @@ enum UpdateInstaller {
                 else { try fm.moveItem(at: backup, to: target) }
                 exchanged = true
             }
+            let readyFile = receiptURL.deletingLastPathComponent().appendingPathComponent("ready")
+            try? fm.removeItem(at: readyFile)
+            let attemptToken = UUID().uuidString
+            receipt.token = attemptToken
             receipt.phase = "installed"; try receipt.save(to: receiptURL)
             try validate(target, receipt.expectedVersion, receipt.newAppHash)
-            try openApp(target, receiptURL, receipt.token)
-            guard awaitReady(receiptURL, receipt.token) else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backend_not_ready", fallback: "新版本后台未能就绪。")) }
+            try openApp(target, receiptURL, attemptToken)
+            guard awaitReady(receiptURL, attemptToken) else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backend_not_ready", fallback: "新版本后台未能就绪。")) }
             receipt.phase = "confirmed"; try receipt.save(to: receiptURL)
             // Keep the old app and receipt as a recovery point. Startup cleanup must not remove them.
         } catch {
@@ -307,6 +311,10 @@ enum UpdateInstaller {
                     receipt.phase = "recovery-required"; try? receipt.save(to: receiptURL)
                     throw UpdatePackageIntegrity.failure(L10n.t("update.error.rollback_blocked", ["dir": receiptURL.deletingLastPathComponent().path], fallback: "更新未完成，自动恢复受阻；旧版本及恢复记录已保留在 \(receiptURL.deletingLastPathComponent().path)。"))
                 }
+            } else if let oldHash = receipt.oldAppHash, currentHash(target) == oldHash {
+                // 8-02: 交换前校验失败或原子交换本身失败，但磁盘上的旧版应用仍完好无损时，
+                // 自动重新拉起旧版应用，避免用户点击「重启并安装」后应用静默退出消失。
+                try? openApp(target, nil, "")
             }
             throw error
         }

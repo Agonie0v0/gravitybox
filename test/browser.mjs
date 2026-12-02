@@ -86,8 +86,9 @@ async function openIsolatedPage(path = '/', viewport = {}) {
   return { target, cdp };
 }
 async function collectUntranslatedFull(cdp, executionContextId) {
-  await until(async () => (await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.state?.()?.pending ?? 0', executionContextId).catch(() => 0)) === 0, 8000, 'engine pending === 0');
-  return cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.collectUntranslated({ fullScan: true })', executionContextId);
+  const evalExpr = (expr) => executionContextId !== undefined ? cdp.evaluate(expr, executionContextId) : cdp.evaluate(expr);
+  await until(async () => (await evalExpr('globalThis.__GRAVITYBOX_ENGINE_V1__?.state?.()?.pending ?? 0').catch(() => 0)) === 0, 8000, 'engine pending === 0');
+  return evalExpr('globalThis.__GRAVITYBOX_ENGINE_V1__.collectUntranslated({ fullScan: true })');
 }
 // Keep browser-control transports scoped to one command, independent of page reloads and idle time.
 async function browserCommand(method, params) {

@@ -14,7 +14,7 @@ import {
 import { createModelQueryMatcher, formatLocalDate, isUnpricedZeroSentinel, type LedgerSnapshot } from './usage-aggregate.js';
 import { UsageLedger, type LedgerEvent } from './usage-ledger.js';
 import { extractThinkingEffort, normalizeThinkingEffort } from './model-identity.js';
-import { computeEventOutputTps, roundOutputTps } from './usage-speed.js';
+import { computeEventOutputTps, formatCustomRangeCacheKey, roundOutputTps } from './usage-speed.js';
 import {
   DEFAULT_API_PRICES,
   DEFAULT_PRICING_FEED_URLS,
@@ -336,7 +336,7 @@ export class UsageStatsManager {
 
   private getSummaryCacheKey(accountId?: string, environmentId?: string, customRange?: CustomDateRange): string {
     const base = `${accountId || 'all'}|env:${environmentId || 'all'}`;
-    return customRange ? `${base}|custom:${customRange.startDate}:${customRange.endDate}` : base;
+    return customRange ? `${base}|${formatCustomRangeCacheKey(customRange)}` : base;
   }
 
   private clearSummaryCache(): void {
@@ -2528,7 +2528,7 @@ export class UsageStatsManager {
     }
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
-    const customKey = customRange ? `${customRange.startDate}:${customRange.endDate}` : '';
+    const customKey = customRange ? formatCustomRangeCacheKey(customRange) : '';
     const cacheKey = this.getSummaryCacheKey(accKey, envKey, customRange);
     const nowMs = Date.now();
     const cachedByAcc = this.cachedSummariesByAccount.get(cacheKey);

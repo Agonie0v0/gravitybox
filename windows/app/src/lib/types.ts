@@ -29,6 +29,7 @@ export interface ReleaseUpdateCheckReply {
   currentVersion?: string;
   latestVersion?: string | null;
   hasUpdate?: boolean;
+  windowsAssetAvailable?: boolean;
   releaseUrl?: string | null;
   publishedAt?: string | null;
   changelog?: string | null;
@@ -399,20 +400,35 @@ export interface UsageSummaryReply {
   customRange?: {
     startDate: string;
     endDate: string;
+    startSec?: number;
+    endExclusiveSec?: number;
     dayCount: number;
     days?: number;
     isSingleDay: boolean;
+    isExactTimestamp?: boolean;
+    useHourly?: boolean;
+    cycleWindow?: '5h' | 'weekly';
+    cycleFamily?: string;
+    cycleResetTime?: string;
   };
   custom_range?: {
     startDate?: string;
     start_date?: string;
     endDate?: string;
     end_date?: string;
+    startSec?: number;
+    start_sec?: number;
+    endExclusiveSec?: number;
+    end_exclusive_sec?: number;
     dayCount?: number;
     day_count?: number;
     days?: number;
     isSingleDay?: boolean;
     is_single_day?: boolean;
+    isExactTimestamp?: boolean;
+    is_exact_timestamp?: boolean;
+    useHourly?: boolean;
+    use_hourly?: boolean;
   };
   dailyTrends?: DailyTrendRaw[];
   todayHourly?: HourlyPointRaw[];

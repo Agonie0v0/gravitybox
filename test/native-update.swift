@@ -59,8 +59,10 @@ import Cocoa
         check(try String(contentsOf:userData,encoding:.utf8) == "preserve all account/settings data","user state preserved")
 
         let moveFail = try fixture("swap-fails")
-        rejects("failed swap must fail") { try UpdateInstaller.run(receiptURL:moveFail.2,exchange:{_,_ in throw synthetic},validate:validate,openApp:{_,_,_ in},awaitReady:{_,_ in true},stopApp:{_ in}) }
+        var relaunchCountOnSwapFail = 0
+        rejects("failed swap must fail") { try UpdateInstaller.run(receiptURL:moveFail.2,exchange:{_,_ in throw synthetic},validate:validate,openApp:{_,r,_ in if r == nil { relaunchCountOnSwapFail += 1 }},awaitReady:{_,_ in true},stopApp:{_ in}) }
         check(try UpdatePackageIntegrity.appHash(moveFail.0) == moveFail.3,"swap error kept old app")
+        check(relaunchCountOnSwapFail == 1,"8-02: failed pre-exchange/swap with intact old app must relaunch old app")
 
         for mode in ["launch-fails","backend-not-ready"] {
             let f = try fixture(mode)
@@ -105,6 +107,33 @@ import Cocoa
         check(UpdateInstaller.isConfirmed(arguments:launchArguments,state:state,bundle:acknowledged.0),"only committed confirmation authorizes cleanup")
         try fm.removeItem(at: acknowledged.2.deletingLastPathComponent().appendingPathComponent("ready"))
         check(!UpdateInstaller.isConfirmed(arguments:launchArguments,state:state,bundle:acknowledged.0),"confirmation without matching health acknowledgement is insufficient")
+
+        // 8-01: Retrying an installed transaction with a stale ready file from a previous launch must rotate token and reject stale ready.
+        let staleRetry = try fixture("stale-ready-retry")
+        try UpdateInstaller.swap(staleRetry.0, staleRetry.1)
+        var staleRecord = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: staleRetry.2))
+        let previousToken = staleRecord.token
+        staleRecord.phase = "installed"
+        try staleRecord.save(to: staleRetry.2)
+        let staleReadyURL = staleRetry.2.deletingLastPathComponent().appendingPathComponent("ready")
+        try Data(previousToken.utf8).write(to: staleReadyURL, options: .atomic)
+        var launchedAttemptToken = ""
+        rejects("8-01: stale ready file from prior launch must not confirm retried install") {
+            try UpdateInstaller.run(
+                receiptURL: staleRetry.2,
+                validate: validate,
+                openApp: { _, receipt, token in
+                    if receipt != nil { launchedAttemptToken = token }
+                },
+                awaitReady: { url, token in UpdateInstaller.waitForReady(url, token: token, timeout: 0.25) },
+                stopApp: { _ in }
+            )
+        }
+        check(!launchedAttemptToken.isEmpty && launchedAttemptToken != previousToken, "8-01: retry must rotate attempt token")
+        let afterStaleRetry = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: staleRetry.2))
+        check(afterStaleRetry.phase == "rolled-back", "8-01: unacknowledged retry must roll back instead of confirming")
+        check(try UpdatePackageIntegrity.appHash(staleRetry.0) == staleRetry.3, "8-01: rolled-back retry restores old app")
+
         check(fm.fileExists(atPath:file.path),"failed updates must retain the downloaded package")
         print("checksum, cache integrity, atomic swap, rollback, interrupted recovery, health acknowledgement and data preservation passed")
     }

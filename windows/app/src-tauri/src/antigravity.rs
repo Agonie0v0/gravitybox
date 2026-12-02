@@ -563,6 +563,7 @@ pub(crate) struct InspectedProxyProcess {
     pub https_proxy: Option<String>,
     pub http_proxy: Option<String>,
     pub all_proxy: Option<String>,
+    pub cli_proxy_server: Option<String>,
 }
 
 pub(crate) fn sanitize_no_proxy_list(raw_override: &str) -> String {
@@ -928,42 +929,177 @@ fn normalize_proxy_for_compare(raw: &str) -> String {
     redacted.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-fn proxy_matches_expected(actual: &str, expected_http: &str, expected_https: &str) -> bool {
-    let norm_actual = normalize_proxy_for_compare(actual);
-    if norm_actual.is_empty() {
-        return false;
-    }
-    let norm_https = normalize_proxy_for_compare(expected_https);
-    let norm_http = normalize_proxy_for_compare(expected_http);
-    (!norm_https.is_empty() && norm_actual == norm_https)
-        || (!norm_http.is_empty() && norm_actual == norm_http)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProcessProxyCheck {
+    Matched(String),
+    Mismatch(String),
+    Missing,
+    Unreadable,
 }
 
-fn effective_proxy_from_process(proc_info: &InspectedProxyProcess) -> Option<&str> {
-    proc_info
+fn parse_chromium_proxy_rule(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if !trimmed.contains('=') {
+        return (Some(trimmed.to_string()), Some(trimmed.to_string()));
+    }
+    let mut http_ep: Option<String> = None;
+    let mut https_ep: Option<String> = None;
+    for seg in trimmed.split(';') {
+        let part = seg.trim();
+        if let Some((scheme, val)) = part.split_once('=') {
+            let s = scheme.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if s == "http" {
+                http_ep = Some(v.to_string());
+            } else if s == "https" {
+                https_ep = Some(v.to_string());
+            }
+        }
+    }
+    (http_ep, https_ep)
+}
+
+fn evaluate_process_proxy(
+    proc_info: &InspectedProxyProcess,
+    expected_http: &str,
+    expected_https: &str,
+) -> ProcessProxyCheck {
+    if !proc_info.env_readable {
+        // Even if PEB env cannot be read, if an explicit --proxy-server CLI rule contradicts
+        // the expected endpoints we can surface mismatch; otherwise fail safe to Unreadable.
+        if let Some(cli_rule) = proc_info.cli_proxy_server.as_deref() {
+            let (cli_http, cli_https) = parse_chromium_proxy_rule(cli_rule);
+            let norm_exp_https = normalize_proxy_for_compare(expected_https);
+            let norm_exp_http = normalize_proxy_for_compare(expected_http);
+            if let Some(ch) = cli_https.as_deref() {
+                if !norm_exp_https.is_empty() && normalize_proxy_for_compare(ch) != norm_exp_https {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+            if let Some(ch) = cli_http.as_deref() {
+                if !norm_exp_http.is_empty() && normalize_proxy_for_compare(ch) != norm_exp_http {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+        }
+        return ProcessProxyCheck::Unreadable;
+    }
+
+    let norm_exp_https = normalize_proxy_for_compare(expected_https);
+    let norm_exp_http = normalize_proxy_for_compare(expected_http);
+    let split_protocols =
+        !norm_exp_http.is_empty() && !norm_exp_https.is_empty() && norm_exp_http != norm_exp_https;
+
+    let env_https = proc_info
         .https_proxy
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .or_else(|| {
             proc_info
-                .http_proxy
+                .all_proxy
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        })
+        });
+    let env_http = proc_info
+        .http_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .or_else(|| {
             proc_info
                 .all_proxy
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-        })
+        });
+
+    // Validate optional Chromium --proxy-server CLI rule on main process if present.
+    if let Some(cli_rule) = proc_info.cli_proxy_server.as_deref() {
+        let (cli_http, cli_https) = parse_chromium_proxy_rule(cli_rule);
+        if split_protocols {
+            if let Some(ch) = cli_https.as_deref() {
+                if normalize_proxy_for_compare(ch) != norm_exp_https {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+            if let Some(ch) = cli_http.as_deref() {
+                if normalize_proxy_for_compare(ch) != norm_exp_http {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+        } else {
+            let target_norm = if !norm_exp_https.is_empty() {
+                &norm_exp_https
+            } else {
+                &norm_exp_http
+            };
+            if let Some(ch) = cli_https.as_deref() {
+                if !target_norm.is_empty() && normalize_proxy_for_compare(ch) != *target_norm {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+            if let Some(ch) = cli_http.as_deref() {
+                if !target_norm.is_empty() && normalize_proxy_for_compare(ch) != *target_norm {
+                    return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(ch));
+                }
+            }
+        }
+    }
+
+    if env_https.is_none() && env_http.is_none() {
+        return ProcessProxyCheck::Missing;
+    }
+
+    if split_protocols {
+        if let Some(h) = env_https {
+            if normalize_proxy_for_compare(h) != norm_exp_https {
+                return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(h));
+            }
+        } else {
+            return ProcessProxyCheck::Missing;
+        }
+        if let Some(h) = env_http {
+            if normalize_proxy_for_compare(h) != norm_exp_http {
+                return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(h));
+            }
+        } else {
+            return ProcessProxyCheck::Missing;
+        }
+        return ProcessProxyCheck::Matched(redact_proxy_url_for_compare(env_https.unwrap()));
+    }
+
+    let target_norm = if !norm_exp_https.is_empty() {
+        &norm_exp_https
+    } else {
+        &norm_exp_http
+    };
+    if let Some(h) = env_https {
+        if normalize_proxy_for_compare(h) != *target_norm {
+            return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(h));
+        }
+    }
+    if let Some(h) = env_http {
+        if normalize_proxy_for_compare(h) != *target_norm {
+            return ProcessProxyCheck::Mismatch(redact_proxy_url_for_compare(h));
+        }
+    }
+    if let Some(observed) = env_https.or(env_http) {
+        return ProcessProxyCheck::Matched(redact_proxy_url_for_compare(observed));
+    }
+    ProcessProxyCheck::Missing
 }
 
 /// Classify running Antigravity proxy state from inspected main & `language_server` processes,
-/// matching macOS `SystemProxyResolver.classifyRunningProxyState` semantics while failing safe to
-/// `"unknown"` when target process environment blocks cannot be read.
+/// comparing HTTP/HTTPS protocols separately, incorporating Chromium `--proxy-server`, and
+/// failing safe to `"unknown"` whenever required process evidence cannot be read.
 pub(crate) fn classify_running_proxy_processes(
     expected_http: &str,
     expected_https: &str,
@@ -983,42 +1119,55 @@ pub(crate) fn classify_running_proxy_processes(
         .filter(|p| p.kind == "language_server")
         .collect();
 
-    let readable_mains: Vec<&InspectedProxyProcess> = main_procs
-        .iter()
-        .copied()
-        .filter(|p| p.env_readable)
-        .collect();
-    let app_proxy = readable_mains
-        .iter()
-        .find_map(|p| effective_proxy_from_process(p));
-    let app_matches = app_proxy
-        .map(|u| proxy_matches_expected(u, expected_http, expected_https))
-        .unwrap_or(false);
+    let mut main_mismatch: Option<String> = None;
+    let mut main_matched_url: Option<String> = None;
+    let mut main_missing = false;
+    let mut main_unreadable = false;
+
+    for mp in &main_procs {
+        match evaluate_process_proxy(mp, expected_http, expected_https) {
+            ProcessProxyCheck::Matched(url) => {
+                if main_matched_url.is_none() {
+                    main_matched_url = Some(url);
+                }
+            }
+            ProcessProxyCheck::Mismatch(url) => {
+                if main_mismatch.is_none() {
+                    main_mismatch = Some(url);
+                }
+            }
+            ProcessProxyCheck::Missing => main_missing = true,
+            ProcessProxyCheck::Unreadable => main_unreadable = true,
+        }
+    }
+
+    let app_matches =
+        !main_procs.is_empty() && main_mismatch.is_none() && !main_missing && !main_unreadable;
 
     if !ls_procs.is_empty() {
-        let mut readable_count = 0usize;
-        let mut first_mismatch: Option<String> = None;
-        let mut has_missing = false;
-        let mut has_unreadable = false;
+        let mut ls_mismatch: Option<String> = None;
+        let mut ls_matched_url: Option<String> = None;
+        let mut ls_missing = false;
+        let mut ls_unreadable = false;
 
         for ls in &ls_procs {
-            if !ls.env_readable {
-                has_unreadable = true;
-                continue;
-            }
-            readable_count += 1;
-            if let Some(actual) = effective_proxy_from_process(ls) {
-                if !proxy_matches_expected(actual, expected_http, expected_https)
-                    && first_mismatch.is_none()
-                {
-                    first_mismatch = Some(redact_proxy_url_for_compare(actual));
+            match evaluate_process_proxy(ls, expected_http, expected_https) {
+                ProcessProxyCheck::Matched(url) => {
+                    if ls_matched_url.is_none() {
+                        ls_matched_url = Some(url);
+                    }
                 }
-            } else {
-                has_missing = true;
+                ProcessProxyCheck::Mismatch(url) => {
+                    if ls_mismatch.is_none() {
+                        ls_mismatch = Some(url);
+                    }
+                }
+                ProcessProxyCheck::Missing => ls_missing = true,
+                ProcessProxyCheck::Unreadable => ls_unreadable = true,
             }
         }
 
-        if let Some(mismatch_url) = first_mismatch {
+        if let Some(mismatch_url) = ls_mismatch {
             return RunningProxyInspection {
                 running_state: if app_matches {
                     "overridden".to_string()
@@ -1028,50 +1177,37 @@ pub(crate) fn classify_running_proxy_processes(
                 actual_url: Some(mismatch_url),
             };
         }
-        if has_missing {
+        if let Some(mismatch_url) = main_mismatch {
+            return RunningProxyInspection {
+                running_state: "mismatch".to_string(),
+                actual_url: Some(mismatch_url),
+            };
+        }
+        if ls_missing || main_missing {
             return RunningProxyInspection {
                 running_state: "missing".to_string(),
                 actual_url: None,
             };
         }
-        if readable_count > 0 && !has_unreadable {
-            return RunningProxyInspection {
-                running_state: "matched".to_string(),
-                actual_url: Some(redact_proxy_url_for_compare(expected_https)),
-            };
-        }
-        if readable_count == 0 && !readable_mains.is_empty() {
-            // Fall through to main-process classification when LS env couldn't be read.
-        } else {
+        if ls_unreadable || main_unreadable {
             return RunningProxyInspection {
                 running_state: "unknown".to_string(),
                 actual_url: None,
             };
         }
-    }
-
-    if readable_mains.is_empty() {
+        if let Some(observed) = ls_matched_url.or(main_matched_url) {
+            return RunningProxyInspection {
+                running_state: "matched".to_string(),
+                actual_url: Some(observed),
+            };
+        }
         return RunningProxyInspection {
             running_state: "unknown".to_string(),
             actual_url: None,
         };
     }
 
-    let mut first_main_mismatch: Option<String> = None;
-    let mut main_missing = false;
-    for mp in &readable_mains {
-        if let Some(actual) = effective_proxy_from_process(mp) {
-            if !proxy_matches_expected(actual, expected_http, expected_https)
-                && first_main_mismatch.is_none()
-            {
-                first_main_mismatch = Some(redact_proxy_url_for_compare(actual));
-            }
-        } else {
-            main_missing = true;
-        }
-    }
-
-    if let Some(mismatch_url) = first_main_mismatch {
+    if let Some(mismatch_url) = main_mismatch {
         return RunningProxyInspection {
             running_state: "mismatch".to_string(),
             actual_url: Some(mismatch_url),
@@ -1083,10 +1219,16 @@ pub(crate) fn classify_running_proxy_processes(
             actual_url: None,
         };
     }
+    if main_unreadable || main_procs.is_empty() {
+        return RunningProxyInspection {
+            running_state: "unknown".to_string(),
+            actual_url: None,
+        };
+    }
 
     RunningProxyInspection {
         running_state: "matched".to_string(),
-        actual_url: Some(redact_proxy_url_for_compare(expected_https)),
+        actual_url: main_matched_url,
     }
 }
 
@@ -1129,6 +1271,7 @@ pub fn inspect_running_antigravity_proxy(
                                 https_proxy: read_opt("httpsProxy"),
                                 http_proxy: read_opt("httpProxy"),
                                 all_proxy: read_opt("allProxy"),
+                                cli_proxy_server: read_opt("cliProxyServer"),
                             })
                         })
                         .collect()
@@ -1585,6 +1728,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:7890/".to_string()),
                     http_proxy: Some("http://127.0.0.1:7890".to_string()),
                     all_proxy: None,
+                    cli_proxy_server: Some("http://127.0.0.1:7890".to_string()),
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1592,6 +1736,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:7890".to_string()),
                     http_proxy: None,
                     all_proxy: None,
+                    cli_proxy_server: None,
                 },
             ],
         );
@@ -1608,6 +1753,7 @@ mod tests {
                 https_proxy: None,
                 http_proxy: None,
                 all_proxy: None,
+                cli_proxy_server: None,
             }],
         );
         assert_eq!(missing.running_state, "missing");
@@ -1623,6 +1769,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:10809".to_string()),
                     http_proxy: None,
                     all_proxy: None,
+                    cli_proxy_server: None,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1630,6 +1777,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:10809".to_string()),
                     http_proxy: None,
                     all_proxy: None,
+                    cli_proxy_server: None,
                 },
             ],
         );
@@ -1647,6 +1795,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:7890".to_string()),
                     http_proxy: None,
                     all_proxy: None,
+                    cli_proxy_server: None,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1654,6 +1803,7 @@ mod tests {
                     https_proxy: Some("http://127.0.0.1:9999".to_string()),
                     http_proxy: None,
                     all_proxy: None,
+                    cli_proxy_server: None,
                 },
             ],
         );
@@ -1670,8 +1820,91 @@ mod tests {
                 https_proxy: None,
                 http_proxy: None,
                 all_proxy: None,
+                cli_proxy_server: None,
             }],
         );
         assert_eq!(unknown.running_state, "unknown");
+
+        // 7. 9-02 & 1-02: Split HTTP/HTTPS endpoints must match separately (swapped or partial mismatch rejected)
+        let split_mismatch = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7891",
+            &[InspectedProxyProcess {
+                kind: "main".to_string(),
+                env_readable: true,
+                https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                http_proxy: Some("http://127.0.0.1:7890".to_string()),
+                all_proxy: None,
+                cli_proxy_server: None,
+            }],
+        );
+        assert_eq!(split_mismatch.running_state, "mismatch");
+
+        // 8. 9-02: Unreadable language_server must return unknown even when main matches
+        let ls_unreadable = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[
+                InspectedProxyProcess {
+                    kind: "main".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    http_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    all_proxy: None,
+                    cli_proxy_server: None,
+                },
+                InspectedProxyProcess {
+                    kind: "language_server".to_string(),
+                    env_readable: false,
+                    https_proxy: None,
+                    http_proxy: None,
+                    all_proxy: None,
+                    cli_proxy_server: None,
+                },
+            ],
+        );
+        assert_eq!(ls_unreadable.running_state, "unknown");
+
+        // 9. 9-02: Main mismatch must not be masked by matching language_server
+        let main_mismatch_ls_match = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[
+                InspectedProxyProcess {
+                    kind: "main".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:9999".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                    cli_proxy_server: None,
+                },
+                InspectedProxyProcess {
+                    kind: "language_server".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                    cli_proxy_server: None,
+                },
+            ],
+        );
+        assert_eq!(main_mismatch_ls_match.running_state, "mismatch");
+        assert_eq!(main_mismatch_ls_match.actual_url.as_deref(), Some("http://127.0.0.1:9999"));
+
+        // 10. 9-02: Chromium --proxy-server mismatch detected even when env matches
+        let cli_mismatch = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[InspectedProxyProcess {
+                kind: "main".to_string(),
+                env_readable: true,
+                https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                http_proxy: Some("http://127.0.0.1:7890".to_string()),
+                all_proxy: None,
+                cli_proxy_server: Some("http://127.0.0.1:8888".to_string()),
+            }],
+        );
+        assert_eq!(cli_mismatch.running_state, "mismatch");
+        assert_eq!(cli_mismatch.actual_url.as_deref(), Some("http://127.0.0.1:8888"));
     }
 }

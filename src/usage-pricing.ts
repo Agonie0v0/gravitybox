@@ -287,13 +287,35 @@ interface FetchedFeedResult {
   etag: string | null;
 }
 
+function isOfficialPricingFeedUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname;
+    if (host === 'raw.githubusercontent.com') {
+      return pathname.startsWith('/Enzoo404/gravitybox/');
+    }
+    if (host === 'cdn.jsdelivr.net') {
+      return pathname.startsWith('/gh/Enzoo404/gravitybox@');
+    }
+    if (host === 'api.github.com') {
+      return pathname.startsWith('/repos/Enzoo404/gravitybox/');
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchBoundedPricingFeed(
   initialUrl: string,
   signal: AbortSignal,
-  options?: { etag?: string | null; force?: boolean }
+  options?: { etag?: string | null; force?: boolean; restrictToOfficialRedirect?: boolean }
 ): Promise<FetchedFeedResult> {
   let currentUrl = assertAllowedPricingFeedUrl(initialUrl);
   const initialIsHttps = new URL(currentUrl).protocol === 'https:';
+  const restrictOfficial = options?.restrictToOfficialRedirect ?? isOfficialPricingFeedUrl(currentUrl);
   let res: Response | null = null;
   for (let hop = 0; hop <= MAX_PRICING_FEED_REDIRECTS; hop += 1) {
     const parsedCurrent = new URL(currentUrl);
@@ -326,6 +348,9 @@ async function fetchBoundedPricingFeed(
       if (initialIsHttps && parsedNext.protocol !== 'https:') {
         throw new Error(bt('pricing.err.https_trusted_only'));
       }
+      if (restrictOfficial && !isOfficialPricingFeedUrl(nextUrl)) {
+        throw new Error(bt('pricing.err.https_trusted_only'));
+      }
       currentUrl = nextUrl;
       continue;
     }
@@ -338,6 +363,9 @@ async function fetchBoundedPricingFeed(
   if (res.url) {
     const verifiedFinal = assertAllowedPricingFeedUrl(res.url);
     if (initialIsHttps && new URL(verifiedFinal).protocol !== 'https:') {
+      throw new Error(bt('pricing.err.https_trusted_only'));
+    }
+    if (restrictOfficial && !isOfficialPricingFeedUrl(verifiedFinal)) {
       throw new Error(bt('pricing.err.https_trusted_only'));
     }
   }
@@ -506,8 +534,15 @@ export async function executeRemotePricingSync(options: {
       const prices = data && typeof data === 'object' && data.prices ? data.prices : data;
       const validated = validateRawPrices(prices);
       const remoteMeta = sanitizeRemoteModelMetadata(data);
-      const feedVersion = (data && typeof data === 'object' && typeof data.version === 'string') ? data.version.trim() : 'unknown';
+      const feedVersion = (data && typeof data === 'object' && typeof data.version === 'string') ? data.version.trim() : '';
       const feedUpdatedAt = (data && typeof data === 'object' && typeof data.updatedAt === 'string') ? data.updatedAt.trim() : '';
+      const hasDatedVersion = compareDatedFeedVersion(feedVersion, PRICING_METADATA.version) !== null;
+      const syncedHasDatedVersion = Boolean(
+        state.lastSyncedVersion && compareDatedFeedVersion(state.lastSyncedVersion, PRICING_METADATA.version) !== null
+      );
+      if (!hasDatedVersion && (isOfficialPricingFeedUrl(targetUrl) || syncedHasDatedVersion)) {
+        throw new Error(bt('pricing.err.table_invalid'));
+      }
       const cmpToSynced = compareFeedFreshness(
         { version: feedVersion, updatedAt: feedUpdatedAt },
         { version: state.lastSyncedVersion, updatedAt: state.lastSyncedUpdatedAt }
@@ -519,7 +554,7 @@ export async function executeRemotePricingSync(options: {
         { version: feedVersion, updatedAt: feedUpdatedAt },
         { version: PRICING_METADATA.version, updatedAt: PRICING_METADATA.updatedAt }
       );
-      const isOlderDatedFeed = cmpToBuiltin !== null && cmpToBuiltin < 0;
+      const isOlderDatedFeed = (cmpToBuiltin !== null && cmpToBuiltin < 0) || !hasDatedVersion;
       const shaUnchanged = Boolean(
         cacheValid &&
         state.lastSyncedSha256 &&

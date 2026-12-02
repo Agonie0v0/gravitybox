@@ -6,13 +6,17 @@ struct UsageQueryIdentity: Equatable {
     let accountId: String
     let customStartDate: String
     let customEndDate: String
+    let customStartSec: Int?
+    let customEndExclusiveSec: Int?
 
     init(
         period: String,
         environmentId: String = "all",
         accountId: String = "all",
         customStartDate: String = "",
-        customEndDate: String = ""
+        customEndDate: String = "",
+        customStartSec: Int? = nil,
+        customEndExclusiveSec: Int? = nil
     ) {
         self.period = period
         let trimmedEnv = environmentId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -21,18 +25,32 @@ struct UsageQueryIdentity: Equatable {
         self.accountId = trimmedAcc.isEmpty ? "all" : trimmedAcc
         self.customStartDate = period == "custom" ? customStartDate.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         self.customEndDate = period == "custom" ? customEndDate.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        if period == "custom", let s = customStartSec, let e = customEndExclusiveSec, e > s {
+            self.customStartSec = s
+            self.customEndExclusiveSec = e
+        } else {
+            self.customStartSec = nil
+            self.customEndExclusiveSec = nil
+        }
     }
 
     func matches(_ report: [String: Any]) -> Bool {
         guard report["period"] as? String == period else { return false }
         if period == "custom",
            let range = (report["customRange"] as? [String: Any]) ?? (report["custom_range"] as? [String: Any]) {
-            let rStart = ((range["startDate"] as? String) ?? (range["start_date"] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let rEnd = ((range["endDate"] as? String) ?? (range["end_date"] as? String) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !rStart.isEmpty && rStart != customStartDate { return false }
-            if !rEnd.isEmpty && rEnd != customEndDate { return false }
+            if let expectedS = customStartSec, let expectedE = customEndExclusiveSec {
+                let rStartSec = (range["startSec"] as? NSNumber)?.intValue ?? (range["start_sec"] as? NSNumber)?.intValue
+                let rEndSec = (range["endExclusiveSec"] as? NSNumber)?.intValue ?? (range["end_exclusive_sec"] as? NSNumber)?.intValue
+                if let rStartSec, rStartSec != expectedS { return false }
+                if let rEndSec, rEndSec != expectedE { return false }
+            } else {
+                let rStart = ((range["startDate"] as? String) ?? (range["start_date"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let rEnd = ((range["endDate"] as? String) ?? (range["end_date"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rStart.isEmpty && rStart != customStartDate { return false }
+                if !rEnd.isEmpty && rEnd != customEndDate { return false }
+            }
         }
         let summary = report["summary"] as? [String: Any]
         let rawEnv = (report["selectedEnvironmentId"] as? String)
@@ -304,6 +322,13 @@ enum UsageFilterSupport {
             cell.visualStyle = .headerPill
             cell.customHeight = 26
         }
+        if let existingH = popup.constraints.first(where: { $0.identifier == "design-control-height" }) {
+            existingH.constant = 26
+        } else {
+            let h = popup.heightAnchor.constraint(equalToConstant: 26)
+            h.identifier = "design-control-height"
+            h.isActive = true
+        }
         var items: [(id: String, title: String)] = [("all", allTitle)]
         var seen = Set<String>(["all", "unattributed"])
         let source = accounts.isEmpty ? cachedAccounts : accounts
@@ -455,7 +480,7 @@ enum UsageFilterSupport {
     }
 }
 
-final class UsagePage: NSObject {
+final class UsagePage: NSObject, NSPopoverDelegate {
     unowned let app: Assistant
     let view: NSView
 
@@ -464,8 +489,7 @@ final class UsagePage: NSObject {
             L10n.t("usage.period.today"),
             L10n.t("usage.period.7d"),
             L10n.t("usage.period.30d"),
-            L10n.t("usage.period.all"),
-            L10n.t("usage.period.custom")
+            L10n.t("usage.period.all")
         ],
         trackingMode: .selectOne,
         target: nil,
@@ -474,22 +498,14 @@ final class UsagePage: NSObject {
         segmentHorizontalPadding: 12,
         minSegmentWidth: 42
     )
+    let customRangeButton = UsageCustomTriggerButton()
+    private(set) var customRangePopover: NSPopover?
+    private(set) var customRangePopoverController: UsageCustomRangePopoverController?
     private var remoteSessionsObserver: NSObjectProtocol?
     let environmentPill = EnvironmentContextPill(style: .headerPill, compact: false, minWidth: 68, maxWidth: 180, height: 26)
     let shareNoteLabel = text("", size: 11.5, color: .secondaryLabelColor)
     let accountPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
     let contextBarRow: NSStackView
-    let customDateRow = DesignCardBox()
-    let startDateLabel = text(L10n.t("usage.custom.start_date"), size: 11.5, weight: .medium, color: Design.secondary)
-    let startDatePicker = DesignDatePicker()
-    let customRangeArrowView = symbol("arrow.right", size: 10, color: Design.secondary.withAlphaComponent(0.65))
-    let endDateLabel = text(L10n.t("usage.custom.end_date"), size: 11.5, weight: .medium, color: Design.secondary)
-    let endDatePicker = DesignDatePicker()
-    let customDateSummaryBadge = pillBadge("", color: Design.blue)
-    let customDateErrorLabel = text("", size: 11, color: accessibleWarningColor(), wrap: false)
-    let presetThisMonthButton = DesignButton(title: L10n.t("usage.custom.preset.this_month"), target: nil, action: #selector(applyCustomDatePreset(_:)))
-    let presetLastMonthButton = DesignButton(title: L10n.t("usage.custom.preset.last_month"), target: nil, action: #selector(applyCustomDatePreset(_:)))
-    let presetLast90dButton = DesignButton(title: L10n.t("usage.custom.preset.last_90d"), target: nil, action: #selector(applyCustomDatePreset(_:)))
     let historicalEnvNoticeBox = DesignCardBox()
     let historicalEnvNoticeLabel = text("", size: 11.5, color: .secondaryLabelColor, wrap: true)
     let historicalEnvBadge = pillBadge(L10n.t("usage.env.historical_badge", fallback: "历史已归档"), color: Design.blue)
@@ -516,6 +532,7 @@ final class UsagePage: NSObject {
 
     // 中部可视化图表
     let trendTitleLabel = text(L10n.t("usage.trend_title.today"), size: 13.5, weight: .semibold)
+    let trendRangeSubtitleLabel = text("", size: 11, color: Design.secondary)
     let trendHoverDetailLabel = text("", size: 11, color: Design.secondary)
     let trendChart = UsageTrendChartView()
     let donutChart = ModelDonutChartView()
@@ -547,8 +564,22 @@ final class UsagePage: NSObject {
     private var pendingFilterFetchWorkItem: DispatchWorkItem?
     var selectedEnvironmentId: String = "all"
     var selectedAccountId: String = "all"
+    var selectedPeriodIndex: Int {
+        get {
+            let seg = periodSegment.selectedSegment
+            return seg >= 0 ? min(3, seg) : 4
+        }
+        set {
+            let clamped = max(0, min(periods.count - 1, newValue))
+            periodSegment.selectedSegment = clamped < 4 ? clamped : -1
+        }
+    }
     private(set) var customStartDate: String
     private(set) var customEndDate: String
+    private(set) var activeQuotaCycle: UsageQuotaCycleOption?
+    var customStartSec: Int? { activeQuotaCycle?.startSec }
+    var customEndExclusiveSec: Int? { activeQuotaCycle?.endExclusiveSec }
+    var currentPeriod: String { periods[max(0, min(periods.count - 1, selectedPeriodIndex))] }
     private var availableEnvironments: [[String: Any]] = []
     private var availableAccounts: [[String: Any]] = []
     // E02: 与总览页一致的 15s 节流指纹，避免每次 3s tick 都重拉 usage_summary 并重建图表。
@@ -660,7 +691,8 @@ final class UsagePage: NSObject {
         if app.usageSelectedPeriod != initialPeriodSeg {
             app.usageSelectedPeriod = initialPeriodSeg
         }
-        periodSegment.selectedSegment = initialPeriodSeg
+        periodSegment.allowsNoSelection = true
+        periodSegment.selectedSegment = initialPeriodSeg < 4 ? initialPeriodSeg : -1
         periodSegment.controlSize = .regular
         periodSegment.setAccessibilityLabel(L10n.t("usage.period_a11y"))
         periodSegment.setContentHuggingPriority(.required, for: .horizontal)
@@ -668,89 +700,10 @@ final class UsagePage: NSObject {
         periodSegment.translatesAutoresizingMaskIntoConstraints = false
         periodSegment.heightAnchor.constraint(equalToConstant: 28).isActive = true
 
-        startDateLabel.setContentHuggingPriority(.required, for: .horizontal)
-        startDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        endDateLabel.setContentHuggingPriority(.required, for: .horizontal)
-        endDateLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        customRangeArrowView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
-        customRangeArrowView.setContentHuggingPriority(.required, for: .horizontal)
-        customRangeArrowView.setContentCompressionResistancePriority(.required, for: .horizontal)
-        customDateSummaryBadge.label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        customDateSummaryBadge.setContentHuggingPriority(.required, for: .horizontal)
-        customDateSummaryBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for picker in [startDatePicker, endDatePicker] {
-            picker.locale = Locale(identifier: "en_US_POSIX")
-            picker.calendar = Calendar(identifier: .gregorian)
-            picker.timeZone = .current
-        }
-        startDatePicker.pickerRole = .rangeStart
-        endDatePicker.pickerRole = .rangeEnd
-        startDatePicker.identifier = NSUserInterfaceItemIdentifier("usage-custom-start-picker")
-        endDatePicker.identifier = NSUserInterfaceItemIdentifier("usage-custom-end-picker")
-        startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
-        endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
-        startDatePicker.setAccessibilityLabel(L10n.t("usage.custom.start_date"))
-        endDatePicker.setAccessibilityLabel(L10n.t("usage.custom.end_date"))
-        customDateErrorLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        customDateErrorLabel.textColor = accessibleWarningColor()
-        customDateErrorLabel.lineBreakMode = .byTruncatingTail
-        customDateErrorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        customDateErrorLabel.isHidden = true
-
-        let presetButtons: [(DesignButton, Int, String)] = [
-            (presetThisMonthButton, 0, "usage-preset-this-month"),
-            (presetLastMonthButton, 1, "usage-preset-last-month"),
-            (presetLast90dButton, 2, "usage-preset-last-90d")
-        ]
-        for (btn, tag, id) in presetButtons {
-            btn.tag = tag
-            btn.identifier = NSUserInterfaceItemIdentifier(id)
-            btn.bezelStyle = .rounded
-            btn.isBordered = false
-            btn.isQuietAccessory = true
-            btn.controlSize = .small
-            btn.font = .systemFont(ofSize: 11, weight: .medium)
-            btn.contentTintColor = Design.secondary
-            btn.toolTip = nil
-            btn.setContentHuggingPriority(.required, for: .horizontal)
-            btn.setContentCompressionResistancePriority(.required, for: .horizontal)
-        }
-        let presetRow = horizontal([presetThisMonthButton, presetLastMonthButton, presetLast90dButton, flexibleSpace()], spacing: 4)
-        presetRow.alignment = .centerY
-        presetRow.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        presetRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let customDatePrimaryRow = horizontal(
-            [startDateLabel, startDatePicker, customRangeArrowView, endDateLabel, endDatePicker, customDateSummaryBadge, customDateErrorLabel, flexibleSpace()],
-            spacing: 7
-        )
-        customDatePrimaryRow.setCustomSpacing(10, after: startDatePicker)
-        customDatePrimaryRow.setCustomSpacing(10, after: customRangeArrowView)
-        customDatePrimaryRow.setCustomSpacing(10, after: endDatePicker)
-        customDatePrimaryRow.alignment = .centerY
-        customDatePrimaryRow.detachesHiddenViews = true
-
-        let customDateInner = vertical([customDatePrimaryRow, presetRow], spacing: 6)
-        customDateInner.alignment = .leading
-        customDateInner.detachesHiddenViews = true
-        fillWidth(customDatePrimaryRow, in: customDateInner)
-        fillWidth(presetRow, in: customDateInner)
-        customDateRow.boxType = .custom
-        customDateRow.cornerRadius = 10
-        customDateRow.borderWidth = 0.5
-        customDateRow.borderColor = Design.border
-        customDateRow.fillColor = Design.subcard
-        customDateRow.enablesHoverHighlight = false
-        customDateRow.identifier = NSUserInterfaceItemIdentifier("usage-custom-date-row")
-        customDateRow.addSubview(customDateInner)
-        customDateInner.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            customDateInner.leadingAnchor.constraint(equalTo: customDateRow.leadingAnchor, constant: 12),
-            customDateInner.trailingAnchor.constraint(equalTo: customDateRow.trailingAnchor, constant: -12),
-            customDateInner.topAnchor.constraint(equalTo: customDateRow.topAnchor, constant: 7),
-            customDateInner.bottomAnchor.constraint(equalTo: customDateRow.bottomAnchor, constant: -7)
-        ])
-        customDateRow.isHidden = (periods[initialPeriodSeg] != "custom")
+        customRangeButton.identifier = NSUserInterfaceItemIdentifier("usage-custom-range-trigger")
+        customRangeButton.title = L10n.t("usage.period.custom")
+        customRangeButton.isActiveState = (initialPeriodSeg == 4)
+        customRangeButton.setAccessibilityLabel(L10n.t("usage.period.custom"))
 
         environmentPill.setAccessibilityLabel(L10n.t("usage.env.a11y", fallback: "按环境筛选用量"))
 
@@ -776,7 +729,7 @@ final class UsagePage: NSObject {
         effortModeSegment.setContentHuggingPriority(.required, for: .horizontal)
         effortModeSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
         effortModeSegment.translatesAutoresizingMaskIntoConstraints = false
-        effortModeSegment.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        effortModeSegment.heightAnchor.constraint(equalToConstant: 26).isActive = true
         effortModeSegment.isHidden = true
 
         contextBarRow = horizontal([environmentPill, shareNoteLabel, flexibleSpace(), accountPopup, effortModeSegment], spacing: 8)
@@ -822,7 +775,19 @@ final class UsagePage: NSObject {
         headerSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
         headerSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
 
-        let headerActions = horizontal([periodSegment, refreshButton, exportButton], spacing: 6)
+        let headerGroupSep = NSBox()
+        headerGroupSep.boxType = .custom
+        headerGroupSep.borderWidth = 0
+        headerGroupSep.fillColor = Design.dynamicAlpha(Design.primary, 0.12, 0.16)
+        headerGroupSep.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            headerGroupSep.widthAnchor.constraint(equalToConstant: 1),
+            headerGroupSep.heightAnchor.constraint(equalToConstant: 14)
+        ])
+
+        let headerActions = horizontal([periodSegment, customRangeButton, headerGroupSep, refreshButton, exportButton], spacing: 6)
+        headerActions.setCustomSpacing(4, after: headerGroupSep)
+        headerActions.setCustomSpacing(10, after: customRangeButton)
         headerActions.alignment = .centerY
         headerActions.setContentHuggingPriority(.required, for: .horizontal)
         headerActions.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -835,19 +800,27 @@ final class UsagePage: NSObject {
 
         let root = vertical([headerRow], spacing: Design.Spacing.standard)
         root.detachesHiddenViews = true
-        root.addArrangedSubview(customDateRow)
-        root.setCustomSpacing(8, after: customDateRow)
         root.addArrangedSubview(historicalEnvNoticeBox)
         totalTokensMetric.font = .monospacedDigitSystemFont(ofSize: 30, weight: .semibold)
+        trendRangeSubtitleLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        trendRangeSubtitleLabel.alignment = .right
+        trendRangeSubtitleLabel.maximumNumberOfLines = 1
+        trendRangeSubtitleLabel.lineBreakMode = .byTruncatingTail
+        trendRangeSubtitleLabel.isHidden = true
         trendHoverDetailLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         trendHoverDetailLabel.alignment = .right
         trendHoverDetailLabel.maximumNumberOfLines = 1
         trendHoverDetailLabel.lineBreakMode = .byTruncatingTail
         trendHoverDetailLabel.isHidden = true
-        let trendTitleStack = vertical([trendTitleLabel, trendHoverDetailLabel], spacing: 3)
+        let trendTitleStack = vertical([trendTitleLabel, trendRangeSubtitleLabel, trendHoverDetailLabel], spacing: 2.5)
         trendTitleStack.alignment = .trailing
         trendTitleStack.detachesHiddenViews = true
-        let trendHeader = horizontal([vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 4), flexibleSpace(), trendTitleStack])
+        trendTitleStack.setContentHuggingPriority(.required, for: .vertical)
+        trendTitleStack.setContentCompressionResistancePriority(.required, for: .vertical)
+        let trendLeftStack = vertical([text(L10n.t("usage.section.token_usage"), size: 11, color: Design.secondary), totalTokensMetric, tokensDetail], spacing: 4)
+        trendLeftStack.setContentHuggingPriority(.required, for: .vertical)
+        let trendHeader = horizontal([trendLeftStack, flexibleSpace(), trendTitleStack])
+        trendHeader.alignment = .top
 
         trendChart.setFixedHeight(86)
         let trend = vertical([trendHeader, trendChart], spacing: 8)
@@ -1030,23 +1003,17 @@ final class UsagePage: NSObject {
         self.speedSubcardBox = speedSubcard
 
         trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[initialPeriodSeg])
+        let titleClick = NSClickGestureRecognizer(target: self, action: #selector(trendTitleClicked))
+        trendTitleLabel.addGestureRecognizer(titleClick)
         trendChart.onHoverPoint = { [weak self] point in
             self?.syncTrendHoverDetail(point)
         }
-        syncCustomDateRangeError()
+        syncCustomDateControls()
         exportButton.target = self
+        customRangeButton.target = self
+        customRangeButton.action = #selector(toggleCustomRangePopover)
         accountPopup.target = self
         accountPopup.action = #selector(accountChanged(_:))
-        startDatePicker.target = self
-        startDatePicker.action = #selector(customDatePickerChanged(_:))
-        endDatePicker.target = self
-        endDatePicker.action = #selector(customDatePickerChanged(_:))
-        startDatePicker.onWillOpenPopover = { [weak self] in
-            self?.endDatePicker.dismissPopover()
-        }
-        endDatePicker.onWillOpenPopover = { [weak self] in
-            self?.startDatePicker.dismissPopover()
-        }
         effortModeSegment.target = self
         effortModeSegment.action = #selector(effortModeChanged(_:))
         environmentPill.onSelectScope = { [weak self] scope in
@@ -1251,8 +1218,12 @@ final class UsagePage: NSObject {
         let selectedScope = EnvironmentScope(rawEnvironmentId: selectedEnvironmentId)
         environmentPill.update(items: items, selectedScope: selectedScope)
 
+        let sshTokensInBreakdown = breakdown.map { intVal($0, "ssh_tokens", fallback: intVal($0, "sshTokens")) } ?? 0
+        let sshPctInBreakdown = breakdown.map { Int(round(doubleVal($0, "ssh_share_pct", fallback: doubleVal($0, "sshSharePct")))) } ?? 0
+        let hasPositiveSshShare = sshTokensInBreakdown > 0 || sshPctInBreakdown > 0
         if !environmentPill.isHidden,
            selectedScope == .all,
+           hasPositiveSshShare,
            let shareNote = UsageFilterSupport.environmentShareNote(breakdown: breakdown, selectedEnvironmentId: "all") {
             shareNoteLabel.stringValue = shareNote
             shareNoteLabel.isHidden = false
@@ -1338,7 +1309,7 @@ final class UsagePage: NSObject {
         let unitFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
         guard let tps, tps.isFinite, tps > 0 else {
             label.font = mainFont
-            label.textColor = Design.primary
+            label.textColor = .tertiaryLabelColor
             label.stringValue = "—"
             return
         }
@@ -1382,6 +1353,9 @@ final class UsagePage: NSObject {
     }
 
     private func isCustomDateRangeValid() -> Bool {
+        if activeQuotaCycle != nil, let s = customStartSec, let e = customEndExclusiveSec, e > s {
+            return true
+        }
         if case .valid = customDateRangeValidation() { return true }
         return false
     }
@@ -1389,31 +1363,6 @@ final class UsagePage: NSObject {
     private func customRangeDayCount() -> Int? {
         if case .valid(let days) = customDateRangeValidation() { return days }
         return nil
-    }
-
-    private func syncCustomDatePickersVisualState() {
-        let startD = Self.parseIsoDay(customStartDate)
-        let endD = Self.parseIsoDay(customEndDate)
-        let invalid = !isCustomDateRangeValid()
-        startDatePicker.pickerRole = .rangeStart
-        endDatePicker.pickerRole = .rangeEnd
-        startDatePicker.rangeStartDate = startD
-        startDatePicker.rangeEndDate = endD
-        endDatePicker.rangeStartDate = startD
-        endDatePicker.rangeEndDate = endD
-        startDatePicker.isInvalid = invalid
-        endDatePicker.isInvalid = invalid
-
-        if let days = customRangeDayCount() {
-            customDateSummaryBadge.title = days == 1
-                ? L10n.t("usage.custom.single_day")
-                : L10n.t("usage.custom.days_count", ["days": days])
-            customDateSummaryBadge.isHidden = false
-        } else {
-            customDateSummaryBadge.title = ""
-            customDateSummaryBadge.isHidden = true
-        }
-        syncCustomDatePresetHighlight()
     }
 
     enum CustomDatePreset: Int, CaseIterable {
@@ -1444,48 +1393,247 @@ final class UsagePage: NSObject {
         }
     }
 
-    private func syncCustomDatePresetHighlight() {
-        let pairs: [(DesignButton, CustomDatePreset)] = [
-            (presetThisMonthButton, .thisMonth),
-            (presetLastMonthButton, .lastMonth),
-            (presetLast90dButton, .last90Days)
-        ]
-        for (btn, preset) in pairs {
+    private func matchedCalendarPreset() -> CustomDatePreset? {
+        guard activeQuotaCycle == nil else { return nil }
+        for preset in CustomDatePreset.allCases {
             let range = Self.presetDateRange(preset)
-            let active = (customStartDate == range.start && customEndDate == range.end)
-            btn.contentTintColor = active ? Design.blue : Design.secondary
-            btn.font = .systemFont(ofSize: 11, weight: active ? .semibold : .medium)
-            btn.needsDisplay = true
+            if customStartDate == range.start && customEndDate == range.end {
+                return preset
+            }
+        }
+        return nil
+    }
+
+    private func presetShortTitle(_ preset: CustomDatePreset) -> String {
+        switch preset {
+        case .thisMonth: return L10n.t("usage.custom.preset.this_month")
+        case .lastMonth: return L10n.t("usage.custom.preset.last_month")
+        case .last90Days: return L10n.t("usage.custom.preset.last_90d")
         }
     }
 
-    @objc func applyCustomDatePreset(_ sender: NSButton) {
-        guard let preset = CustomDatePreset(rawValue: sender.tag) else { return }
-        let range = Self.presetDateRange(preset)
-        customStartDate = range.start
-        customEndDate = range.end
-        startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
-        endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
-        startDatePicker.dismissPopover()
-        endDatePicker.dismissPopover()
+    func resolveQuotaCycleCatalog(now: Date = Date()) -> [UsageQuotaCycleOption] {
+        var targetAccId: String? = selectedAccountId != "all" ? selectedAccountId : nil
+        var rawQuotaSource: [String: Any]? = nil
+
+        if selectedEnvironmentId != "all" && selectedEnvironmentId != "local" {
+            if let host = app.canonicalRemoteHosts().first(where: { $0.environmentId == selectedEnvironmentId }),
+               !host.rawSession.isEmpty {
+                let remoteContract = QuotaPresentation.contract(host.rawSession)
+                if !remoteContract.displayGroups.isEmpty || remoteContract.hasContract {
+                    rawQuotaSource = host.rawSession
+                    if targetAccId == nil {
+                        let email = host.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        if !email.isEmpty,
+                           let matched = app.cachedAccounts.first(where: {
+                               (($0["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == email
+                           }),
+                           let id = matched["id"] as? String, !id.isEmpty {
+                            targetAccId = id
+                        } else if !email.isEmpty {
+                            targetAccId = email
+                        }
+                    }
+                }
+            }
+        }
+
+        if rawQuotaSource == nil {
+            if let accId = targetAccId {
+                let lowered = accId.lowercased()
+                if let matched = app.cachedAccounts.first(where: {
+                    let id = (($0["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let email = (($0["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return id == accId || email == lowered
+                }) {
+                    rawQuotaSource = matched
+                } else if let active = app.resolvedMenuAccount() {
+                    let id = ((active["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let email = ((active["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if id == accId || email == lowered {
+                        rawQuotaSource = active
+                    }
+                }
+            } else {
+                if let active = app.resolvedMenuAccount() {
+                    rawQuotaSource = active
+                    let id = ((active["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let email = ((active["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    targetAccId = !id.isEmpty ? id : (!email.isEmpty ? email : nil)
+                } else if !app.activeAccountId.isEmpty,
+                          let matched = app.cachedAccounts.first(where: { ($0["id"] as? String) == app.activeAccountId }) {
+                    rawQuotaSource = matched
+                    targetAccId = app.activeAccountId
+                } else if let firstAcc = app.cachedAccounts.first {
+                    rawQuotaSource = firstAcc
+                    targetAccId = (firstAcc["id"] as? String) ?? (firstAcc["email"] as? String)
+                }
+            }
+        }
+
+        let contract = rawQuotaSource.map { QuotaPresentation.contract($0) }
+        return UsageQuotaCycleCatalog.buildOptions(contract: contract, targetAccountId: targetAccId, now: now)
+    }
+
+    func dismissCustomRangePopover() {
+        if let pop = customRangePopover, pop.isShown {
+            pop.performClose(nil)
+        }
+        customRangePopover = nil
+        customRangePopoverController = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if (notification.object as? NSPopover) === customRangePopover {
+            customRangePopover = nil
+            customRangePopoverController = nil
+        }
+    }
+
+    @objc func toggleCustomRangePopover() {
+        if let pop = customRangePopover, pop.isShown {
+            dismissCustomRangePopover()
+            return
+        }
+        openCustomRangePopover()
+    }
+
+    @objc func trendTitleClicked() {
+        guard currentPeriod == "custom" else { return }
+        openCustomRangePopover()
+    }
+
+    func openCustomRangePopover() {
+        dismissCustomRangePopover()
+        let options = resolveQuotaCycleCatalog()
+        let controller = UsageCustomRangePopoverController(
+            startDate: customStartDate,
+            endDate: customEndDate,
+            cycleOptions: options,
+            activeCycleId: currentPeriod == "custom" ? activeQuotaCycle?.id : nil,
+            activeCalendarPreset: currentPeriod == "custom" ? matchedCalendarPreset() : nil
+        )
+        controller.onSelectCycle = { [weak self] option in
+            self?.applyQuotaCycleOption(option)
+        }
+        controller.onSelectPreset = { [weak self] preset in
+            self?.applyCustomDatePreset(preset)
+        }
+        controller.onApplyDates = { [weak self] start, end in
+            self?.applyCustomDateRange(startDate: start, endDate: end)
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = Design.shouldAnimate(in: customRangeButton)
+        popover.delegate = self
+        popover.contentViewController = controller
+        customRangePopover = popover
+        customRangePopoverController = controller
+        popover.show(relativeTo: customRangeButton.bounds, of: customRangeButton, preferredEdge: .maxY)
+    }
+
+    func applyQuotaCycleOption(_ option: UsageQuotaCycleOption) {
+        guard option.isAvailable, let sSec = option.startSec, let eSec = option.endExclusiveSec, eSec > sSec else {
+            return
+        }
+        dismissCustomRangePopover()
+        if selectedAccountId == "all", let targetAcc = option.targetAccountId, !targetAcc.isEmpty {
+            selectedAccountId = targetAcc
+            app.usageSelectedAccount = targetAcc
+            _ = UsageFilterSupport.syncAccountPopup(
+                accountPopup,
+                accounts: availableAccounts,
+                cachedAccounts: app.cachedAccounts,
+                selectedId: selectedAccountId,
+                allTitle: L10n.t("usage.account.all"),
+                maxWidth: 210,
+                fitsSelectedTitleOnly: true
+            )
+            syncContextBarVisibility()
+        }
+        activeQuotaCycle = option
+        selectedPeriodIndex = 4
+        app.usageSelectedPeriod = 4
+        periodSegment.selectedSegment = -1
+        customStartDate = Self.isoDayString(from: Date(timeIntervalSince1970: TimeInterval(sSec)))
+        customEndDate = Self.isoDayString(from: Date(timeIntervalSince1970: TimeInterval(max(sSec, eSec - 1))))
         app.usageCustomStartDate = customStartDate
         app.usageCustomEndDate = customEndDate
-        syncCustomDateRangeError()
-        guard periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))] == "custom" else { return }
+        syncCustomDateControls()
         lastFallbackRefetchKey = ""
         renderedSnapshotKey = ""
         scheduleFilterFetch()
     }
 
-    private func syncCustomDateControls() {
-        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        let isCustom = periods[segIdx] == "custom"
-        customDateRow.isHidden = !isCustom
-        if !isCustom {
-            startDatePicker.dismissPopover()
-            endDatePicker.dismissPopover()
+    func applyCustomDatePreset(_ preset: CustomDatePreset) {
+        let range = Self.presetDateRange(preset)
+        applyCustomDateRange(startDate: range.start, endDate: range.end)
+    }
+
+    func applyCustomDateRange(startDate: String, endDate: String) {
+        dismissCustomRangePopover()
+        activeQuotaCycle = nil
+        customStartDate = startDate
+        customEndDate = endDate
+        app.usageCustomStartDate = customStartDate
+        app.usageCustomEndDate = customEndDate
+        selectedPeriodIndex = 4
+        app.usageSelectedPeriod = 4
+        periodSegment.selectedSegment = -1
+        syncCustomDateControls()
+        lastFallbackRefetchKey = ""
+        renderedSnapshotKey = ""
+        if !isCustomDateRangeValid() {
+            pendingFilterFetchWorkItem?.cancel()
+            pendingFilterFetchWorkItem = nil
+            pendingFilterFetchGeneration &+= 1
+            requestGeneration += 1
+            loading = false
+            refreshButton.setBusy(false, available: app.reachable)
+            syncExportButtonState(for: "custom", environmentId: selectedEnvironmentId, accountId: selectedAccountId)
+            return
         }
-        syncCustomDateRangeError()
+        scheduleFilterFetch()
+    }
+
+    private func syncCustomDateControls() {
+        let isCustom = (currentPeriod == "custom")
+        customRangeButton.isActiveState = isCustom
+        if isCustom {
+            if let cyc = activeQuotaCycle {
+                customRangeButton.title = cyc.buttonShortTitle
+                trendTitleLabel.stringValue = cyc.trendTitle
+                let parts = [cyc.rangeSummaryText, cyc.countdownText].filter { !$0.isEmpty }
+                trendRangeSubtitleLabel.stringValue = parts.joined(separator: " · ")
+                trendRangeSubtitleLabel.isHidden = trendRangeSubtitleLabel.stringValue.isEmpty
+            } else {
+                if let preset = matchedCalendarPreset() {
+                    customRangeButton.title = presetShortTitle(preset)
+                } else {
+                    customRangeButton.title = L10n.t("usage.period.custom")
+                }
+                trendTitleLabel.stringValue = Self.trendTitleForPeriod("custom")
+                if let days = customRangeDayCount() {
+                    let countStr = days == 1
+                        ? L10n.t("usage.custom.single_day")
+                        : L10n.t("usage.custom.days_count", ["days": days])
+                    trendRangeSubtitleLabel.stringValue = "\(customStartDate) → \(customEndDate) · \(countStr)"
+                    trendRangeSubtitleLabel.isHidden = false
+                } else {
+                    trendRangeSubtitleLabel.stringValue = ""
+                    trendRangeSubtitleLabel.isHidden = true
+                }
+            }
+            requestDetailsButton.isEnabled = isCustomDateRangeValid()
+        } else {
+            dismissCustomRangePopover()
+            customRangeButton.title = L10n.t("usage.period.custom")
+            trendTitleLabel.stringValue = Self.trendTitleForPeriod(currentPeriod)
+            trendRangeSubtitleLabel.stringValue = ""
+            trendRangeSubtitleLabel.isHidden = true
+            requestDetailsButton.isEnabled = true
+        }
     }
 
     private func syncTrendHoverDetail(_ point: UsageTrendChartView.Point?) {
@@ -1511,43 +1659,13 @@ final class UsagePage: NSObject {
         trendHoverDetailLabel.isHidden = false
     }
 
-    private func syncCustomDateRangeError() {
-        syncCustomDatePickersVisualState()
-        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        guard periods[segIdx] == "custom" else {
-            customDateErrorLabel.stringValue = ""
-            customDateErrorLabel.isHidden = true
-            requestDetailsButton.isEnabled = true
-            return
-        }
-        switch customDateRangeValidation() {
-        case .valid:
-            customDateErrorLabel.stringValue = ""
-            customDateErrorLabel.isHidden = true
-            requestDetailsButton.isEnabled = true
-        case .reversed:
-            customDateErrorLabel.stringValue = L10n.t("usage.custom.invalid_range")
-            customDateErrorLabel.isHidden = false
-            requestDetailsButton.isEnabled = false
-        case .tooLarge:
-            customDateErrorLabel.stringValue = L10n.t(
-                "usage.custom.range_too_large",
-                ["max": Self.maxCustomDateRangeDays],
-                fallback: L10n.shared.isEnglish
-                    ? "Custom date range cannot exceed \(Self.maxCustomDateRangeDays) days"
-                    : "自定义日期范围不能超过 \(Self.maxCustomDateRangeDays) 天"
-            )
-            customDateErrorLabel.isHidden = false
-            requestDetailsButton.isEnabled = false
-        }
-    }
-
     func applyExternalFilter(period: Int? = nil, environmentId: String? = nil) {
         if let period {
             let clamped = max(0, min(periods.count - 1, period))
-            periodSegment.selectedSegment = clamped
+            selectedPeriodIndex = clamped
+            periodSegment.selectedSegment = clamped < 4 ? clamped : -1
+            if clamped < 4 { activeQuotaCycle = nil }
             app.usageSelectedPeriod = clamped
-            trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[clamped])
             syncCustomDateControls()
         }
         if let environmentId {
@@ -1573,51 +1691,13 @@ final class UsagePage: NSObject {
     }
 
     @objc func periodChanged(_ sender: DesignSegmentedControl) {
-        let segIdx = max(0, min(periods.count - 1, sender.selectedSegment))
+        let segIdx = max(0, min(3, sender.selectedSegment))
+        selectedPeriodIndex = segIdx
+        activeQuotaCycle = nil
         app.usageSelectedPeriod = segIdx
-        trendTitleLabel.stringValue = Self.trendTitleForPeriod(periods[segIdx])
-        if periods[segIdx] == "custom", customStartDate.isEmpty || customEndDate.isEmpty {
-            let def = Self.defaultCustomDateRange()
-            customStartDate = def.start
-            customEndDate = def.end
-            startDatePicker.dateValue = Self.parseIsoDay(customStartDate) ?? Date()
-            endDatePicker.dateValue = Self.parseIsoDay(customEndDate) ?? Date()
-            app.usageCustomStartDate = customStartDate
-            app.usageCustomEndDate = customEndDate
-        }
         syncCustomDateControls()
         lastFallbackRefetchKey = ""
-        if periods[segIdx] == "custom" && !isCustomDateRangeValid() {
-            pendingFilterFetchGeneration &+= 1
-            requestGeneration += 1
-            loading = false
-            refreshButton.setBusy(false, available: app.reachable)
-            syncExportButtonState(for: periods[segIdx], environmentId: selectedEnvironmentId, accountId: selectedAccountId)
-            return
-        }
         scheduleFilterFetch()
-    }
-
-    @objc func customDatePickerChanged(_ sender: DesignDatePicker) {
-        customStartDate = Self.isoDayString(from: startDatePicker.dateValue)
-        customEndDate = Self.isoDayString(from: endDatePicker.dateValue)
-        app.usageCustomStartDate = customStartDate
-        app.usageCustomEndDate = customEndDate
-        syncCustomDateRangeError()
-        guard periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))] == "custom" else { return }
-        lastFallbackRefetchKey = ""
-        renderedSnapshotKey = ""
-        if !isCustomDateRangeValid() {
-            pendingFilterFetchWorkItem?.cancel()
-            pendingFilterFetchWorkItem = nil
-            pendingFilterFetchGeneration &+= 1
-            requestGeneration += 1
-            loading = false
-            refreshButton.setBusy(false, available: app.reachable)
-            syncExportButtonState(for: "custom", environmentId: selectedEnvironmentId, accountId: selectedAccountId)
-            return
-        }
-        scheduleFilterFetch(debounceMs: 150)
     }
 
     @objc func effortModeChanged(_ sender: DesignSegmentedControl) {
@@ -1629,8 +1709,7 @@ final class UsagePage: NSObject {
         let summary = latestReport["summary"] as? [String: Any] ?? [:]
         let total = intVal(summary, "totalTokens")
         let usd = doubleVal(summary, "estimatedUsd")
-        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        updateChartsAndBreakdown(summary: summary, value: latestReport, segIdx: segIdx, totalTokens: total, totalUsd: usd)
+        updateChartsAndBreakdown(summary: summary, value: latestReport, segIdx: selectedPeriodIndex, totalTokens: total, totalUsd: usd)
     }
 
     @objc func accountChanged(_ sender: NSPopUpButton) {
@@ -1648,6 +1727,25 @@ final class UsagePage: NSObject {
         guard normalized != selectedAccountId else { return }
         selectedAccountId = normalized
         app.usageSelectedAccount = normalized
+        if normalized == "all" && activeQuotaCycle != nil {
+            activeQuotaCycle = nil
+            syncCustomDateControls()
+        } else if activeQuotaCycle != nil {
+            // Re-resolve cycle window for the newly selected account; fall back to calendar range if unavailable.
+            let refreshedOptions = resolveQuotaCycleCatalog()
+            if let currentId = activeQuotaCycle?.id,
+               let matched = refreshedOptions.first(where: { $0.id == currentId && $0.isAvailable })
+                ?? refreshedOptions.first(where: { $0.window == activeQuotaCycle?.window && $0.isAvailable }) {
+                activeQuotaCycle = matched
+                if let s = matched.startSec, let e = matched.endExclusiveSec {
+                    customStartDate = Self.isoDayString(from: Date(timeIntervalSince1970: TimeInterval(s)))
+                    customEndDate = Self.isoDayString(from: Date(timeIntervalSince1970: TimeInterval(max(s, e - 1))))
+                }
+            } else {
+                activeQuotaCycle = nil
+            }
+            syncCustomDateControls()
+        }
         syncContextBarVisibility()
         lastFallbackRefetchKey = ""
         renderedSnapshotKey = ""
@@ -1685,9 +1783,17 @@ final class UsagePage: NSObject {
     }
 
     private func metricsKeyForCurrentPeriod() -> String {
-        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        let period = periods[segIdx]
-        let dateSuffix = period == "custom" ? "_\(customStartDate)_\(customEndDate)" : ""
+        let period = currentPeriod
+        let dateSuffix: String
+        if period == "custom" {
+            if let sSec = customStartSec, let eSec = customEndExclusiveSec {
+                dateSuffix = "_ts_\(sSec)_\(eSec)"
+            } else {
+                dateSuffix = "_\(customStartDate)_\(customEndDate)"
+            }
+        } else {
+            dateSuffix = ""
+        }
         return "\(period)\(dateSuffix)_\(selectedEnvironmentId)_\(selectedAccountId)_\(app.activeAccountId)_\(app.statusValue.activeAccountEmail)_\(app.statusValue.remoteSyncRevision)_\(app.reachable)"
     }
 
@@ -1712,7 +1818,9 @@ final class UsagePage: NSObject {
                 environmentId: envId,
                 accountId: accId,
                 customStartDate: customStartDate,
-                customEndDate: customEndDate
+                customEndDate: customEndDate,
+                customStartSec: customStartSec,
+                customEndExclusiveSec: customEndExclusiveSec
             ).matches(latestReport)
             && latestReport["snapshotId"] != nil
             && (summary["availability"] as? String) != "unavailable"
@@ -1724,13 +1832,15 @@ final class UsagePage: NSObject {
         pendingFilterFetchWorkItem = nil
         pendingFilterFetchGeneration &+= 1
         let requestKey = metricsKeyForCurrentPeriod()
-        let segIdx = max(0, min(periods.count - 1, periodSegment.selectedSegment))
-        let period = periods[segIdx]
+        let segIdx = selectedPeriodIndex
+        let period = currentPeriod
         let requestedEnv = selectedEnvironmentId
         let requestedAcc = selectedAccountId
         let reqStart = period == "custom" ? customStartDate : ""
         let reqEnd = period == "custom" ? customEndDate : ""
-        trendTitleLabel.stringValue = Self.trendTitleForPeriod(period)
+        let reqStartSec = period == "custom" ? customStartSec : nil
+        let reqEndSec = period == "custom" ? customEndExclusiveSec : nil
+        let reqCycle = period == "custom" ? activeQuotaCycle : nil
         syncCustomDateControls()
         if period == "custom" && !isCustomDateRangeValid() {
             loading = false
@@ -1738,14 +1848,25 @@ final class UsagePage: NSObject {
             syncExportButtonState(for: period, environmentId: requestedEnv, accountId: requestedAcc)
             return
         }
-        let periodToken = period == "custom" ? "\(period):\(reqStart)..\(reqEnd)" : period
+        let periodToken: String
+        if period == "custom" {
+            if let sSec = reqStartSec, let eSec = reqEndSec {
+                periodToken = "\(period):ts:\(sSec)..\(eSec)"
+            } else {
+                periodToken = "\(period):\(reqStart)..\(reqEnd)"
+            }
+        } else {
+            periodToken = period
+        }
         let cacheKey = (requestedEnv == "all" && requestedAcc == "all") ? periodToken : "\(periodToken)|env=\(requestedEnv)|acc=\(requestedAcc)"
         let identity = UsageQueryIdentity(
             period: period,
             environmentId: requestedEnv,
             accountId: requestedAcc,
             customStartDate: reqStart,
-            customEndDate: reqEnd
+            customEndDate: reqEnd,
+            customStartSec: reqStartSec,
+            customEndExclusiveSec: reqEndSec
         )
         if !force, let preloaded = app.cachedUsageReportsByPeriod[cacheKey], !identity.matches(latestReport), identity.matches(preloaded) {
             applyUsagePayload(preloaded, period: period, segIdx: segIdx, requestKey: requestKey, environmentId: requestedEnv, accountId: requestedAcc)
@@ -1765,6 +1886,11 @@ final class UsagePage: NSObject {
             accountId: requestedAcc,
             startDate: period == "custom" ? reqStart : nil,
             endDate: period == "custom" ? reqEnd : nil,
+            startSec: reqStartSec,
+            endExclusiveSec: reqEndSec,
+            cycleWindow: reqCycle?.window,
+            cycleFamily: reqCycle?.familyKey,
+            cycleResetTime: reqCycle?.resetTimeIso,
             force: force,
             allowCached: !force
         ) { [weak self, weak app = self.app] response in
@@ -1773,9 +1899,13 @@ final class UsagePage: NSObject {
             self.loading = false
             self.refreshButton.setBusy(false, available: self.app.reachable)
             self.lastFetchTime = Date()
-            let currentPeriod = self.periods[max(0, min(self.periods.count - 1, self.periodSegment.selectedSegment))]
-            if currentPeriod != period
-                || (period == "custom" && (reqStart != self.customStartDate || reqEnd != self.customEndDate))
+            let activePeriod = self.currentPeriod
+            let sameCustom = (period != "custom")
+                || (reqStartSec != nil
+                    ? (reqStartSec == self.customStartSec && reqEndSec == self.customEndExclusiveSec)
+                    : (self.customStartSec == nil && reqStart == self.customStartDate && reqEnd == self.customEndDate))
+            if activePeriod != period
+                || !sameCustom
                 || self.selectedEnvironmentId != requestedEnv
                 || self.selectedAccountId != requestedAcc {
                 self.fetch(force: force, interruptInFlight: true)
@@ -1865,14 +1995,15 @@ final class UsagePage: NSObject {
 
         let didFallback = (selectedEnvironmentId != prevEnv) || (selectedAccountId != prevAcc)
         guard didFallback else { return false }
-        let reportPeriod = (value["period"] as? String)
-            ?? periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
+        let reportPeriod = (value["period"] as? String) ?? currentPeriod
         return !UsageQueryIdentity(
             period: reportPeriod,
             environmentId: selectedEnvironmentId,
             accountId: selectedAccountId,
             customStartDate: customStartDate,
-            customEndDate: customEndDate
+            customEndDate: customEndDate,
+            customStartSec: customStartSec,
+            customEndExclusiveSec: customEndExclusiveSec
         ).matches(value)
     }
 
@@ -1945,7 +2076,9 @@ final class UsagePage: NSObject {
             environmentId: expectedEnv,
             accountId: expectedAcc,
             customStartDate: customStartDate,
-            customEndDate: customEndDate
+            customEndDate: customEndDate,
+            customStartSec: customStartSec,
+            customEndExclusiveSec: customEndExclusiveSec
         )
         guard identity.matches(value) else {
             self.statusSummary.stringValue = L10n.t("usage.error.period_mismatch")
@@ -1984,7 +2117,16 @@ final class UsagePage: NSObject {
             ?? Self.optionalPositiveDoubleVal(value, keys: ["avgOutputTps", "avg_output_tps", "medianOutputTps", "median_output_tps"])).map { String(format: "%.1f", $0) } ?? "nil"
         let speedCountKey = intVal(summary, "speedSampleCount", fallback: intVal(summary, "speed_sample_count", fallback: intVal(value, "speedSampleCount", fallback: intVal(value, "speed_sample_count"))))
         let speedOutKey = intVal(summary, "speedOutputTokens", fallback: intVal(summary, "speed_output_tokens", fallback: intVal(value, "speedOutputTokens", fallback: intVal(value, "speed_output_tokens"))))
-        let customRangeKey = period == "custom" ? ":\(customStartDate)..\(customEndDate)" : ""
+        let customRangeKey: String
+        if period == "custom" {
+            if let sSec = customStartSec, let eSec = customEndExclusiveSec {
+                customRangeKey = ":ts:\(sSec)..\(eSec)"
+            } else {
+                customRangeKey = ":\(customStartDate)..\(customEndDate)"
+            }
+        } else {
+            customRangeKey = ""
+        }
         let rawHasEffortFlag = (value["hasThinkingEffortVariants"] as? Bool) ?? (value["has_thinking_effort_variants"] as? Bool)
         let snapshotKey = "\(value["snapshotId"] ?? ""):\(period)\(customRangeKey):\(expectedEnv):\(expectedAcc):\(summary["availability"] ?? ""):\(summary["failedDatabasesCount"] ?? 0):\(summary["skippedLargeRecords"] ?? 0):\(summary["unknownTimeRecords"] ?? 0):\(total):\(rawTpsKey):\(speedCountKey):\(speedOutKey):\(rawHasEffortFlag ?? false):\(envFingerprint)"
         if !snapshotKey.hasPrefix(":") && snapshotKey == self.renderedSnapshotKey {
@@ -2210,16 +2352,26 @@ final class UsagePage: NSObject {
             let customRange = (value["customRange"] as? [String: Any]) ?? (value["custom_range"] as? [String: Any])
             let resolvedStart = ((customRange?["startDate"] as? String) ?? (customRange?["start_date"] as? String) ?? customStartDate)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            let isExactTimestamp = (customRange?["isExactTimestamp"] as? Bool)
+                ?? (customRange?["is_exact_timestamp"] as? Bool)
+                ?? (customStartSec != nil)
+            let useHourly = (customRange?["useHourly"] as? Bool)
+                ?? (customRange?["use_hourly"] as? Bool)
+                ?? false
             let isSingleDay = (customRange?["isSingleDay"] as? Bool)
                 ?? (customRange?["is_single_day"] as? Bool)
                 ?? (!customStartDate.isEmpty && customStartDate == customEndDate)
-            if isSingleDay {
+            if isExactTimestamp && useHourly {
+                let hourly = (value["todayHourly"] as? [[String: Any]]) ?? (summary["today_hourly"] as? [[String: Any]]) ?? []
+                trendChart.points = UsageTrendChartView.exactHourlyPoints(hourly)
+            } else if isSingleDay && !isExactTimestamp {
                 let hourly = (value["todayHourly"] as? [[String: Any]]) ?? (summary["today_hourly"] as? [[String: Any]]) ?? []
                 let isToday = resolvedStart == Self.isoDayString(from: Date())
                 trendChart.points = UsageTrendChartView.hourlyPoints(hourly, isToday: isToday, datePrefix: resolvedStart.isEmpty ? nil : resolvedStart)
             } else {
                 let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
-                trendChart.points = UsageTrendChartView.dailyPoints(daily)
+                let todayIso = isExactTimestamp ? Self.isoDayString(from: Date()) : nil
+                trendChart.points = UsageTrendChartView.dailyPoints(daily, markFutureAfter: todayIso)
             }
         } else {
             let daily = (value["dailyTrends"] as? [[String: Any]]) ?? (summary["daily_trends"] as? [[String: Any]]) ?? []
@@ -2418,18 +2570,24 @@ final class UsagePage: NSObject {
 
     @objc func showLog() {
         guard let window = app.window, window.activeSheetWindow == nil else { return }
-        let selectedPeriod = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
+        let selectedPeriod = currentPeriod
         if selectedPeriod == "custom" && !isCustomDateRangeValid() {
-            syncCustomDateRangeError()
+            syncCustomDateControls()
             return
         }
+        let customLabel: String? = (selectedPeriod == "custom")
+            ? (activeQuotaCycle.map { "\($0.buttonShortTitle) · \($0.rangeSummaryText)" })
+            : nil
         let controller = UsageLogController(
             app: app,
             period: selectedPeriod,
             environmentId: selectedEnvironmentId,
             accountId: selectedAccountId,
             customStartDate: selectedPeriod == "custom" ? customStartDate : nil,
-            customEndDate: selectedPeriod == "custom" ? customEndDate : nil
+            customEndDate: selectedPeriod == "custom" ? customEndDate : nil,
+            customStartSec: selectedPeriod == "custom" ? customStartSec : nil,
+            customEndExclusiveSec: selectedPeriod == "custom" ? customEndExclusiveSec : nil,
+            customRangeLabel: customLabel
         )
         logController = controller; controller.show(in: window) { [weak self] in self?.logController = nil }
     }
@@ -2458,13 +2616,15 @@ final class UsagePage: NSObject {
     }
 
     func performExportUsage(format: UsageExportFormat) {
-        let selected = periods[max(0, min(periods.count - 1, periodSegment.selectedSegment))]
+        let selected = currentPeriod
         let identity = UsageQueryIdentity(
             period: selected,
             environmentId: selectedEnvironmentId,
             accountId: selectedAccountId,
             customStartDate: customStartDate,
-            customEndDate: customEndDate
+            customEndDate: customEndDate,
+            customStartSec: customStartSec,
+            customEndExclusiveSec: customEndExclusiveSec
         )
         guard !loading, exportButton.isEnabled, identity.matches(latestReport), latestReport["snapshotId"] != nil, let window = app.window else { return }
         var snapshot = latestReport
@@ -2477,11 +2637,22 @@ final class UsagePage: NSObject {
             snapshot["selectedAccountId"] = selectedAccountId
         }
         if selected == "custom", snapshot["customRange"] == nil && snapshot["custom_range"] == nil {
-            snapshot["customRange"] = ["startDate": customStartDate, "endDate": customEndDate]
+            var rangeDict: [String: Any] = ["startDate": customStartDate, "endDate": customEndDate]
+            if let s = customStartSec, let e = customEndExclusiveSec {
+                rangeDict["startSec"] = s
+                rangeDict["endExclusiveSec"] = e
+                rangeDict["isExactTimestamp"] = true
+            }
+            snapshot["customRange"] = rangeDict
         }
-        let exportPeriodSlug = (selected == "custom" && !customStartDate.isEmpty && !customEndDate.isEmpty)
-            ? "custom-\(customStartDate)-to-\(customEndDate)"
-            : selected
+        let exportPeriodSlug: String
+        if selected == "custom", let cyc = activeQuotaCycle {
+            exportPeriodSlug = cyc.familyKey == "all" ? "cycle-\(cyc.window)" : "cycle-\(cyc.familyKey)-\(cyc.window)"
+        } else if selected == "custom", !customStartDate.isEmpty, !customEndDate.isEmpty {
+            exportPeriodSlug = "custom-\(customStartDate)-to-\(customEndDate)"
+        } else {
+            exportPeriodSlug = selected
+        }
         let privacy = AccountIdentity.isPrivacyMaskEnabled
             ? UsageExportPrivacy(accounts: UsageFilterSupport.extractAvailableAccounts(from: snapshot) + app.cachedAccounts + app.remoteSessions, accountId: selectedAccountId)
             : nil

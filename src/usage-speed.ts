@@ -157,5 +157,92 @@ export function parseLocalDateRange(startDate: unknown, endDate: unknown): Custo
     endExclusiveSec: Math.floor(endExclusiveDate.getTime() / 1000),
     isSingleDay: dayCount === 1,
     dayCount,
+    isExactTimestamp: false,
+    useHourly: dayCount === 1,
+  };
+}
+
+function formatLocalCalendarDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function formatCustomRangeCacheKey(customRange: CustomDateRange): string {
+  return customRange.isExactTimestamp
+    ? `custom:ts:${customRange.startSec}:${customRange.endExclusiveSec}`
+    : `custom:${customRange.startDate}:${customRange.endDate}`;
+}
+
+/**
+ * Parse either an exact unix-second half-open window `[startSec, endExclusiveSec)`
+ * (used by official 5h / weekly quota cycles) or a local calendar `YYYY-MM-DD` range.
+ */
+export function parseCustomTimeRange(input: {
+  startDate?: unknown;
+  endDate?: unknown;
+  startSec?: unknown;
+  endExclusiveSec?: unknown;
+  cycleWindow?: unknown;
+  cycleFamily?: unknown;
+  cycleResetTime?: unknown;
+}): CustomDateRange {
+  const hasExactBounds = input.startSec !== undefined || input.endExclusiveSec !== undefined;
+  if (!hasExactBounds) {
+    return parseLocalDateRange(input.startDate, input.endDate);
+  }
+  const startSec = Number(input.startSec);
+  const endExclusiveSec = Number(input.endExclusiveSec);
+  if (!Number.isFinite(startSec) || !Number.isFinite(endExclusiveSec) || startSec <= 0 || endExclusiveSec <= startSec) {
+    throw new Error(
+      bt(
+        'usage.err.invalid_date_range',
+        undefined,
+        'Start date must be on or before end date'
+      )
+    );
+  }
+  const flooredStartSec = Math.floor(startSec);
+  const ceiledEndSec = Math.ceil(endExclusiveSec);
+  const spanSec = ceiledEndSec - flooredStartSec;
+  if (spanSec > MAX_CUSTOM_DATE_RANGE_DAYS * 86_400) {
+    throw new Error(
+      bt(
+        'usage.err.date_range_too_large',
+        { max: MAX_CUSTOM_DATE_RANGE_DAYS },
+        `Custom date range cannot exceed ${MAX_CUSTOM_DATE_RANGE_DAYS} days`
+      )
+    );
+  }
+  const startLocal = new Date(flooredStartSec * 1000);
+  const endInclusiveLocal = new Date(Math.max(flooredStartSec, ceiledEndSec - 1) * 1000);
+  const startDate = formatLocalCalendarDate(startLocal);
+  const endDate = formatLocalCalendarDate(endInclusiveLocal);
+  const utcStart = Date.UTC(startLocal.getFullYear(), startLocal.getMonth(), startLocal.getDate());
+  const utcEnd = Date.UTC(endInclusiveLocal.getFullYear(), endInclusiveLocal.getMonth(), endInclusiveLocal.getDate());
+  const dayCount = Math.max(1, Math.round((utcEnd - utcStart) / 86_400_000) + 1);
+  const cycleWindow = input.cycleWindow === '5h' || input.cycleWindow === 'weekly'
+    ? input.cycleWindow
+    : undefined;
+  const cycleFamily = typeof input.cycleFamily === 'string' && input.cycleFamily.trim()
+    ? input.cycleFamily.trim()
+    : undefined;
+  const cycleResetTime = typeof input.cycleResetTime === 'string' && input.cycleResetTime.trim()
+    ? input.cycleResetTime.trim()
+    : undefined;
+
+  return {
+    startDate,
+    endDate,
+    startSec: flooredStartSec,
+    endExclusiveSec: ceiledEndSec,
+    isSingleDay: dayCount === 1,
+    dayCount,
+    isExactTimestamp: true,
+    useHourly: spanSec <= 86_400,
+    ...(cycleWindow ? { cycleWindow } : {}),
+    ...(cycleFamily ? { cycleFamily } : {}),
+    ...(cycleResetTime ? { cycleResetTime } : {}),
   };
 }

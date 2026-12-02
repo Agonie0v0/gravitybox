@@ -1767,6 +1767,14 @@ extension Assistant {
         extendLifecycleAutoQuitSuppression(until: candidate)
     }
     @objc func checkForUpdatesFromMenu() {
+        if case .installing = updateManager.state {
+            #if !NATIVE_UI_TEST
+            NSSound.beep()
+            Design.activateApplicationForcingFront()
+            #endif
+            window?.makeKeyAndOrderFront(nil)
+            return
+        }
         if window?.activeSheetWindow != nil {
             dismissAllSheetsAndPopovers()
         }
@@ -1777,10 +1785,14 @@ extension Assistant {
         performQuit()
     }
 
-    func dismissAllSheetsAndPopovers() {
+    func dismissAllSheetsAndPopovers(forceForUpdateQuit: Bool = false) {
         cachePage?.dismissDetailPopover()
         closeMenuPopover()
         guard let window else { return }
+        let isInstallingUpdate: Bool = {
+            if case .installing = updateManager.state { return true }
+            return false
+        }()
         var safetyCounter = 0
         while let rootSheet = window.activeSheetWindow, safetyCounter < 8 {
             safetyCounter += 1
@@ -1789,6 +1801,10 @@ extension Assistant {
             while let child = leaf.activeSheetWindow, depth < 8 {
                 leaf = child
                 depth += 1
+            }
+            // 8-03: 安装期间通用收起流程必须尊重安装 Sheet 不可关闭契约，仅退出更新专用路径允许强制收尾。
+            if !forceForUpdateQuit && isInstallingUpdate && leaf === updateSheetController?.sheet {
+                break
             }
             let parent = leaf.sheetParent ?? window
             parent.endSheet(leaf)

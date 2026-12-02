@@ -230,13 +230,14 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             statusIconView.centerYAnchor.constraint(equalTo: statusIconBox.centerYAnchor)
         ])
 
+        subtitleLabel.isHidden = true
         let headerTextCol = vertical([titleLabel, subtitleLabel], spacing: 2)
         headerTextCol.detachesHiddenViews = true
+        headerTextCol.setContentHuggingPriority(.required, for: .vertical)
+        headerTextCol.setContentCompressionResistancePriority(.required, for: .vertical)
         headerTextCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        fillWidth(titleLabel, in: headerTextCol)
-        fillWidth(subtitleLabel, in: headerTextCol)
         summaryPill.setContentHuggingPriority(.required, for: .horizontal)
         summaryPill.setContentCompressionResistancePriority(.required, for: .horizontal)
 

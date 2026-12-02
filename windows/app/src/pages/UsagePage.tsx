@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, BarChart2, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
-import { DatePicker } from '../components/DatePicker';
+import { BarChart2, ChevronDown, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
 import { DonutChart, getDonutPalette, type DonutSlice } from '../components/DonutChart';
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
+import { UsageCustomRangePopover } from '../components/UsageCustomRangePopover';
 import { useApp } from '../context/AppContext';
 import { countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
 import { buildUsageSummaryCsv, createUsageExportMask, redactUsageExport } from '../lib/csv';
@@ -25,6 +25,7 @@ import {
   thinkingEffortDisplayLabel,
   usageScopeText,
 } from '../lib/format';
+import { parseQuotaContract } from '../lib/quota';
 import {
   normalizeSshEnvironment,
   sshStateSortOrder,
@@ -32,13 +33,15 @@ import {
 import { pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
 import type {
   AvailableAccountUsageOption,
+  FixedUsagePeriodKey,
   UsagePeriodKey,
   UsageSummaryReply,
 } from '../lib/types';
+import { buildQuotaCycleOptions, type UsageQuotaCycleOption } from '../lib/usage-cycles';
 import { PricingSyncModal } from '../sheets/PricingSyncModal';
 import { UsageLogModal } from '../sheets/UsageLogModal';
 
-const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all', 'custom'];
+const FIXED_PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 const SUPPRESSED_PRICING_WARNING_CODES = new Set([
   'legacy_json_migrated',
   'legacy_ledger_migrated',
@@ -63,7 +66,9 @@ export function UsagePage() {
     isDark,
     config,
     reachable,
+    dashboard,
     accounts,
+    activeAccountId,
     usageByPeriod,
     usageLoading,
     usageErrors,
@@ -79,6 +84,7 @@ export function UsagePage() {
   const [{ startDate: defaultStart, endDate: defaultEnd }] = useState(() => defaultCustomDateRange());
   const [customStartDate, setCustomStartDate] = useState<string>(defaultStart);
   const [customEndDate, setCustomEndDate] = useState<string>(defaultEnd);
+  const [activeQuotaCycle, setActiveQuotaCycle] = useState<UsageQuotaCycleOption | null>(null);
   const [effortSplit, setEffortSplit] = useState<boolean>(false);
   const [environmentId, setEnvironmentId] = useState<string>('all');
   const [accountId, setAccountId] = useState<string>('all');
@@ -88,23 +94,30 @@ export function UsagePage() {
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
-  const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
+  const [customPopoverOpen, setCustomPopoverOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
   const fetchSeqRef = useRef(0);
   const prevNonDateScopeRef = useRef<string>('');
   const stickyHeaderRef = useRef<HTMLDivElement>(null);
+  const customPopoverRef = useRef<HTMLDivElement>(null);
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!exportMenuOpen) return;
+    if (!exportMenuOpen && !customPopoverOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
-      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
         setExportMenuOpen(false);
+      }
+      if (customPopoverOpen && customPopoverRef.current && !customPopoverRef.current.contains(ev.target as Node)) {
+        setCustomPopoverOpen(false);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setExportMenuOpen(false);
+      if (ev.key === 'Escape') {
+        setExportMenuOpen(false);
+        setCustomPopoverOpen(false);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -112,7 +125,7 @@ export function UsagePage() {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [exportMenuOpen]);
+  }, [exportMenuOpen, customPopoverOpen]);
 
   useEffect(() => {
     const scroller = stickyHeaderRef.current?.closest('.gb-page-scroll') as HTMLElement | null;
@@ -124,23 +137,88 @@ export function UsagePage() {
   }, []);
 
   const MAX_CUSTOM_DATE_RANGE_DAYS = 3660;
+  const hasExactCycle =
+    period === 'custom' &&
+    Boolean(activeQuotaCycle?.isAvailable) &&
+    typeof activeQuotaCycle?.startSec === 'number' &&
+    typeof activeQuotaCycle?.endExclusiveSec === 'number' &&
+    activeQuotaCycle!.endExclusiveSec! > activeQuotaCycle!.startSec!;
   const customRangeDays = useMemo(
-    () => (period === 'custom' ? countInclusiveDays(customStartDate, customEndDate) : null),
-    [period, customStartDate, customEndDate],
+    () => (period === 'custom' && !hasExactCycle ? countInclusiveDays(customStartDate, customEndDate) : null),
+    [period, hasExactCycle, customStartDate, customEndDate],
   );
   const isCustomReversed =
-    period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+    period === 'custom' && !hasExactCycle && (!customStartDate || !customEndDate || customStartDate > customEndDate);
   const isCustomTooLarge =
-    period === 'custom' && !isCustomReversed && customRangeDays !== null && customRangeDays > MAX_CUSTOM_DATE_RANGE_DAYS;
+    period === 'custom' && !hasExactCycle && !isCustomReversed && customRangeDays !== null && customRangeDays > MAX_CUSTOM_DATE_RANGE_DAYS;
   const isCustomInvalid = isCustomReversed || isCustomTooLarge;
 
   useEffect(() => {
     if (period !== 'custom') {
-      setOpenDatePicker(null);
+      setCustomPopoverOpen(false);
     }
   }, [period]);
   const isScoped = period === 'custom' || environmentId !== 'all' || accountId !== 'all';
-  const currentQueryKey = `${period}|${environmentId}|${accountId}|${period === 'custom' ? `${customStartDate}:${customEndDate}` : ''}`;
+  const currentQueryKey = `${period}|${environmentId}|${accountId}|${
+    period === 'custom'
+      ? hasExactCycle
+        ? `ts:${activeQuotaCycle!.startSec}:${activeQuotaCycle!.endExclusiveSec}`
+        : `${customStartDate}:${customEndDate}`
+      : ''
+  }`;
+
+  const quotaCycleOptions = useMemo<UsageQuotaCycleOption[]>(() => {
+    let targetAccId: string | null = accountId !== 'all' ? accountId : null;
+    let rawQuota: Record<string, unknown> | null = null;
+
+    if (environmentId !== 'all' && environmentId !== 'local') {
+      const envNode = sshEnvironments.find((e) => (e.environmentId || e.id) === environmentId);
+      if (envNode?.quota && typeof envNode.quota === 'object') {
+        rawQuota = envNode.quota as Record<string, unknown>;
+        if (!targetAccId) {
+          const email = String(envNode.accountEmail ?? '').trim().toLowerCase();
+          if (email) {
+            const matched = accounts.find((a) => (a.email || '').trim().toLowerCase() === email);
+            targetAccId = matched?.id || email;
+          }
+        }
+      }
+    }
+
+    if (!rawQuota) {
+      if (targetAccId) {
+        const lower = targetAccId.toLowerCase();
+        const matched = accounts.find((a) => a.id === targetAccId || (a.email || '').trim().toLowerCase() === lower);
+        if (matched) rawQuota = matched as unknown as Record<string, unknown>;
+      } else {
+        const dashAcc = dashboard?.accounts?.activeAccount;
+        const activeRec =
+          (activeAccountId ? accounts.find((a) => a.id === activeAccountId) : undefined) ??
+          accounts[0];
+        if (dashAcc && typeof dashAcc === 'object') {
+          rawQuota = dashAcc as unknown as Record<string, unknown>;
+          const id = String((dashAcc as { id?: string }).id ?? '').trim();
+          const email = String((dashAcc as { email?: string }).email ?? '').trim();
+          targetAccId = id || activeRec?.id || email || null;
+        } else if (activeRec) {
+          rawQuota = activeRec as unknown as Record<string, unknown>;
+          targetAccId = activeRec.id || activeRec.email || null;
+        }
+      }
+    }
+
+    const contract = rawQuota ? parseQuotaContract(rawQuota, locale, { compact: false }) : null;
+    return buildQuotaCycleOptions(contract, targetAccId, locale, Date.now());
+  }, [accountId, environmentId, sshEnvironments, accounts, activeAccountId, dashboard, locale]);
+
+  const matchedCalendarPreset = useMemo<CustomDatePreset | null>(() => {
+    if (activeQuotaCycle) return null;
+    for (const preset of ['this_month', 'last_month', 'last_90d'] as const) {
+      const r = getCustomDatePresetRange(preset);
+      if (customStartDate === r.start && customEndDate === r.end) return preset;
+    }
+    return null;
+  }, [activeQuotaCycle, customStartDate, customEndDate]);
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -189,6 +267,15 @@ export function UsagePage() {
         accountId,
         period === 'custom' ? customStartDate : undefined,
         period === 'custom' ? customEndDate : undefined,
+        hasExactCycle
+          ? {
+              startSec: activeQuotaCycle!.startSec!,
+              endExclusiveSec: activeQuotaCycle!.endExclusiveSec!,
+              cycleWindow: activeQuotaCycle!.window,
+              cycleFamily: activeQuotaCycle!.familyKey,
+              cycleResetTime: activeQuotaCycle!.resetTimeIso ?? undefined,
+            }
+          : undefined,
       ).then((res) => {
         if (fetchSeqRef.current === seq && res) {
           setScopedReport(res);
@@ -209,6 +296,8 @@ export function UsagePage() {
     accountId,
     customStartDate,
     customEndDate,
+    hasExactCycle,
+    activeQuotaCycle,
     isCustomInvalid,
     isScoped,
     currentQueryKey,
@@ -389,11 +478,42 @@ export function UsagePage() {
         (customRange as { startDate?: string; start_date?: string } | undefined)?.start_date ??
         customStartDate
       ).trim();
+      const isExactTimestamp =
+        (customRange as { isExactTimestamp?: boolean; is_exact_timestamp?: boolean } | undefined)?.isExactTimestamp ??
+        (customRange as { isExactTimestamp?: boolean; is_exact_timestamp?: boolean } | undefined)?.is_exact_timestamp ??
+        hasExactCycle;
+      const useHourly =
+        (customRange as { useHourly?: boolean; use_hourly?: boolean } | undefined)?.useHourly ??
+        (customRange as { useHourly?: boolean; use_hourly?: boolean } | undefined)?.use_hourly ??
+        false;
       const isSingleDay =
         (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.isSingleDay ??
         (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.is_single_day ??
         (Boolean(customStartDate) && customStartDate === customEndDate);
-      if (isSingleDay) {
+      if (isExactTimestamp && useHourly) {
+        const hourly = report?.todayHourly ?? [];
+        const nowFloorHourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+        return hourly.map((item) => {
+          const raw = String(item.hour ?? '').trim();
+          const parts = raw.split(/\s+/);
+          const datePart = parts.length >= 2 ? parts[0]! : '';
+          const timePart = parts[parts.length - 1] ?? raw;
+          const hh = timePart.slice(0, 2);
+          const tokensVal = Number(item.totalTokens ?? item.total_tokens ?? 0) || 0;
+          const reqVal = Number(item.requestCount ?? item.request_count ?? 0) || 0;
+          const val = chartMetric === 'requests' ? reqVal : tokensVal;
+          const parsedMs = datePart && timePart ? Date.parse(`${datePart}T${timePart}:00`) : Number.NaN;
+          const isFuture = val === 0 && Number.isFinite(parsedMs) && parsedMs > nowFloorHourMs;
+          const shortDate = datePart.length >= 10 ? datePart.slice(5) : datePart;
+          return {
+            label: locale === 'en' ? `${hh}h` : `${hh}时`,
+            tooltipLabel: shortDate ? `${shortDate} ${timePart}` : timePart,
+            value: val,
+            isFuture,
+          };
+        });
+      }
+      if (isSingleDay && !isExactTimestamp) {
         const hourly = report?.todayHourly ?? [];
         const map = new Map<number, { tokens: number; requests: number }>();
         for (const item of hourly) {
@@ -422,13 +542,21 @@ export function UsagePage() {
         });
       }
       const daily = report?.dailyTrends ?? [];
-      return bucketDailyTrends(daily, chartMetric);
+      const todayIso = formatLocalIsoDate(new Date());
+      const pts = bucketDailyTrends(daily, chartMetric);
+      if (isExactTimestamp) {
+        return pts.map((pt) => ({
+          ...pt,
+          isFuture: pt.value === 0 && pt.tooltipLabel > todayIso,
+        }));
+      }
+      return pts;
     }
 
     const daily = report?.dailyTrends ?? [];
     const sliced = period === '7d' ? daily.slice(-7) : period === '30d' ? daily.slice(-30) : daily;
     return bucketDailyTrends(sliced, chartMetric);
-  }, [period, report, chartMetric, customStartDate, customEndDate, locale, t]);
+  }, [period, report, chartMetric, customStartDate, customEndDate, hasExactCycle, locale, t]);
 
   // Donut slices (top 4 + Other) with theme-aware palette (VC-P2-38)
   const { donutSlices, effectiveTotalUsd } = useMemo(() => {
@@ -542,7 +670,11 @@ export function UsagePage() {
     setExportMenuOpen(false);
     if (!canExport || !report) return;
     const periodSlug =
-      period === 'custom' && customStartDate && customEndDate
+      period === 'custom' && activeQuotaCycle
+        ? activeQuotaCycle.familyKey === 'all'
+          ? `cycle-${activeQuotaCycle.window}`
+          : `cycle-${activeQuotaCycle.familyKey}-${activeQuotaCycle.window}`
+        : period === 'custom' && customStartDate && customEndDate
         ? `custom-${customStartDate}-to-${customEndDate}`
         : period;
     const exportMask = config.privacyMaskAccounts
@@ -580,12 +712,68 @@ export function UsagePage() {
     }
   };
 
+  const handleSelectQuotaCycle = (opt: UsageQuotaCycleOption) => {
+    if (!opt.isAvailable || opt.startSec === null || opt.endExclusiveSec === null) return;
+    setCustomPopoverOpen(false);
+    if (accountId === 'all' && opt.targetAccountId) {
+      setAccountId(opt.targetAccountId);
+    }
+    setActiveQuotaCycle(opt);
+    setCustomStartDate(formatLocalIsoDate(new Date(opt.startSec * 1000)));
+    setCustomEndDate(formatLocalIsoDate(new Date(Math.max(opt.startSec, opt.endExclusiveSec - 1) * 1000)));
+    setPeriod('custom');
+  };
+
   const applyCustomDatePreset = (preset: CustomDatePreset) => {
     const range = getCustomDatePresetRange(preset);
-    setOpenDatePicker(null);
+    setCustomPopoverOpen(false);
+    setActiveQuotaCycle(null);
     setCustomStartDate(range.start);
     setCustomEndDate(range.end);
+    setPeriod('custom');
   };
+
+  const handleApplyCustomDates = (start: string, end: string) => {
+    setCustomPopoverOpen(false);
+    setActiveQuotaCycle(null);
+    setCustomStartDate(start);
+    setCustomEndDate(end);
+    setPeriod('custom');
+  };
+
+  const handleAccountSelectChange = (nextAcc: string) => {
+    setAccountId(nextAcc);
+    if (nextAcc === 'all' && activeQuotaCycle) {
+      setActiveQuotaCycle(null);
+    }
+  };
+
+  const customButtonLabel =
+    period === 'custom'
+      ? activeQuotaCycle
+        ? activeQuotaCycle.buttonShortTitle
+        : matchedCalendarPreset
+        ? t(`usage.custom.preset.${matchedCalendarPreset}`)
+        : t('usage.period.custom')
+      : t('usage.period.custom');
+
+  const trendHeadingText =
+    period === 'custom' && activeQuotaCycle
+      ? activeQuotaCycle.trendTitle
+      : t(`usage.trend_title.${period}`);
+
+  const trendRangeSubtext =
+    period === 'custom'
+      ? activeQuotaCycle
+        ? [activeQuotaCycle.rangeSummaryText, activeQuotaCycle.countdownText].filter(Boolean).join(' · ')
+        : !isCustomInvalid && customRangeDays !== null
+        ? `${customStartDate} → ${customEndDate} · ${
+            customRangeDays === 1
+              ? t('usage.custom.single_day')
+              : t('usage.custom.days_count', { days: customRangeDays })
+          }`
+        : ''
+      : '';
 
   const cacheWritePart =
     cacheWriteTokens > 0
@@ -601,18 +789,55 @@ export function UsagePage() {
       >
         <div className="gb-page-header" style={{ flexWrap: 'wrap', marginBottom: 0 }}>
           <h1 className="gb-page-title">{t('usage.title')}</h1>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <div className="gb-segmented">
-              {PERIODS.map((p) => (
+              {FIXED_PERIODS.map((p) => (
                 <button
                   key={p}
                   type="button"
                   className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
-                  onClick={() => setPeriod(p)}
+                  onClick={() => {
+                    setActiveQuotaCycle(null);
+                    setPeriod(p);
+                  }}
                 >
                   {t(`usage.period.${p}`)}
                 </button>
               ))}
+            </div>
+            <div ref={customPopoverRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                data-testid="win-usage-custom-trigger"
+                aria-haspopup="dialog"
+                aria-expanded={customPopoverOpen}
+                style={{
+                  gap: 4,
+                  fontWeight: period === 'custom' ? 600 : 500,
+                  color: period === 'custom' ? 'var(--accent)' : undefined,
+                  background: period === 'custom' ? 'var(--blue-soft)' : undefined,
+                  borderColor: period === 'custom' ? 'rgba(59, 130, 246, 0.32)' : undefined,
+                }}
+                onClick={() => setCustomPopoverOpen((prev) => !prev)}
+              >
+                <span>{customButtonLabel}</span>
+                <ChevronDown size={12} />
+              </button>
+              {customPopoverOpen && (
+                <UsageCustomRangePopover
+                  startDate={customStartDate}
+                  endDate={customEndDate}
+                  cycleOptions={quotaCycleOptions}
+                  activeCycleId={period === 'custom' ? activeQuotaCycle?.id ?? null : null}
+                  activeCalendarPreset={period === 'custom' ? matchedCalendarPreset : null}
+                  locale={locale}
+                  t={t}
+                  onSelectCycle={handleSelectQuotaCycle}
+                  onSelectPreset={applyCustomDatePreset}
+                  onApplyDates={handleApplyCustomDates}
+                />
+              )}
             </div>
             <button
               type="button"
@@ -632,6 +857,15 @@ export function UsagePage() {
                     accountId,
                     period === 'custom' ? customStartDate : undefined,
                     period === 'custom' ? customEndDate : undefined,
+                    hasExactCycle
+                      ? {
+                          startSec: activeQuotaCycle!.startSec!,
+                          endExclusiveSec: activeQuotaCycle!.endExclusiveSec!,
+                          cycleWindow: activeQuotaCycle!.window,
+                          cycleFamily: activeQuotaCycle!.familyKey,
+                          cycleResetTime: activeQuotaCycle!.resetTimeIso ?? undefined,
+                        }
+                      : undefined,
                   ).then((res) => {
                     if (fetchSeqRef.current === seq && res) {
                       setScopedReport(res);
@@ -775,7 +1009,7 @@ export function UsagePage() {
                       style={{ height: 26, fontSize: 11.5, maxWidth: 200 }}
                       aria-label={t('usage.account.a11y')}
                       value={accountId}
-                      onChange={(e) => setAccountId(e.target.value)}
+                      onChange={(e) => handleAccountSelectChange(e.target.value)}
                     >
                       <option value="all">{t('usage.account.all')}</option>
                       {availableAccountOptions.map((opt) => (
@@ -833,103 +1067,6 @@ export function UsagePage() {
           </div>
         )}
       </div>
-
-      {period === 'custom' && (
-        <div
-          className="gb-subcard"
-          style={{
-            padding: '7px 12px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            flexWrap: 'wrap',
-          }}
-        >
-          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {t('usage.custom.start_date')}
-          </span>
-          <DatePicker
-            value={customStartDate}
-            onChange={setCustomStartDate}
-            role="rangeStart"
-            rangeStart={customStartDate}
-            rangeEnd={customEndDate}
-            invalid={isCustomInvalid}
-            locale={locale}
-            t={t}
-            ariaLabel={t('usage.custom.start_date')}
-            open={openDatePicker === 'start'}
-            onOpenChange={(next) => setOpenDatePicker(next ? 'start' : null)}
-            testId="win-usage-start-picker"
-          />
-          <ArrowRight
-            size={12}
-            strokeWidth={2}
-            style={{ color: 'var(--text-secondary)', opacity: 0.65, margin: '0 3px', flexShrink: 0 }}
-            aria-hidden="true"
-          />
-          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {t('usage.custom.end_date')}
-          </span>
-          <DatePicker
-            value={customEndDate}
-            onChange={setCustomEndDate}
-            role="rangeEnd"
-            rangeStart={customStartDate}
-            rangeEnd={customEndDate}
-            invalid={isCustomInvalid}
-            locale={locale}
-            t={t}
-            ariaLabel={t('usage.custom.end_date')}
-            open={openDatePicker === 'end'}
-            onOpenChange={(next) => setOpenDatePicker(next ? 'end' : null)}
-            testId="win-usage-end-picker"
-          />
-          {!isCustomInvalid && customRangeDays !== null && (
-            <span className="gb-pill gb-pill-blue tabular" style={{ marginLeft: 3 }}>
-              {customRangeDays === 1
-                ? t('usage.custom.single_day')
-                : t('usage.custom.days_count', { days: customRangeDays })}
-            </span>
-          )}
-          {isCustomInvalid && (
-            <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500, marginLeft: 3 }}>
-              {isCustomTooLarge
-                ? t('usage.custom.range_too_large', { max: MAX_CUSTOM_DATE_RANGE_DAYS })
-                : t('usage.custom.invalid_range')}
-            </span>
-          )}
-          <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
-            {(
-              [
-                ['this_month', 'usage.custom.preset.this_month'],
-                ['last_month', 'usage.custom.preset.last_month'],
-                ['last_90d', 'usage.custom.preset.last_90d'],
-              ] as const
-            ).map(([presetKey, labelKey]) => {
-              const range = getCustomDatePresetRange(presetKey);
-              const active = customStartDate === range.start && customEndDate === range.end;
-              return (
-                <button
-                  key={presetKey}
-                  type="button"
-                  className="gb-btn gb-btn-ghost gb-btn-sm"
-                  style={{
-                    height: 22,
-                    padding: '0 8px',
-                    fontSize: 11,
-                    fontWeight: active ? 600 : 500,
-                    color: active ? 'var(--accent)' : 'var(--text-secondary)',
-                  }}
-                  onClick={() => applyCustomDatePreset(presetKey)}
-                >
-                  {t(labelKey)}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
 
       {selectedSshHost && (selectedSshHost.state === 'offline_recent' || selectedSshHost.state === 'historical_only') && (
         <div className="gb-subcard" style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -1028,8 +1165,30 @@ export function UsagePage() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 600 }}>{t(`usage.trend_title.${period}`)}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
+            <button
+              type="button"
+              onClick={() => {
+                if (period === 'custom') setCustomPopoverOpen(true);
+              }}
+              style={{
+                border: 'none',
+                background: 'transparent',
+                padding: 0,
+                color: 'var(--text)',
+                fontSize: 13.5,
+                fontWeight: 600,
+                cursor: period === 'custom' ? 'pointer' : 'default',
+                textAlign: 'right',
+              }}
+            >
+              {trendHeadingText}
+            </button>
+            {trendRangeSubtext && (
+              <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {trendRangeSubtext}
+              </div>
+            )}
             <div className="gb-segmented">
               <button
                 type="button"
@@ -1452,6 +1611,13 @@ export function UsagePage() {
         initialPeriod={period}
         initialCustomStartDate={period === 'custom' ? customStartDate : undefined}
         initialCustomEndDate={period === 'custom' ? customEndDate : undefined}
+        initialCustomStartSec={hasExactCycle ? activeQuotaCycle!.startSec! : undefined}
+        initialCustomEndExclusiveSec={hasExactCycle ? activeQuotaCycle!.endExclusiveSec! : undefined}
+        initialCustomRangeLabel={
+          hasExactCycle && activeQuotaCycle
+            ? `${activeQuotaCycle.buttonShortTitle} · ${activeQuotaCycle.rangeSummaryText}`
+            : undefined
+        }
         initialEnvironmentId={environmentId}
         initialAccountId={accountId}
         availableAccounts={availableAccountOptions}

@@ -11,6 +11,11 @@ on:
         description: '实际下载并验收的 DMG 的完整 SHA-256'
         required: true
         type: string
+      win_installer_sha256:
+        description: '（可选）实际实机验收的 Windows 安装器 (-setup.exe) 的完整 SHA-256'
+        required: false
+        default: ''
+        type: string
       acceptance_confirmed:
         description: '我已验收该 DMG 的安装、升级和数据保留，并确认公开发布'
         required: true
@@ -19,6 +24,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: release-${{ inputs.tag }}
@@ -31,10 +37,12 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: ${{ inputs.tag }}
       EXPECTED_DMG_SHA256: ${{ inputs.dmg_sha256 }}
+      EXPECTED_WIN_INSTALLER_SHA256: ${{ inputs.win_installer_sha256 }}
       ACCEPTANCE_CONFIRMED: ${{ inputs.acceptance_confirmed }}
     steps:
       - name: Require Main Controller & Explicit Acceptance

@@ -717,6 +717,9 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
     var selectedAccountId: String
     var customStartDate: String?
     var customEndDate: String?
+    var customStartSec: Int?
+    var customEndExclusiveSec: Int?
+    var customRangeLabel: String?
     var usingCustomRange = false
     private var availableEnvironments: [[String: Any]] = []
     private var availableAccounts: [[String: Any]] = []
@@ -768,7 +771,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         environmentId: String? = nil,
         accountId: String? = nil,
         customStartDate: String? = nil,
-        customEndDate: String? = nil
+        customEndDate: String? = nil,
+        customStartSec: Int? = nil,
+        customEndExclusiveSec: Int? = nil,
+        customRangeLabel: String? = nil
     ) {
         self.app = app
         let inheritedEnv = environmentId ?? (app.usagePage?.selectedEnvironmentId ?? app.usageFilterScope.rawEnvironmentId)
@@ -779,7 +785,17 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         self.selectedAccountId = (trimmedAcc.isEmpty || trimmedAcc == "unattributed") ? "all" : trimmedAcc
         let s = (customStartDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let e = (customEndDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if selected == "custom", !s.isEmpty, !e.isEmpty {
+        let labelTrimmed = (customRangeLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if selected == "custom", let sSec = customStartSec, let eSec = customEndExclusiveSec, eSec > sSec {
+            self.customStartDate = s.isEmpty ? nil : s
+            self.customEndDate = e.isEmpty ? nil : e
+            self.customStartSec = sSec
+            self.customEndExclusiveSec = eSec
+            self.customRangeLabel = labelTrimmed.isEmpty ? nil : labelTrimmed
+            self.usingCustomRange = true
+            customRangeBadge.title = !labelTrimmed.isEmpty ? labelTrimmed : "\(s) – \(e)"
+            customRangeBadge.isHidden = false
+        } else if selected == "custom", !s.isEmpty, !e.isEmpty {
             self.customStartDate = s
             self.customEndDate = e
             self.usingCustomRange = true
@@ -790,7 +806,9 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             customRangeBadge.isHidden = true
         }
         customRangeBadge.identifier = NSUserInterfaceItemIdentifier("usage-log-custom-range-badge")
-        customRangeBadge.label.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        customRangeBadge.label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        customRangeBadge.translatesAutoresizingMaskIntoConstraints = false
+        customRangeBadge.heightAnchor.constraint(equalToConstant: 26).isActive = true
         if let latest = app.usagePage?.latestReport {
             self.availableEnvironments = UsageFilterSupport.extractAvailableEnvironments(from: latest)
             self.availableAccounts = UsageFilterSupport.extractAvailableAccounts(from: latest)
@@ -813,6 +831,28 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         accountPopup.action = #selector(accountChanged(_:))
         sheet.title = L10n.t("usage_log.title"); sheet.isReleasedWhenClosed = false; table.rowHeight = 64; table.backgroundColor = .clear
         search.placeholderString = L10n.t("usage_log.search_placeholder"); search.delegate = self; search.setAccessibilityLabel(L10n.t("usage_log.search_a11y"))
+        search.isBezeled = false
+        search.isBordered = false
+        search.drawsBackground = false
+        search.focusRingType = .none
+        search.font = .systemFont(ofSize: 12)
+        search.translatesAutoresizingMaskIntoConstraints = false
+        let searchBox = DesignCardBox()
+        searchBox.boxType = .custom
+        searchBox.cornerRadius = 8
+        searchBox.borderWidth = 0.75
+        searchBox.borderColor = Design.border
+        searchBox.fillColor = Design.subcard
+        searchBox.enablesHoverHighlight = false
+        searchBox.translatesAutoresizingMaskIntoConstraints = false
+        searchBox.addSubview(search)
+        NSLayoutConstraint.activate([
+            searchBox.heightAnchor.constraint(equalToConstant: 28),
+            searchBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
+            search.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 6),
+            search.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -6),
+            search.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor)
+        ])
         if usingCustomRange {
             period.updateSegments(
                 labels: [
@@ -874,8 +914,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         searchSpinner.style = .spinning; searchSpinner.controlSize = .small; searchSpinner.isDisplayedWhenStopped = false
         searchSpinner.translatesAutoresizingMaskIntoConstraints = false; searchSpinner.isHidden = true
         NSLayoutConstraint.activate([searchSpinner.widthAnchor.constraint(equalToConstant: 16), searchSpinner.heightAnchor.constraint(equalToConstant: 16)])
-        search.translatesAutoresizingMaskIntoConstraints = false; search.widthAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
-        let searchRow = horizontal([search, searchSpinner], spacing: 6); searchRow.alignment = .centerY
+        let searchRow = horizontal([searchBox, searchSpinner], spacing: 6); searchRow.alignment = .centerY
         period.setContentHuggingPriority(.required,for:.horizontal); period.setContentCompressionResistancePriority(.required,for:.horizontal)
         let headerActions = horizontal([refreshButton, exportButton], spacing: 8)
         headerActions.alignment = .centerY
@@ -1268,9 +1307,14 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             "environmentId": requestedEnv,
             "accountId": requestedAcc
         ]
-        if requestedCustom, let s = customStartDate, let e = customEndDate {
-            payload["startDate"] = s
-            payload["endDate"] = e
+        if requestedCustom {
+            if let sSec = customStartSec, let eSec = customEndExclusiveSec {
+                payload["startSec"] = sSec
+                payload["endExclusiveSec"] = eSec
+            } else if let s = customStartDate, let e = customEndDate {
+                payload["startDate"] = s
+                payload["endDate"] = e
+            }
         }
         if force {
             payload["force"] = true
@@ -1519,9 +1563,14 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                 if let cursor = nextCursor, !cursor.isEmpty {
                     payload["cursor"] = cursor
                 }
-                if chosenCustom, let s = customStartDate, let e = customEndDate {
-                    payload["startDate"] = s
-                    payload["endDate"] = e
+                if chosenCustom {
+                    if let sSec = customStartSec, let eSec = customEndExclusiveSec {
+                        payload["startSec"] = sSec
+                        payload["endExclusiveSec"] = eSec
+                    } else if let s = customStartDate, let e = customEndDate {
+                        payload["startDate"] = s
+                        payload["endDate"] = e
+                    }
                 }
                 if let snapshotID { payload["snapshotId"] = snapshotID }
                 let writeQueue = self.exportWriteQueue

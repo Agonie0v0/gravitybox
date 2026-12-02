@@ -449,11 +449,14 @@ final class MenuSegmentedTabsView: NSView {
             topHighlight.stroke()
         case .secondaryRange:
             let fill = isDark
-                ? Design.blue.withAlphaComponent(0.20)
-                : Design.blue.withAlphaComponent(0.10)
+                ? Design.blue.withAlphaComponent(0.24)
+                : NSColor.white.withAlphaComponent(0.92)
             fill.setFill()
             thumbPath.fill()
-            Design.blue.withAlphaComponent(isDark ? 0.36 : 0.20).setStroke()
+            let stroke = isDark
+                ? Design.activeBlue.withAlphaComponent(0.42)
+                : Design.blue.withAlphaComponent(0.26)
+            stroke.setStroke()
             thumbPath.lineWidth = 0.8
             thumbPath.stroke()
         case .compactToggle:

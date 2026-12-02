@@ -19,7 +19,12 @@ export interface UsageEventsExportOptions {
   format: 'json' | 'csv';
   targetPath: string;
   period: UsagePeriodKey;
-  customRange?: { startDate: string; endDate: string } | null;
+  customRange?: {
+    startDate: string;
+    endDate: string;
+    startSec?: number;
+    endExclusiveSec?: number;
+  } | null;
   environmentId: string;
   accountId: string;
   query: string;
@@ -95,8 +100,17 @@ export async function exportUsageEventsStream(
         payload.cursor = nextCursor;
       }
       if (opts.period === 'custom' && opts.customRange) {
-        payload.startDate = opts.customRange.startDate;
-        payload.endDate = opts.customRange.endDate;
+        if (
+          typeof opts.customRange.startSec === 'number' &&
+          typeof opts.customRange.endExclusiveSec === 'number' &&
+          opts.customRange.endExclusiveSec > opts.customRange.startSec
+        ) {
+          payload.startSec = opts.customRange.startSec;
+          payload.endExclusiveSec = opts.customRange.endExclusiveSec;
+        } else {
+          payload.startDate = opts.customRange.startDate;
+          payload.endDate = opts.customRange.endDate;
+        }
       }
       if (opts.environmentId && opts.environmentId !== 'all') payload.environmentId = opts.environmentId;
       if (opts.accountId && opts.accountId !== 'all' && opts.accountId !== 'unattributed') {

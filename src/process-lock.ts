@@ -138,7 +138,7 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
           if (check?.ino === info.ino && check.dev === info.dev && await readFile(path, 'utf8').catch(() => null) === text) {
             try {
               await atomicRenameWithRetry(path, path + '.orphan-' + Date.now() + '-' + nonce, { maxRetries: 1, baseDelayMs: 15 });
-              continue;
+              if (Date.now() < deadline) continue;
             } catch {
               // 仍被占用或已被其它进程回收，按正常退避重试
             }
@@ -149,9 +149,15 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
           try {await promisify(execFile)('/usr/sbin/lsof',['-t','--',path],{timeout:1500});}
           catch(error) {closed=(error as any).code===1 && !(error as any).stdout && !(error as any).stderr;}
           const check=await statLockFile(path).catch(()=>null);
-          if(closed&&check?.ino===info.ino&&check.dev===info.dev&&await readFile(path,'utf8').catch(()=>null)===text) {await rename(path,path+'.orphan-'+Date.now()+'-'+nonce);continue;}
+          if(closed&&check?.ino===info.ino&&check.dev===info.dev&&await readFile(path,'utf8').catch(()=>null)===text) {
+            try {
+              await rename(path,path+'.orphan-'+Date.now()+'-'+nonce);
+              if (Date.now() < deadline) continue;
+            } catch {}
+          }
         }
       }
+      let lastStaleReclaimError: NodeJS.ErrnoException | null = null;
       if (Number.isSafeInteger(pid) && pid > 0) {
         let dead = false;
         try { process.kill(pid, 0); } catch (failure) {
@@ -174,25 +180,45 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
             }
             if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure;
             // Acquire/release the recovery lease through the same stale-owner protocol.
-            const cleanup = await acquireProcessLease(reclaimPath, Math.max(1, deadline - Date.now()));
+            const remainingMs = deadline - Date.now();
+            if (remainingMs <= 0) throw new Error(busyMessage);
+            const cleanup = await acquireProcessLease(reclaimPath, remainingMs);
             await cleanup.release();
-            continue;
+            if (Date.now() < deadline) continue;
           }
           if (reclaim) {
+            let reclaimed = false;
             try {
               const check = await statLockFile(path).catch(() => null);
-              if (check?.ino === info.ino && check.dev === info.dev && await readFile(path, 'utf8').catch(() => '') === text) {
-                await unlinkWithRetry(path).catch(() => {});
+              if (!check) {
+                reclaimed = true;
+              } else if (check.ino === info.ino && check.dev === info.dev && await readFile(path, 'utf8').catch(() => '') === text) {
+                try {
+                  await unlinkWithRetry(path);
+                  reclaimed = true;
+                } catch (unlinkFailure) {
+                  const err = unlinkFailure as NodeJS.ErrnoException;
+                  if (err?.code === 'ENOENT') {
+                    reclaimed = true;
+                  } else {
+                    lastStaleReclaimError = err;
+                  }
+                }
               }
             } finally {
               await reclaim.close().catch(() => {});
               await unlinkWithRetry(reclaimPath).catch(() => {});
             }
-            continue;
+            if (reclaimed && Date.now() < deadline) continue;
           }
         }
       }
-      if (Date.now() >= deadline) throw new Error(busyMessage);
+      if (Date.now() >= deadline) {
+        if (lastStaleReclaimError) {
+          throw new Error(`${busyMessage}: ${lastStaleReclaimError.code ?? lastStaleReclaimError.message}`);
+        }
+        throw new Error(busyMessage);
+      }
       await delay(30);
     }
   }

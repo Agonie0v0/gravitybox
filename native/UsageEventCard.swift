@@ -188,14 +188,18 @@ final class UsageEventCard: NSView {
         heading.setCustomSpacing(8, after: modelIcon)
         heading.alignment = .centerY
         heading.detachesHiddenViews = true
-        let tokens = horizontal([
-            metric(inputTitleLabel, inputLabel),
-            metric(outputTitleLabel, outputLabel),
-            metric(cacheReadTitleLabel, cacheLabel),
-            metric(cacheWriteTitleLabel, cacheWriteLabel)
-        ], spacing: 10)
-        tokens.distribution = .fillEqually
+        let colInput = metric(inputTitleLabel, inputLabel)
+        let colOutput = metric(outputTitleLabel, outputLabel)
+        let colCacheRead = metric(cacheReadTitleLabel, cacheLabel)
+        let colCacheWrite = metric(cacheWriteTitleLabel, cacheWriteLabel)
+        let tokens = horizontal([colInput, colOutput, colCacheRead, colCacheWrite], spacing: 10)
+        tokens.distribution = .fill
         tokens.alignment = .centerY
+        NSLayoutConstraint.activate([
+            colInput.widthAnchor.constraint(equalTo: colOutput.widthAnchor),
+            colCacheRead.widthAnchor.constraint(equalTo: colInput.widthAnchor, multiplier: 1.28),
+            colCacheWrite.widthAnchor.constraint(equalTo: colInput.widthAnchor, multiplier: 1.08)
+        ])
         let body = vertical([heading, tokens], spacing: 7)
         fillWidth(heading, in: body)
         fillWidth(tokens, in: body)
