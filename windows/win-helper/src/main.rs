@@ -71,7 +71,7 @@ fn parse_flag_value(
 fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
     if args.len() < 2 {
         return Err(HelperError::invalid_args(
-            "missing subcommand (expected one of: cred-read, cred-write, cred-delete, ls-inspect, port-owner, app-processes, process-tree, app-graceful-close, trash-move, pe-version, verify-pipe-server)",
+            "missing subcommand (expected one of: cred-read, cred-write, cred-delete, ls-inspect, port-owner, app-processes, proxy-inspect, process-tree, app-graceful-close, trash-move, pe-version, verify-pipe-server)",
         ));
     }
 
@@ -175,6 +175,27 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                 }
             }
             let resp = process::app_processes(&prefixes)?;
+            emit_json(&resp);
+            Ok(())
+        }
+
+        "proxy-inspect" => {
+            let mut prefixes: Vec<String> = Vec::new();
+            while let Some(arg) = iter.next() {
+                if let Some(v) = parse_flag_value("--prefix", &arg, &mut iter)? {
+                    if !v.trim().is_empty() {
+                        prefixes.push(v);
+                    }
+                } else {
+                    return Err(HelperError::invalid_args(
+                        "unknown argument for proxy-inspect",
+                    ));
+                }
+            }
+            if prefixes.is_empty() {
+                return Err(HelperError::invalid_args("missing --prefix"));
+            }
+            let resp = process::proxy_inspect(&prefixes)?;
             emit_json(&resp);
             Ok(())
         }

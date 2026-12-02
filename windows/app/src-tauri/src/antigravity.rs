@@ -541,6 +541,30 @@ pub(crate) fn normalize_and_validate_http_proxy_url(raw: &str) -> Option<String>
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchProxyPlan {
+    pub http_url: String,
+    pub https_url: String,
+    pub no_proxy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningProxyInspection {
+    pub running_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InspectedProxyProcess {
+    pub kind: String,
+    pub env_readable: bool,
+    pub https_proxy: Option<String>,
+    pub http_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+}
+
 pub(crate) fn sanitize_no_proxy_list(raw_override: &str) -> String {
     let mut no_proxy_entries: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -551,6 +575,28 @@ pub(crate) fn sanitize_no_proxy_list(raw_override: &str) -> String {
         if entry.is_empty()
             || entry.eq_ignore_ascii_case("<local>")
             || entry.contains(',')
+            || has_control_or_whitespace(entry)
+        {
+            continue;
+        }
+        let key = entry.to_ascii_lowercase();
+        if seen.insert(key) {
+            no_proxy_entries.push(entry.to_string());
+        }
+    }
+    no_proxy_entries.join(",")
+}
+
+pub(crate) fn sanitize_env_no_proxy_list(raw_no_proxy: &str) -> String {
+    let mut no_proxy_entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in ["127.0.0.1", "localhost", "::1"]
+        .into_iter()
+        .chain(raw_no_proxy.split(',').map(str::trim))
+    {
+        if entry.is_empty()
+            || entry.eq_ignore_ascii_case("<local>")
+            || entry.contains(';')
             || has_control_or_whitespace(entry)
         {
             continue;
@@ -707,42 +753,394 @@ fn read_windows_system_proxy_env() -> Option<(String, String, String)> {
     parse_windows_proxy_server_value(&raw_server, &raw_override)
 }
 
+pub(crate) fn parse_env_proxy_from<F>(get_env: F) -> Option<LaunchProxyPlan>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let first_non_empty = |keys: &[&str]| -> Option<String> {
+        for &k in keys {
+            if let Some(v) = get_env(k) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let raw_https = first_non_empty(&["HTTPS_PROXY", "https_proxy"]);
+    let raw_http = first_non_empty(&["HTTP_PROXY", "http_proxy"]);
+    let raw_all = first_non_empty(&["ALL_PROXY", "all_proxy"]);
+    let raw_no_proxy = first_non_empty(&["NO_PROXY", "no_proxy"]).unwrap_or_default();
+
+    let mut http_url = raw_http
+        .as_deref()
+        .and_then(normalize_and_validate_http_proxy_url);
+    let mut https_url = raw_https
+        .as_deref()
+        .and_then(normalize_and_validate_http_proxy_url);
+
+    if http_url.is_none() && https_url.is_none() {
+        if let Some(ep) = raw_all
+            .as_deref()
+            .and_then(normalize_and_validate_http_proxy_url)
+        {
+            http_url = Some(ep.clone());
+            https_url = Some(ep);
+        }
+    }
+
+    let final_http = http_url.clone().or_else(|| https_url.clone())?;
+    let final_https = https_url.or_else(|| http_url)?;
+    Some(LaunchProxyPlan {
+        http_url: final_http,
+        https_url: final_https,
+        no_proxy: sanitize_env_no_proxy_list(&raw_no_proxy),
+    })
+}
+
+#[cfg(windows)]
+fn read_windows_system_proxy_plan() -> Option<LaunchProxyPlan> {
+    if let Some((http_url, https_url, no_proxy)) = read_windows_system_proxy_env() {
+        return Some(LaunchProxyPlan {
+            http_url,
+            https_url,
+            no_proxy,
+        });
+    }
+    parse_env_proxy_from(|k| std::env::var(k).ok())
+}
+
 #[cfg(not(windows))]
-fn read_windows_system_proxy_env() -> Option<(String, String, String)> {
+fn read_windows_system_proxy_plan() -> Option<LaunchProxyPlan> {
     None
 }
 
-fn resolve_launch_proxy_env(state_dir: Option<&Path>) -> Vec<(&'static str, String)> {
-    let Some(dir) = state_dir else {
-        return Vec::new();
-    };
+pub(crate) fn resolve_launch_proxy_plan(state_dir: Option<&Path>) -> Option<LaunchProxyPlan> {
+    let dir = state_dir?;
     let cfg = load_config(dir);
-    let resolved = match cfg.antigravity_proxy_mode.as_str() {
-        "manual" => normalize_and_validate_http_proxy_url(&cfg.antigravity_proxy_manual_url).map(
-            |normalized| {
-                (
-                    normalized.clone(),
-                    normalized,
-                    "127.0.0.1,localhost,::1".to_string(),
-                )
-            },
-        ),
-        "system" => read_windows_system_proxy_env(),
+    match cfg.antigravity_proxy_mode.as_str() {
+        "manual" => {
+            normalize_and_validate_http_proxy_url(&cfg.antigravity_proxy_manual_url).map(|url| {
+                LaunchProxyPlan {
+                    http_url: url.clone(),
+                    https_url: url,
+                    no_proxy: "127.0.0.1,localhost,::1".to_string(),
+                }
+            })
+        }
+        "system" => read_windows_system_proxy_plan(),
         _ => None,
+    }
+}
+
+fn proxy_url_has_userinfo(url: &str) -> bool {
+    let rest = match url.find("://") {
+        Some(idx) => &url[idx + 3..],
+        None => url,
+    };
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    rest[..auth_end].contains('@')
+}
+
+/// Build Chromium `--proxy-server` and `--proxy-bypass-list` CLI flags so Electron's
+/// network service (OAuth login, WebView, renderer fetches) respects manual/system proxies
+/// on Windows even without TUN mode.
+///
+/// Security guard: never emit `--proxy-server` if the proxy URL contains `user:pass@`
+/// credentials so passwords never appear in process command lines.
+pub(crate) fn build_chromium_proxy_args(plan: &LaunchProxyPlan) -> Vec<String> {
+    if proxy_url_has_userinfo(&plan.http_url) || proxy_url_has_userinfo(&plan.https_url) {
+        return Vec::new();
+    }
+
+    let proxy_server_rule = if plan.http_url == plan.https_url {
+        plan.https_url.clone()
+    } else {
+        format!("http={};https={}", plan.http_url, plan.https_url)
     };
 
-    let Some((http_url, https_url, no_proxy)) = resolved else {
-        return Vec::new();
-    };
+    let mut bypass_entries: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw in ["127.0.0.1", "localhost", "[::1]"]
+        .into_iter()
+        .chain(plan.no_proxy.split(',').map(str::trim))
+        .chain(std::iter::once("<local>"))
+    {
+        if raw.is_empty() || has_control_or_whitespace(raw) || raw.contains(';') {
+            continue;
+        }
+        let normalized = if raw == "::1" { "[::1]" } else { raw };
+        let key = normalized.to_ascii_lowercase();
+        if seen.insert(key) {
+            bypass_entries.push(normalized.to_string());
+        }
+    }
+
     vec![
-        ("HTTP_PROXY", http_url.clone()),
-        ("http_proxy", http_url),
-        ("HTTPS_PROXY", https_url.clone()),
-        ("https_proxy", https_url),
-        ("NO_PROXY", no_proxy.clone()),
-        ("no_proxy", no_proxy),
+        format!("--proxy-server={proxy_server_rule}"),
+        format!("--proxy-bypass-list={}", bypass_entries.join(";")),
+    ]
+}
+
+fn proxy_plan_to_env_pairs(plan: &LaunchProxyPlan) -> Vec<(&'static str, String)> {
+    vec![
+        ("HTTP_PROXY", plan.http_url.clone()),
+        ("http_proxy", plan.http_url.clone()),
+        ("HTTPS_PROXY", plan.https_url.clone()),
+        ("https_proxy", plan.https_url.clone()),
+        ("NO_PROXY", plan.no_proxy.clone()),
+        ("no_proxy", plan.no_proxy.clone()),
         ("NODE_USE_ENV_PROXY", "1".to_string()),
     ]
+}
+
+pub(crate) fn redact_proxy_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (scheme_prefix, rest) = if let Some(idx) = trimmed.find("://") {
+        (&trimmed[..idx + 3], &trimmed[idx + 3..])
+    } else {
+        ("", trimmed)
+    };
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+    let host_port = match authority.rfind('@') {
+        Some(at_idx) => &authority[at_idx + 1..],
+        None => authority,
+    };
+    format!("{scheme_prefix}{host_port}{suffix}")
+}
+
+fn normalize_proxy_for_compare(raw: &str) -> String {
+    let redacted = redact_proxy_url_for_compare(raw);
+    if let Some(normalized) = normalize_and_validate_http_proxy_url(&redacted) {
+        return normalized;
+    }
+    redacted.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn proxy_matches_expected(actual: &str, expected_http: &str, expected_https: &str) -> bool {
+    let norm_actual = normalize_proxy_for_compare(actual);
+    if norm_actual.is_empty() {
+        return false;
+    }
+    let norm_https = normalize_proxy_for_compare(expected_https);
+    let norm_http = normalize_proxy_for_compare(expected_http);
+    (!norm_https.is_empty() && norm_actual == norm_https)
+        || (!norm_http.is_empty() && norm_actual == norm_http)
+}
+
+fn effective_proxy_from_process(proc_info: &InspectedProxyProcess) -> Option<&str> {
+    proc_info
+        .https_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            proc_info
+                .http_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            proc_info
+                .all_proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Classify running Antigravity proxy state from inspected main & `language_server` processes,
+/// matching macOS `SystemProxyResolver.classifyRunningProxyState` semantics while failing safe to
+/// `"unknown"` when target process environment blocks cannot be read.
+pub(crate) fn classify_running_proxy_processes(
+    expected_http: &str,
+    expected_https: &str,
+    processes: &[InspectedProxyProcess],
+) -> RunningProxyInspection {
+    if processes.is_empty() {
+        return RunningProxyInspection {
+            running_state: "not_running".to_string(),
+            actual_url: None,
+        };
+    }
+
+    let main_procs: Vec<&InspectedProxyProcess> =
+        processes.iter().filter(|p| p.kind == "main").collect();
+    let ls_procs: Vec<&InspectedProxyProcess> = processes
+        .iter()
+        .filter(|p| p.kind == "language_server")
+        .collect();
+
+    let readable_mains: Vec<&InspectedProxyProcess> = main_procs
+        .iter()
+        .copied()
+        .filter(|p| p.env_readable)
+        .collect();
+    let app_proxy = readable_mains
+        .iter()
+        .find_map(|p| effective_proxy_from_process(p));
+    let app_matches = app_proxy
+        .map(|u| proxy_matches_expected(u, expected_http, expected_https))
+        .unwrap_or(false);
+
+    if !ls_procs.is_empty() {
+        let mut readable_count = 0usize;
+        let mut first_mismatch: Option<String> = None;
+        let mut has_missing = false;
+        let mut has_unreadable = false;
+
+        for ls in &ls_procs {
+            if !ls.env_readable {
+                has_unreadable = true;
+                continue;
+            }
+            readable_count += 1;
+            if let Some(actual) = effective_proxy_from_process(ls) {
+                if !proxy_matches_expected(actual, expected_http, expected_https)
+                    && first_mismatch.is_none()
+                {
+                    first_mismatch = Some(redact_proxy_url_for_compare(actual));
+                }
+            } else {
+                has_missing = true;
+            }
+        }
+
+        if let Some(mismatch_url) = first_mismatch {
+            return RunningProxyInspection {
+                running_state: if app_matches {
+                    "overridden".to_string()
+                } else {
+                    "mismatch".to_string()
+                },
+                actual_url: Some(mismatch_url),
+            };
+        }
+        if has_missing {
+            return RunningProxyInspection {
+                running_state: "missing".to_string(),
+                actual_url: None,
+            };
+        }
+        if readable_count > 0 && !has_unreadable {
+            return RunningProxyInspection {
+                running_state: "matched".to_string(),
+                actual_url: Some(redact_proxy_url_for_compare(expected_https)),
+            };
+        }
+        if readable_count == 0 && !readable_mains.is_empty() {
+            // Fall through to main-process classification when LS env couldn't be read.
+        } else {
+            return RunningProxyInspection {
+                running_state: "unknown".to_string(),
+                actual_url: None,
+            };
+        }
+    }
+
+    if readable_mains.is_empty() {
+        return RunningProxyInspection {
+            running_state: "unknown".to_string(),
+            actual_url: None,
+        };
+    }
+
+    let mut first_main_mismatch: Option<String> = None;
+    let mut main_missing = false;
+    for mp in &readable_mains {
+        if let Some(actual) = effective_proxy_from_process(mp) {
+            if !proxy_matches_expected(actual, expected_http, expected_https)
+                && first_main_mismatch.is_none()
+            {
+                first_main_mismatch = Some(redact_proxy_url_for_compare(actual));
+            }
+        } else {
+            main_missing = true;
+        }
+    }
+
+    if let Some(mismatch_url) = first_main_mismatch {
+        return RunningProxyInspection {
+            running_state: "mismatch".to_string(),
+            actual_url: Some(mismatch_url),
+        };
+    }
+    if main_missing {
+        return RunningProxyInspection {
+            running_state: "missing".to_string(),
+            actual_url: None,
+        };
+    }
+
+    RunningProxyInspection {
+        running_state: "matched".to_string(),
+        actual_url: Some(redact_proxy_url_for_compare(expected_https)),
+    }
+}
+
+pub fn inspect_running_antigravity_proxy(
+    resource_dir: Option<&Path>,
+    expected_http: &str,
+    expected_https: &str,
+) -> RunningProxyInspection {
+    let install_dir = resolve_antigravity_dir();
+    let prefix = install_dir.to_string_lossy().to_string();
+    let Some(helper) = resolve_win_helper_exe(resource_dir) else {
+        return RunningProxyInspection {
+            running_state: "unknown".to_string(),
+            actual_url: None,
+        };
+    };
+
+    match run_win_helper(&helper, &["proxy-inspect", "--prefix", &prefix]) {
+        Ok(val) => {
+            let procs: Vec<InspectedProxyProcess> = val
+                .get("processes")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let kind = item.get("kind").and_then(|v| v.as_str())?.to_string();
+                            let env_readable = item
+                                .get("envReadable")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let read_opt = |k: &str| {
+                                item.get(k)
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                            };
+                            Some(InspectedProxyProcess {
+                                kind,
+                                env_readable,
+                                https_proxy: read_opt("httpsProxy"),
+                                http_proxy: read_opt("httpProxy"),
+                                all_proxy: read_opt("allProxy"),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            classify_running_proxy_processes(expected_http, expected_https, &procs)
+        }
+        Err(_) => RunningProxyInspection {
+            running_state: "unknown".to_string(),
+            actual_url: None,
+        },
+    }
 }
 
 pub fn launch_antigravity(state_dir: Option<&Path>) -> Result<(), String> {
@@ -758,8 +1156,15 @@ pub fn launch_antigravity(state_dir: Option<&Path>) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    for (k, v) in resolve_launch_proxy_env(state_dir) {
-        cmd.env(k, v);
+    if let Some(plan) = resolve_launch_proxy_plan(state_dir) {
+        // Clear inherited ALL_PROXY so conflicting system/user SOCKS env vars do not override our HTTP(S) proxy.
+        cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
+        for (k, v) in proxy_plan_to_env_pairs(&plan) {
+            cmd.env(k, v);
+        }
+        for arg in build_chromium_proxy_args(&plan) {
+            cmd.arg(arg);
+        }
     }
     cmd.spawn()
         .map_err(|e| format!("无法启动 Antigravity：{}", e))?;
@@ -1105,5 +1510,168 @@ mod tests {
 
         assert!(check_probe_state_before_relaunch(AntigravityProbeState::Running).unwrap());
         assert!(!check_probe_state_before_relaunch(AntigravityProbeState::Stopped).unwrap());
+    }
+
+    #[test]
+    fn env_proxy_fallback_and_chromium_proxy_args_handle_split_and_credentials() {
+        let plan = parse_env_proxy_from(|k| match k {
+            "HTTPS_PROXY" => Some("http://127.0.0.1:7891".to_string()),
+            "HTTP_PROXY" => Some("http://127.0.0.1:7890".to_string()),
+            "NO_PROXY" => Some("localhost,*.internal.test,bad;semi".to_string()),
+            _ => None,
+        })
+        .expect("should parse HTTP/HTTPS env fallback");
+        assert_eq!(plan.http_url, "http://127.0.0.1:7890");
+        assert_eq!(plan.https_url, "http://127.0.0.1:7891");
+        assert_eq!(plan.no_proxy, "127.0.0.1,localhost,::1,*.internal.test");
+
+        let split_args = build_chromium_proxy_args(&plan);
+        assert_eq!(
+            split_args,
+            vec![
+                "--proxy-server=http=http://127.0.0.1:7890;https=http://127.0.0.1:7891",
+                "--proxy-bypass-list=127.0.0.1;localhost;[::1];*.internal.test;<local>",
+            ]
+        );
+
+        let same_plan = LaunchProxyPlan {
+            http_url: "http://127.0.0.1:10808".to_string(),
+            https_url: "http://127.0.0.1:10808".to_string(),
+            no_proxy: "127.0.0.1,localhost,::1".to_string(),
+        };
+        assert_eq!(
+            build_chromium_proxy_args(&same_plan),
+            vec![
+                "--proxy-server=http://127.0.0.1:10808",
+                "--proxy-bypass-list=127.0.0.1;localhost;[::1];<local>",
+            ]
+        );
+
+        // Authenticated proxy URL must NEVER be passed on CLI (prevents credential exposure)
+        let auth_plan = LaunchProxyPlan {
+            http_url: "http://user:secret@127.0.0.1:7890".to_string(),
+            https_url: "http://user:secret@127.0.0.1:7890".to_string(),
+            no_proxy: "127.0.0.1,localhost,::1".to_string(),
+        };
+        assert!(build_chromium_proxy_args(&auth_plan).is_empty());
+
+        // SOCKS-only env var must be rejected
+        assert!(parse_env_proxy_from(|k| match k {
+            "ALL_PROXY" => Some("socks5://127.0.0.1:10808".to_string()),
+            _ => None,
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn classify_running_proxy_processes_covers_all_runtime_states() {
+        // 1. Not running
+        assert_eq!(
+            classify_running_proxy_processes("http://127.0.0.1:7890", "http://127.0.0.1:7890", &[]),
+            RunningProxyInspection {
+                running_state: "not_running".to_string(),
+                actual_url: None,
+            }
+        );
+
+        // 2. Matched (both main & language_server match, including redacted auth URLs)
+        let matched = classify_running_proxy_processes(
+            "http://user:pass@127.0.0.1:7890",
+            "http://user:pass@127.0.0.1:7890",
+            &[
+                InspectedProxyProcess {
+                    kind: "main".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:7890/".to_string()),
+                    http_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    all_proxy: None,
+                },
+                InspectedProxyProcess {
+                    kind: "language_server".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                },
+            ],
+        );
+        assert_eq!(matched.running_state, "matched");
+        assert_eq!(matched.actual_url.as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 3. Missing (Antigravity running without proxy env)
+        let missing = classify_running_proxy_processes(
+            "http://127.0.0.1:10808",
+            "http://127.0.0.1:10808",
+            &[InspectedProxyProcess {
+                kind: "main".to_string(),
+                env_readable: true,
+                https_proxy: None,
+                http_proxy: None,
+                all_proxy: None,
+            }],
+        );
+        assert_eq!(missing.running_state, "missing");
+
+        // 4. Mismatch (both main and LS have stale proxy)
+        let mismatch = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[
+                InspectedProxyProcess {
+                    kind: "main".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:10809".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                },
+                InspectedProxyProcess {
+                    kind: "language_server".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:10809".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                },
+            ],
+        );
+        assert_eq!(mismatch.running_state, "mismatch");
+        assert_eq!(mismatch.actual_url.as_deref(), Some("http://127.0.0.1:10809"));
+
+        // 5. Overridden (main matches expected, but LS has another proxy from external env)
+        let overridden = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[
+                InspectedProxyProcess {
+                    kind: "main".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:7890".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                },
+                InspectedProxyProcess {
+                    kind: "language_server".to_string(),
+                    env_readable: true,
+                    https_proxy: Some("http://127.0.0.1:9999".to_string()),
+                    http_proxy: None,
+                    all_proxy: None,
+                },
+            ],
+        );
+        assert_eq!(overridden.running_state, "overridden");
+        assert_eq!(overridden.actual_url.as_deref(), Some("http://127.0.0.1:9999"));
+
+        // 6. Unknown (process env unreadable, never report fake matched or false missing)
+        let unknown = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[InspectedProxyProcess {
+                kind: "main".to_string(),
+                env_readable: false,
+                https_proxy: None,
+                http_proxy: None,
+                all_proxy: None,
+            }],
+        );
+        assert_eq!(unknown.running_state, "unknown");
     }
 }

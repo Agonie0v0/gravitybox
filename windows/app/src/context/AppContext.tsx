@@ -926,6 +926,8 @@ export function AppProvider({
         showToast(first.message, !first.ok);
       }
       scheduleTimer(() => void refreshAll(true), 1200);
+      // Re-inspect proxy running state after language_server finishes spawning
+      scheduleTimer(() => void fetchProxy(true), 3600);
     } catch (err) {
       showToast(
         t('assistant.safe_relaunch_failed', {
@@ -940,6 +942,7 @@ export function AppProvider({
     activeSshHosts,
     askBackgroundExitConfirmation,
     askConfirm,
+    fetchProxy,
     locale,
     refreshAll,
     relaunching,
@@ -950,17 +953,21 @@ export function AppProvider({
   ]);
 
   const openAntigravity = useCallback(async () => {
-    if (status.mode === 'debug-port-missing') {
+    const needsProxyRelaunch =
+      Boolean(proxyInfo?.effectiveUrl) &&
+      (proxyInfo?.runningState === 'missing' || proxyInfo?.runningState === 'mismatch');
+    if (status.mode === 'debug-port-missing' || needsProxyRelaunch) {
       await triggerSafeRelaunch();
       return;
     }
     try {
       await launchAntigravity();
       scheduleTimer(() => void fetchStatus(), 1500);
+      scheduleTimer(() => void fetchProxy(true), 2500);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [fetchStatus, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
+  }, [fetchProxy, fetchStatus, proxyInfo?.effectiveUrl, proxyInfo?.runningState, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
 
   const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean }) => {
     if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) return;

@@ -66,6 +66,11 @@ const RTL_PARAMS_ENV_SIZE_OFFSET: u64 = 0x3F0;
 const SERVER_CSRF_ENV_KEY: &str = "ANTIGRAVITY_SERVER_CSRF_TOKEN";
 const SIDECAR_CSRF_ENV_KEY: &str = "ANTIGRAVITY_CSRF_TOKEN";
 const LS_ADDRESS_ENV_KEY: &str = "ANTIGRAVITY_LS_ADDRESS";
+const HTTP_PROXY_ENV_KEY: &str = "HTTP_PROXY";
+const HTTPS_PROXY_ENV_KEY: &str = "HTTPS_PROXY";
+const ALL_PROXY_ENV_KEY: &str = "ALL_PROXY";
+const NO_PROXY_ENV_KEY: &str = "NO_PROXY";
+const NODE_USE_ENV_PROXY_KEY: &str = "NODE_USE_ENV_PROXY";
 
 #[derive(Debug, Clone)]
 pub struct ProcessSnapshotEntry {
@@ -144,6 +149,40 @@ pub struct AppProcessInfo {
 pub struct AppProcessesResponse {
     pub ok: bool,
     pub processes: Vec<AppProcessInfo>,
+}
+
+/// Redacted proxy environment variables extracted from a process's PEB environment block.
+/// Any `user:pass@` authority credentials are stripped immediately before storing here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvProxyScan {
+    pub https_proxy: Option<String>,
+    pub http_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub node_use_env_proxy: Option<String>,
+}
+
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub kind: String,
+    pub exe_path: String,
+    pub env_readable: bool,
+    pub https_proxy: Option<String>,
+    pub http_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+    pub node_use_env_proxy: Option<String>,
+    pub cli_proxy_server: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyInspectResponse {
+    pub ok: bool,
+    pub processes: Vec<ProxyProcessInfo>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -434,13 +473,191 @@ pub fn scan_env_utf16_for_csrf(words: &[u16]) -> EnvCsrfScan {
     }
 }
 
-fn read_remote_env_csrf(
+/// Strip `user:pass@` authority credentials from a proxy URL before storing or serializing.
+pub fn redact_proxy_url_credentials(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+
+    let (scheme_prefix, rest) = if let Some(idx) = trimmed.find("://") {
+        (&trimmed[..idx + 3], &trimmed[idx + 3..])
+    } else {
+        ("", trimmed)
+    };
+    let auth_end = rest
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+    let host_port = match authority.rfind('@') {
+        Some(at_idx) => &authority[at_idx + 1..],
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme_prefix}{host_port}{suffix}"))
+}
+
+fn redact_proxy_entry_or_rules(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut parts = Vec::new();
+        for segment in trimmed.split(';') {
+            let seg = segment.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            if let Some((proto, target)) = seg.split_once('=') {
+                let p = proto.trim();
+                if let Some(clean_target) = redact_proxy_url_credentials(target) {
+                    parts.push(format!("{p}={clean_target}"));
+                }
+            } else if let Some(clean_seg) = redact_proxy_url_credentials(seg) {
+                parts.push(clean_seg);
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(";"))
+        }
+    } else {
+        redact_proxy_url_credentials(trimmed)
+    }
+}
+
+/// Extract and redact `--proxy-server` value from a process command line (if present).
+pub fn extract_cli_proxy_server(cmd_line: &str) -> Option<String> {
+    if cmd_line.is_empty() {
+        return None;
+    }
+    let lower = cmd_line.to_ascii_lowercase();
+    let flag = "--proxy-server";
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(flag) {
+        let pos = search_from + rel;
+        search_from = pos + flag.len();
+        if pos > 0 {
+            let prev = cmd_line.as_bytes()[pos - 1];
+            if !prev.is_ascii_whitespace() && prev != b'"' && prev != b'\'' {
+                continue;
+            }
+        }
+        let after = &cmd_line[pos + flag.len()..];
+        let val_start = if let Some(rest) = after.strip_prefix('=') {
+            rest
+        } else if after.starts_with(char::is_whitespace) {
+            after.trim_start()
+        } else {
+            continue;
+        };
+        if val_start.is_empty() {
+            continue;
+        }
+        let raw_val = if let Some(after_q) = val_start.strip_prefix('"') {
+            let end = after_q.find('"').unwrap_or(after_q.len());
+            &after_q[..end]
+        } else if let Some(after_q) = val_start.strip_prefix('\'') {
+            let end = after_q.find('\'').unwrap_or(after_q.len());
+            &after_q[..end]
+        } else {
+            let end = val_start
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(val_start.len());
+            &val_start[..end]
+        };
+        if let Some(redacted) = redact_proxy_entry_or_rules(raw_val) {
+            return Some(redacted);
+        }
+    }
+    None
+}
+
+/// Scan a UTF-16LE Windows environment block (`KEY=VAL\0KEY2=VAL2\0\0`) for proxy settings only.
+/// Any credentials inside proxy URLs are redacted immediately and raw buffers are zeroized.
+pub fn scan_env_utf16_for_proxy(words: &[u16]) -> EnvProxyScan {
+    let mut scan = EnvProxyScan::default();
+    let mut pos = 0usize;
+    while pos < words.len() {
+        if words[pos] == 0 {
+            break;
+        }
+        let end = words[pos..]
+            .iter()
+            .position(|&w| w == 0)
+            .map(|off| pos + off)
+            .unwrap_or(words.len());
+
+        let entry = &words[pos..end];
+        if let Some(eq_idx) = entry.iter().position(|&w| w == b'=' as u16) {
+            let key = &entry[..eq_idx];
+            let val_slice = &entry[eq_idx + 1..];
+            if !val_slice.is_empty() {
+                if utf16_key_eq_ascii_ignore_case(key, HTTPS_PROXY_ENV_KEY) {
+                    let raw = String::from_utf16_lossy(val_slice);
+                    if let Some(redacted) = redact_proxy_url_credentials(&raw) {
+                        scan.https_proxy = Some(redacted);
+                    }
+                    let mut bytes = raw.into_bytes();
+                    zeroize_bytes(&mut bytes);
+                } else if utf16_key_eq_ascii_ignore_case(key, HTTP_PROXY_ENV_KEY) {
+                    let raw = String::from_utf16_lossy(val_slice);
+                    if let Some(redacted) = redact_proxy_url_credentials(&raw) {
+                        scan.http_proxy = Some(redacted);
+                    }
+                    let mut bytes = raw.into_bytes();
+                    zeroize_bytes(&mut bytes);
+                } else if utf16_key_eq_ascii_ignore_case(key, ALL_PROXY_ENV_KEY) {
+                    let raw = String::from_utf16_lossy(val_slice);
+                    if let Some(redacted) = redact_proxy_url_credentials(&raw) {
+                        scan.all_proxy = Some(redacted);
+                    }
+                    let mut bytes = raw.into_bytes();
+                    zeroize_bytes(&mut bytes);
+                } else if utf16_key_eq_ascii_ignore_case(key, NO_PROXY_ENV_KEY) {
+                    let val = String::from_utf16_lossy(val_slice).trim().to_string();
+                    if !val.is_empty() && val.len() <= 4096 && !val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        scan.no_proxy = Some(val);
+                    }
+                } else if utf16_key_eq_ascii_ignore_case(key, NODE_USE_ENV_PROXY_KEY) {
+                    let val = String::from_utf16_lossy(val_slice).trim().to_string();
+                    if !val.is_empty() && val.len() <= 32 && !val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                        scan.node_use_env_proxy = Some(val);
+                    }
+                }
+            }
+        }
+
+        if end >= words.len() {
+            break;
+        }
+        pos = end + 1;
+    }
+    scan
+}
+
+fn read_remote_env_utf16_with<F, R>(
     handle: HANDLE,
     env_addr: u64,
     hint_env_size: Option<usize>,
-) -> EnvCsrfScan {
+    scanner: F,
+) -> Option<R>
+where
+    F: FnOnce(&[u16]) -> R,
+{
     if env_addr == 0 {
-        return EnvCsrfScan::default();
+        return None;
     }
 
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -453,10 +670,10 @@ fn read_remote_env_csrf(
         )
     };
     if queried == 0 {
-        return EnvCsrfScan::default();
+        return None;
     }
     if mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
-        return EnvCsrfScan::default();
+        return None;
     }
 
     let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
@@ -470,7 +687,7 @@ fn read_remote_env_csrf(
     // UTF-16 alignment: round down to even number of bytes
     max_bytes &= !1;
     if max_bytes < 2 {
-        return EnvCsrfScan::default();
+        return None;
     }
 
     let mut words: Vec<u16> = Vec::with_capacity((max_bytes / 2).min(16_384));
@@ -478,6 +695,7 @@ fn read_remote_env_csrf(
     let mut offset: usize = 0;
     let mut prev_was_zero = false;
     let mut hit_double_nul = false;
+    let mut did_read = false;
 
     while offset < max_bytes && !hit_double_nul {
         let to_read = (max_bytes - offset).min(chunk.len()) & !1;
@@ -495,6 +713,7 @@ fn read_remote_env_csrf(
         if even_n == 0 {
             break;
         }
+        did_read = true;
         for pair in chunk[..even_n].chunks_exact(2) {
             let w = u16::from_le_bytes([pair[0], pair[1]]);
             words.push(w);
@@ -514,10 +733,19 @@ fn read_remote_env_csrf(
         }
     }
 
-    let scan = scan_env_utf16_for_csrf(&words);
+    let result = if did_read { Some(scanner(&words)) } else { None };
     zeroize_bytes(&mut chunk);
     zeroize_u16(&mut words);
-    scan
+    result
+}
+
+fn read_remote_env_csrf(
+    handle: HANDLE,
+    env_addr: u64,
+    hint_env_size: Option<usize>,
+) -> EnvCsrfScan {
+    read_remote_env_utf16_with(handle, env_addr, hint_env_size, scan_env_utf16_for_csrf)
+        .unwrap_or_default()
 }
 
 fn read_peb_process_params(handle: HANDLE) -> Option<(u64, RtlUserProcessParametersHead)> {
@@ -563,38 +791,40 @@ fn read_hint_env_size(
     }
 }
 
+fn read_peb_command_line(handle: HANDLE, head: &RtlUserProcessParametersHead) -> String {
+    let len_bytes = head.command_line.length as usize;
+    if len_bytes > 0
+        && len_bytes % 2 == 0
+        && len_bytes <= MAX_CMDLINE_BYTES
+        && head.command_line.buffer != 0
+    {
+        let mut raw = vec![0u8; len_bytes];
+        if let Some(read_n) = read_remote_bytes(handle, head.command_line.buffer, &mut raw) {
+            let mut units: Vec<u16> = raw[..(read_n & !1)]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let end = units.iter().position(|&w| w == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            zeroize_u16(&mut units);
+            zeroize_bytes(&mut raw);
+            text
+        } else {
+            zeroize_bytes(&mut raw);
+            String::new()
+        }
+    } else {
+        String::new()
+    }
+}
+
 /// Read `(cmd_line, csrf_token)` from a 64-bit target process's PEB -> `RTL_USER_PROCESS_PARAMETERS`.
 pub fn read_peb_cmdline_and_csrf(handle: HANDLE, scan_env_for_csrf: bool) -> (String, Option<String>) {
     let Some((params_addr, head)) = read_peb_process_params(handle) else {
         return (String::new(), None);
     };
 
-    let cmd_line = {
-        let len_bytes = head.command_line.length as usize;
-        if len_bytes > 0
-            && len_bytes % 2 == 0
-            && len_bytes <= MAX_CMDLINE_BYTES
-            && head.command_line.buffer != 0
-        {
-            let mut raw = vec![0u8; len_bytes];
-            if let Some(read_n) = read_remote_bytes(handle, head.command_line.buffer, &mut raw) {
-                let mut units: Vec<u16> = raw[..(read_n & !1)]
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                    .collect();
-                let end = units.iter().position(|&w| w == 0).unwrap_or(units.len());
-                let text = String::from_utf16_lossy(&units[..end]);
-                zeroize_u16(&mut units);
-                zeroize_bytes(&mut raw);
-                text
-            } else {
-                zeroize_bytes(&mut raw);
-                String::new()
-            }
-        } else {
-            String::new()
-        }
-    };
+    let cmd_line = read_peb_command_line(handle, &head);
 
     let mut csrf = extract_csrf_token_from_cmdline(&cmd_line);
     if csrf.is_none() && scan_env_for_csrf && head.environment != 0 {
@@ -919,6 +1149,175 @@ pub fn app_processes(prefixes: &[String]) -> Result<AppProcessesResponse, Helper
 
     processes.sort_by_key(|p| p.pid);
     Ok(AppProcessesResponse {
+        ok: true,
+        processes,
+    })
+}
+
+fn classify_proxy_inspect_kind(
+    pid: u32,
+    exe_path: &str,
+    cmd_line: &str,
+    parent_map: &HashMap<u32, u32>,
+    exe_name_map: &HashMap<u32, String>,
+) -> Option<&'static str> {
+    let exe_lower = path_file_name_lower(exe_path);
+    if exe_lower == "chrome_crashpad_handler.exe" {
+        return None;
+    }
+    if exe_lower.starts_with("language_server") {
+        return Some("language_server");
+    }
+    if exe_lower == "antigravity.exe" {
+        if !cmd_line.is_empty() {
+            if cmd_line.to_ascii_lowercase().contains("--type=") {
+                return None;
+            }
+            return Some("main");
+        }
+        let parent_is_ag = parent_map
+            .get(&pid)
+            .and_then(|ppid| exe_name_map.get(ppid))
+            .is_some_and(|pname| pname.eq_ignore_ascii_case("antigravity.exe"));
+        return if parent_is_ag { None } else { Some("main") };
+    }
+    None
+}
+
+/// Inspect redacted proxy environment variables and `--proxy-server` flags on running
+/// Antigravity main and `language_server` processes owned by the current Windows user & session.
+pub fn proxy_inspect(prefixes: &[String]) -> Result<ProxyInspectResponse, HelperError> {
+    if prefixes.is_empty() {
+        return Err(HelperError::invalid_args(
+            "proxy-inspect requires at least one non-empty --prefix",
+        ));
+    }
+    let validated_prefixes: Vec<String> = prefixes
+        .iter()
+        .map(|p| validate_close_prefix(p))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let self_user = TokenUserBuffer::from_current_process()
+        .map_err(|err| HelperError::win32("GetTokenInformation(self)", err))?;
+    let self_sid = self_user
+        .sid_ptr()
+        .ok_or_else(|| HelperError::new("WIN32_ERROR", "failed to resolve current user SID"))?;
+
+    let entries = snapshot_processes()?;
+    let process_sessions = snapshot_process_sessions();
+    let current_session_id = process_sessions.get(&std::process::id()).copied();
+    let mut parent_map: HashMap<u32, u32> = HashMap::with_capacity(entries.len());
+    let mut exe_name_map: HashMap<u32, String> = HashMap::with_capacity(entries.len());
+    for entry in &entries {
+        if entry.pid != 0 {
+            parent_map.insert(entry.pid, entry.parent_pid);
+            exe_name_map.insert(entry.pid, entry.exe_name.clone());
+        }
+    }
+
+    let mut processes = Vec::new();
+    for entry in entries {
+        let pid = entry.pid;
+        if pid == 0 {
+            continue;
+        }
+        let other_session = is_other_session(&process_sessions, current_session_id, pid);
+        if other_session {
+            continue;
+        }
+        let (handle, has_vm_read) = match open_process_for_inspect_checked(pid) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if should_fail_on_access_denied_for_session(
+                    &validated_prefixes,
+                    err,
+                    &entry.exe_name,
+                    other_session,
+                ) {
+                    return Err(HelperError::new(
+                        "ACCESS_DENIED",
+                        format!(
+                            "access denied opening matching process pid {pid} ({})",
+                            entry.exe_name
+                        ),
+                    ));
+                }
+                continue;
+            }
+        };
+        if !process_has_same_user_sid(handle.as_raw(), self_sid) {
+            continue;
+        }
+        let Some(exe_path) = query_process_exe_path(handle.as_raw()) else {
+            continue;
+        };
+        if !validated_prefixes
+            .iter()
+            .any(|p| path_matches_prefix(&exe_path, p))
+        {
+            continue;
+        }
+        let exe_lower = path_file_name_lower(&exe_path);
+        if exe_lower != "antigravity.exe" && !exe_lower.starts_with("language_server") {
+            continue;
+        }
+
+        let peb_params = if has_vm_read {
+            read_peb_process_params(handle.as_raw())
+        } else {
+            None
+        };
+        let cmd_line = peb_params
+            .as_ref()
+            .map(|(_, head)| read_peb_command_line(handle.as_raw(), head))
+            .unwrap_or_default();
+
+        let Some(kind) = classify_proxy_inspect_kind(
+            pid,
+            &exe_path,
+            &cmd_line,
+            &parent_map,
+            &exe_name_map,
+        ) else {
+            continue;
+        };
+
+        let cli_proxy_server = extract_cli_proxy_server(&cmd_line);
+        let env_scan = peb_params.and_then(|(params_addr, head)| {
+            if head.environment == 0 {
+                return None;
+            }
+            let hint_env_size = read_hint_env_size(handle.as_raw(), params_addr, &head);
+            read_remote_env_utf16_with(
+                handle.as_raw(),
+                head.environment,
+                hint_env_size,
+                scan_env_utf16_for_proxy,
+            )
+        });
+
+        let (env_readable, scan) = match env_scan {
+            Some(s) => (true, s),
+            None => (false, EnvProxyScan::default()),
+        };
+
+        processes.push(ProxyProcessInfo {
+            pid,
+            ppid: entry.parent_pid,
+            kind: kind.to_string(),
+            exe_path,
+            env_readable,
+            https_proxy: scan.https_proxy,
+            http_proxy: scan.http_proxy,
+            all_proxy: scan.all_proxy,
+            no_proxy: scan.no_proxy,
+            node_use_env_proxy: scan.node_use_env_proxy,
+            cli_proxy_server,
+        });
+    }
+
+    processes.sort_by_key(|p| p.pid);
+    Ok(ProxyInspectResponse {
         ok: true,
         processes,
     })
@@ -2145,6 +2544,127 @@ mod tests {
         assert!(
             sessions.contains_key(&std::process::id()),
             "expected NtQuerySystemInformation to include current test pid"
+        );
+    }
+
+    #[test]
+    fn proxy_env_scanner_redacts_credentials_and_ignores_unrelated_vars() {
+        let block = "SECRET_TOKEN=topsecret\0https_proxy=http://alice:s3cr3t@127.0.0.1:10808/\0HTTP_PROXY=http://127.0.0.1:7890\0ALL_PROXY=socks5://bob:pw@127.0.0.1:10808\0NO_PROXY=127.0.0.1,localhost,::1\0NODE_USE_ENV_PROXY=1\0\0";
+        let words: Vec<u16> = block.encode_utf16().collect();
+        let scan = scan_env_utf16_for_proxy(&words);
+        assert_eq!(scan.https_proxy.as_deref(), Some("http://127.0.0.1:10808/"));
+        assert_eq!(scan.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(scan.all_proxy.as_deref(), Some("socks5://127.0.0.1:10808"));
+        assert_eq!(scan.no_proxy.as_deref(), Some("127.0.0.1,localhost,::1"));
+        assert_eq!(scan.node_use_env_proxy.as_deref(), Some("1"));
+        let serialized = serde_json::to_string(&ProxyProcessInfo {
+            pid: 42,
+            ppid: 1,
+            kind: "main".to_string(),
+            exe_path: r"C:\Programs\Antigravity\Antigravity.exe".to_string(),
+            env_readable: true,
+            https_proxy: scan.https_proxy,
+            http_proxy: scan.http_proxy,
+            all_proxy: scan.all_proxy,
+            no_proxy: scan.no_proxy,
+            node_use_env_proxy: scan.node_use_env_proxy,
+            cli_proxy_server: extract_cli_proxy_server(
+                r#""C:\Antigravity.exe" --remote-debugging-port=0 --proxy-server=http://alice:s3cr3t@127.0.0.1:7890"#,
+            ),
+        })
+        .unwrap();
+        assert!(!serialized.contains("s3cr3t"));
+        assert!(!serialized.contains("alice"));
+        assert!(!serialized.contains("topsecret"));
+        assert!(serialized.contains(r#""cliProxyServer":"http://127.0.0.1:7890""#));
+    }
+
+    #[test]
+    fn extract_cli_proxy_server_handles_rules_quotes_and_redaction() {
+        assert_eq!(
+            extract_cli_proxy_server(
+                r#"Antigravity.exe --proxy-server="http=u:p@127.0.0.1:7890;https=u:p@127.0.0.1:7891""#
+            )
+            .as_deref(),
+            Some("http=127.0.0.1:7890;https=127.0.0.1:7891")
+        );
+        assert_eq!(
+            extract_cli_proxy_server("Antigravity.exe --remote-debugging-port=0"),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_proxy_inspect_kind_selects_main_and_language_server_only() {
+        let mut parents = HashMap::new();
+        let mut names = HashMap::new();
+        parents.insert(10, 1);
+        parents.insert(11, 10);
+        parents.insert(12, 10);
+        names.insert(1, "explorer.exe".to_string());
+        names.insert(10, "Antigravity.exe".to_string());
+        names.insert(11, "Antigravity.exe".to_string());
+        names.insert(12, "language_server_windows_x64.exe".to_string());
+
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                10,
+                r"C:\Antigravity\Antigravity.exe",
+                r#""C:\Antigravity\Antigravity.exe" --remote-debugging-port=0"#,
+                &parents,
+                &names
+            ),
+            Some("main")
+        );
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                11,
+                r"C:\Antigravity\Antigravity.exe",
+                r#""C:\Antigravity\Antigravity.exe" --type=renderer"#,
+                &parents,
+                &names
+            ),
+            None
+        );
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                11,
+                r"C:\Antigravity\Antigravity.exe",
+                "",
+                &parents,
+                &names
+            ),
+            None
+        );
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                10,
+                r"C:\Antigravity\Antigravity.exe",
+                "",
+                &parents,
+                &names
+            ),
+            Some("main")
+        );
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                12,
+                r"C:\Antigravity\resources\language_server_windows_x64.exe",
+                "",
+                &parents,
+                &names
+            ),
+            Some("language_server")
+        );
+        assert_eq!(
+            classify_proxy_inspect_kind(
+                13,
+                r"C:\Antigravity\chrome_crashpad_handler.exe",
+                "",
+                &parents,
+                &names
+            ),
+            None
         );
     }
 }

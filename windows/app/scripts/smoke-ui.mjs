@@ -648,15 +648,21 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           return { ok: true, state: 'safe', running: false, appRunning: false, uiRunning: false, stableRunning: false, insidersRunning: false, detachedDaemonCount: 0, safe: true };
         case 'proxy_get':
           return { ok: true, proxy: { ...state.proxy }, ...state.proxy };
-        case 'proxy_set':
+        case 'proxy_set': {
+          const nextMode = payload.mode || 'off';
+          const nextManual = payload.manualUrl || '';
+          const nextEffective = nextMode === 'manual' ? (nextManual || null) : null;
+          const isMismatch = nextEffective === 'http://127.0.0.1:10808';
           state.proxy = {
-            mode: payload.mode || 'off',
-            manualUrl: payload.manualUrl || '',
-            effectiveUrl: payload.mode === 'manual' ? (payload.manualUrl || null) : null,
-            source: payload.mode || 'off',
-            runningState: 'matched',
+            mode: nextMode,
+            manualUrl: nextManual,
+            effectiveUrl: nextEffective,
+            source: nextMode,
+            runningState: nextMode === 'off' ? undefined : (isMismatch ? 'mismatch' : 'matched'),
+            runningActualUrl: nextMode === 'off' ? null : (isMismatch ? 'http://127.0.0.1:7890' : nextEffective),
           };
           return { ok: true, proxy: { ...state.proxy }, ...state.proxy };
+        }
         case 'dictionary_sync_status':
           return { ok: true, status: { ...state.dictionarySync } };
         case 'dictionary_sync_set':
@@ -1214,6 +1220,53 @@ async function runSmoke({ screenshotDir = null } = {}) {
       })()`);
       await waitUntil(async () => main.evaluate(`Array.from(document.querySelectorAll('button[role="switch"]')).some(b => /词典|Dictionary/i.test(b.getAttribute('aria-label') || '') && b.getAttribute('aria-checked') === 'false')`), 5000, 'dictionary_sync_set off');
       await assertViewHealthy(main, '设置页-词典热同步交互', mainErrors);
+
+      // Verify Windows proxy runningState rendering (matched hides relaunch; mismatch shows actualUrl + relaunch)
+      const proxySelectReady = await main.evaluate(`(() => {
+        const sel = Array.from(document.querySelectorAll('select')).find(s => /代理转发|Proxy Forwarding/i.test(s.getAttribute('aria-label') || ''));
+        if (!sel) return false;
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, 'manual');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
+      })()`);
+      assert.equal(proxySelectReady, true, '设置页未找到代理模式选择器');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('input[aria-label="手动代理地址"]'))`), 5000, 'manual proxy input visible');
+
+      await main.evaluate(`(() => {
+        const input = document.querySelector('input[aria-label="手动代理地址"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'http://127.0.0.1:7890');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await main.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('button')).find(b => (b.textContent || '').trim() === '应用');
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('当前生效：http://127.0.0.1:7890') && !Array.from(document.querySelectorAll('button')).some(b => /安全重启生效/.test(b.textContent || ''))`), 5000, 'proxy matched hides relaunch');
+
+      await main.evaluate(`(() => {
+        const input = document.querySelector('input[aria-label="手动代理地址"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, 'http://127.0.0.1:10808');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await main.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('button')).find(b => (b.textContent || '').trim() === '应用');
+        btn?.click();
+      })()`);
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('代理已变更为 http://127.0.0.1:10808（当前进程：http://127.0.0.1:7890）') && Array.from(document.querySelectorAll('button')).some(b => /安全重启生效/.test(b.textContent || ''))`), 5000, 'proxy mismatch shows actualUrl and relaunch');
+
+      // Restore proxy mode back to off
+      await main.evaluate(`(() => {
+        const sel = Array.from(document.querySelectorAll('select')).find(s => /代理转发|Proxy Forwarding/i.test(s.getAttribute('aria-label') || ''));
+        if (!sel) return;
+        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+        setter.call(sel, 'off');
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      })()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('input[aria-label="手动代理地址"]')`), 5000, 'proxy restored to off');
+      await assertViewHealthy(main, '设置页-代理状态分流', mainErrors);
 
       // Switch language to English and verify live i18n update
       const switchedEn = await main.evaluate(`(() => {

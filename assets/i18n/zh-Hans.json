@@ -113,6 +113,7 @@
     "settings.proxy.status.missing_manual": "已配置代理 {url}，但当前 Antigravity 未加载代理，点击安全重启生效",
     "settings.proxy.status.mismatch": "代理已变更为 {expected}（当前进程：{actual}），点击安全重启生效",
     "settings.proxy.status.overridden_by_shell": "检测到 Shell 配置（如 ~/.zshrc）覆盖了代理：{actual}（期望 {expected}）",
+    "settings.proxy.status.unknown_running": "目标代理：{url} · 暂无法读取 Antigravity 进程代理状态，可点击安全重启确保生效",
     "settings.proxy.status.system_not_configured": "当前未检测到 macOS HTTP/HTTPS 系统代理，请先在代理工具开启系统代理或改用「手动指定」",
     "settings.proxy.status.system_pac": "当前系统代理为 PAC 模式，暂不支持直接解析；建议改用「手动指定」填入本地 HTTP 端口",
     "settings.proxy.status.system_socks_only": "当前系统代理仅开启了 SOCKS5，建议开启代理工具的 HTTP 端口或改用「手动指定」",

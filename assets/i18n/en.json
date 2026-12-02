@@ -113,6 +113,7 @@
     "settings.proxy.status.missing_manual": "Manual proxy {url} configured, but Antigravity has no proxy loaded. Relaunch to apply.",
     "settings.proxy.status.mismatch": "Proxy changed to {expected} (running: {actual}). Relaunch to apply.",
     "settings.proxy.status.overridden_by_shell": "Shell profile (e.g. ~/.zshrc) overrode proxy to {actual} (expected {expected})",
+    "settings.proxy.status.unknown_running": "Target proxy: {url} · Unable to inspect running Antigravity proxy state. Relaunch to ensure it applies.",
     "settings.proxy.status.system_not_configured": "No macOS HTTP/HTTPS system proxy detected. Enable System Proxy in your proxy app or use Manual Proxy.",
     "settings.proxy.status.system_pac": "System proxy uses PAC mode, which is not supported directly. Switch to Manual Proxy with your local HTTP port.",
     "settings.proxy.status.system_socks_only": "System proxy only has SOCKS5 enabled. Enable your proxy app's HTTP port or use Manual Proxy.",

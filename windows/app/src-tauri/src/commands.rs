@@ -1,6 +1,8 @@
 use crate::antigravity::{
-    get_antigravity_info, is_antigravity_running, launch_antigravity, quit_antigravity_detailed,
-    safe_relaunch_antigravity, AntigravityInfo, GracefulCloseOutcome, SafeRelaunchResult,
+    get_antigravity_info, inspect_running_antigravity_proxy, is_antigravity_running,
+    launch_antigravity, quit_antigravity_detailed, resolve_launch_proxy_plan,
+    safe_relaunch_antigravity, AntigravityInfo, GracefulCloseOutcome, RunningProxyInspection,
+    SafeRelaunchResult,
 };
 use crate::autostart;
 use crate::backend::BackendManager;
@@ -94,17 +96,101 @@ fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
     if is_mutating { Some(cmd) } else { None }
 }
 
+fn enrich_proxy_reply_with<F>(reply: &mut Value, state_dir: &Path, inspect_fn: F)
+where
+    F: FnOnce(&str, &str) -> RunningProxyInspection,
+{
+    if reply.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let Some(proxy_obj) = reply.get_mut("proxy").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let mode = proxy_obj
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("off");
+    let effective = proxy_obj
+        .get("effectiveUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if !matches!(mode, "system" | "manual") {
+        proxy_obj.remove("runningState");
+        proxy_obj.remove("runningActualUrl");
+        return;
+    }
+    let Some(effective_url) = effective else {
+        proxy_obj.remove("runningState");
+        proxy_obj.remove("runningActualUrl");
+        return;
+    };
+
+    // Prefer separate HTTP/HTTPS endpoints from Windows registry/env when system mode matches,
+    // otherwise use the authoritative `effectiveUrl` returned by `proxy_get`/`proxy_set`
+    // (critical right after `proxy_set` before `config.json` is patched by the UI).
+    let (expected_http, expected_https) = if mode == "system" {
+        if let Some(plan) = resolve_launch_proxy_plan(Some(state_dir)) {
+            (plan.http_url, plan.https_url)
+        } else {
+            (effective_url.clone(), effective_url.clone())
+        }
+    } else {
+        (effective_url.clone(), effective_url.clone())
+    };
+
+    let inspected = inspect_fn(&expected_http, &expected_https);
+    proxy_obj.insert(
+        "runningState".to_string(),
+        Value::String(inspected.running_state),
+    );
+    match inspected.actual_url {
+        Some(url) if !url.is_empty() => {
+            proxy_obj.insert("runningActualUrl".to_string(), Value::String(url));
+        }
+        _ => {
+            proxy_obj.remove("runningActualUrl");
+        }
+    }
+}
+
+fn enrich_proxy_reply_with_running_state(
+    reply: &mut Value,
+    resource_dir: Option<&Path>,
+    state_dir: &Path,
+) {
+    enrich_proxy_reply_with(reply, state_dir, |expected_http, expected_https| {
+        inspect_running_antigravity_proxy(resource_dir, expected_http, expected_https)
+    });
+}
+
 #[tauri::command]
 pub async fn backend_request(
     app: AppHandle,
     backend: State<'_, Arc<BackendManager>>,
     payload: Value,
 ) -> Result<Value, String> {
+    let cmd_name = payload
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
     let mutating_cmd = is_backend_mutating_command(&payload).map(str::to_string);
     let mgr = Arc::clone(backend.inner());
-    let res = tokio::task::spawn_blocking(move || mgr.request(payload))
-        .await
-        .map_err(|e| format!("后台任务调度失败: {}", e))??;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut reply = mgr.request(payload)?;
+        if matches!(cmd_name.as_deref(), Some("proxy_get" | "proxy_set")) {
+            enrich_proxy_reply_with_running_state(
+                &mut reply,
+                mgr.resource_dir(),
+                mgr.state_dir.as_path(),
+            );
+        }
+        Ok::<Value, String>(reply)
+    })
+    .await
+    .map_err(|e| format!("后台任务调度失败: {}", e))??;
     if let Some(cmd) = mutating_cmd {
         if res.get("ok").and_then(|v| v.as_bool()) != Some(false) {
             let _ = app.emit(
@@ -1447,6 +1533,45 @@ mod tests {
         assert!(is_path_within_state_dir(&inside_uncreated, &uncreated_state));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_reply_enrichment_injects_running_state_and_actual_url() {
+        let dir = std::env::temp_dir();
+        let mut reply = serde_json::json!({
+            "ok": true,
+            "proxy": {
+                "mode": "manual",
+                "manualUrl": "http://127.0.0.1:7890",
+                "effectiveUrl": "http://127.0.0.1:7890",
+                "source": "manual"
+            }
+        });
+        enrich_proxy_reply_with(&mut reply, &dir, |http, https| {
+            assert_eq!(http, "http://127.0.0.1:7890");
+            assert_eq!(https, "http://127.0.0.1:7890");
+            RunningProxyInspection {
+                running_state: "mismatch".to_string(),
+                actual_url: Some("http://127.0.0.1:10808".to_string()),
+            }
+        });
+        assert_eq!(reply["proxy"]["runningState"], "mismatch");
+        assert_eq!(reply["proxy"]["runningActualUrl"], "http://127.0.0.1:10808");
+
+        let mut off_reply = serde_json::json!({
+            "ok": true,
+            "proxy": {
+                "mode": "off",
+                "manualUrl": "",
+                "effectiveUrl": null,
+                "source": "off",
+                "runningState": "stale"
+            }
+        });
+        enrich_proxy_reply_with(&mut off_reply, &dir, |_, _| {
+            panic!("off mode must not invoke proxy inspector");
+        });
+        assert!(off_reply["proxy"].get("runningState").is_none());
     }
 
 }

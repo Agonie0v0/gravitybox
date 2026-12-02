@@ -20,7 +20,8 @@ export interface ProxyInfo {
   manualUrl: string;
   effectiveUrl: string | null;
   source: EffectiveProxySource;
-  runningState?: 'matched' | 'missing' | 'mismatch' | 'overridden' | 'unknown' | string;
+  runningState?: 'not_running' | 'matched' | 'missing' | 'mismatch' | 'overridden' | 'unknown' | string;
+  runningActualUrl?: string | null;
 }
 
 export interface ReleaseUpdateCheckReply {
