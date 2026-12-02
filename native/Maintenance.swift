@@ -231,7 +231,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         statefulLegendLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         protectedLegendLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
-        let textCompressionPriority = NSLayoutConstraint.Priority(740)
+        let textCompressionPriority = NSLayoutConstraint.Priority(480)
         for lbl in [
             reclaimableTitleLabel, heroSubtitleLabel,
             safeLegendLabel, statefulLegendLabel, protectedLegendLabel,
@@ -364,19 +364,26 @@ final class CachePage: NSObject, NSPopoverDelegate {
         scopeCard.cornerRadius = Design.Radius.card
 
         // 3. Safety & Single-Click Undo Footer Card (0pt horizontal trigger wrapper preserves full width budget)
+        recoveryTitleLabel.lineBreakMode = .byTruncatingTail
+        recoveryTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        recoverySubtitleLabel.lineBreakMode = .byTruncatingTail
+        recoverySubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let recoveryTextCol = vertical([recoveryTitleLabel, recoverySubtitleLabel], spacing: 2)
         recoveryTextCol.alignment = .leading
         recoveryTextCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        recoveryTextCol.setContentCompressionResistancePriority(textCompressionPriority, for: .horizontal)
+        recoveryTextCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(recoveryTitleLabel, in: recoveryTextCol)
+        fillWidth(recoverySubtitleLabel, in: recoveryTextCol)
 
         let recoveryLeadRow = horizontal([recoveryIconBox, recoveryTextCol], spacing: 11)
         recoveryLeadRow.alignment = .centerY
+        recoveryLeadRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         recoveryTriggerView = MaintenanceInteractiveGroup(
             content: recoveryLeadRow,
             accessibilityLabel: L10n.t("maintenance.popover.protected_a11y")
         )
         recoveryTriggerView.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        recoveryTriggerView.setContentCompressionResistancePriority(textCompressionPriority, for: .horizontal)
+        recoveryTriggerView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let recoveryActions = horizontal([restoreLatestButton, openTrashButton], spacing: 8)
         recoveryActions.detachesHiddenViews = true

@@ -178,7 +178,7 @@ export function MainWindow() {
                 fontSize: 12.5,
                 height: 32,
                 background: 'var(--blue-soft)',
-                color: 'var(--blue)',
+                color: 'var(--blue-text)',
                 fontWeight: 600,
               }}
               onClick={openUpdateModal}
@@ -248,11 +248,13 @@ export function MainWindow() {
               </div>
               <button
                 type="button"
+                className="gb-focusable"
                 onClick={openReleasePage}
                 style={{
                   border: 'none',
+                  borderRadius: 4,
                   background: 'transparent',
-                  color: 'var(--blue)',
+                  color: 'var(--blue-text)',
                   fontSize: 12,
                   fontWeight: 500,
                   cursor: 'pointer',

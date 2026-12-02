@@ -137,6 +137,13 @@ final class UsageEventCard: NSView {
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
     }()
+    private static let modelParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingMiddle
+        style.allowsDefaultTighteningForTruncation = true
+        return style
+    }()
+    private var accountMinWidthConstraint: NSLayoutConstraint!
     deinit { hoverMotion.cancel() }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -145,12 +152,15 @@ final class UsageEventCard: NSView {
         modelLabel.lineBreakMode = .byTruncatingMiddle
         modelLabel.cell?.wraps = false
         modelLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        modelLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(700), for: .horizontal)
+        modelLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(500), for: .horizontal)
         modelLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        let modelMinWidth = modelLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+        modelMinWidth.priority = NSLayoutConstraint.Priority(510)
+        modelMinWidth.isActive = true
 
         sshTag.identifier = NSUserInterfaceItemIdentifier("usage-event-ssh-tag")
         sshTag.isHidden = true
-        let sshMaxWidth = sshTag.widthAnchor.constraint(lessThanOrEqualToConstant: 160)
+        let sshMaxWidth = sshTag.widthAnchor.constraint(lessThanOrEqualToConstant: 118)
         sshMaxWidth.priority = NSLayoutConstraint.Priority(740)
         sshMaxWidth.isActive = true
 
@@ -163,8 +173,11 @@ final class UsageEventCard: NSView {
         accountLabel.isHidden = true
         accountLabel.toolTip = nil
         accountLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        accountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        accountLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(560), for: .horizontal)
         accountLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        accountMinWidthConstraint = accountLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        accountMinWidthConstraint.priority = NSLayoutConstraint.Priority(600)
+        accountMinWidthConstraint.isActive = false
 
         speedLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         speedLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -241,6 +254,7 @@ final class UsageEventCard: NSView {
         sshTag.isHidden = true
         localBadge.isHidden = true
         accountLabel.isHidden = true
+        accountMinWidthConstraint.isActive = false
         accountLabel.stringValue = ""
         accountLabel.toolTip = nil
         accountLabel.setAccessibilityHelp(nil)
@@ -271,7 +285,8 @@ final class UsageEventCard: NSView {
         if !highlight.isEmpty, let range = model.range(of: highlight, options: .caseInsensitive) {
             let attr = NSMutableAttributedString(string: model, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: Design.primary
+                .foregroundColor: Design.primary,
+                .paragraphStyle: Self.modelParagraphStyle
             ])
             let nsRange = NSRange(range, in: model)
             attr.addAttributes([
@@ -280,7 +295,11 @@ final class UsageEventCard: NSView {
             ], range: nsRange)
             modelLabel.attributedStringValue = attr
         } else {
-            modelLabel.attributedStringValue = NSAttributedString(string: model, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.labelColor])
+            modelLabel.attributedStringValue = NSAttributedString(string: model, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: Self.modelParagraphStyle
+            ])
         }
         modelLabel.setAccessibilityLabel(model)
         if let copyId = rawModelId {
@@ -338,6 +357,7 @@ final class UsageEventCard: NSView {
                 accountLabel.setAccessibilityHelp(nil)
             }
             accountLabel.isHidden = false
+            accountMinWidthConstraint.isActive = true
         } else if isSsh || rawConfidence == "unknown" {
             let unattributed = L10n.t("usage_event.env.unattributed_account")
             accountLabel.stringValue = unattributed
@@ -345,10 +365,12 @@ final class UsageEventCard: NSView {
             accountLabel.setAccessibilityLabel(unattributed)
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = false
+            accountMinWidthConstraint.isActive = true
         } else {
             accountLabel.stringValue = ""
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = true
+            accountMinWidthConstraint.isActive = false
         }
     }
 }

@@ -44,7 +44,7 @@ import {
   parseHourIndex,
   sortModelsByUsage,
 } from '../lib/format';
-import { formatBarTitle, parseQuotaContract } from '../lib/quota';
+import { formatBarTitleParts, parseQuotaContract } from '../lib/quota';
 import {
   fuseAccountWithSshHosts,
   normalizeSshEnvironment,
@@ -592,7 +592,7 @@ export function TrayWindow() {
                   className={`gb-segmented-btn ${periodIdx === idx ? 'active' : ''}`}
                   style={
                     periodIdx === idx
-                      ? { background: 'var(--blue-soft)', color: 'var(--blue)', boxShadow: 'none' }
+                      ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', boxShadow: 'none' }
                       : undefined
                   }
                   onClick={() => selectPeriod(idx)}
@@ -749,7 +749,7 @@ export function TrayWindow() {
                       fontSize: 11,
                       borderRadius: 6,
                       background: metric === 'tokens' ? 'var(--blue-soft)' : 'transparent',
-                      color: metric === 'tokens' ? 'var(--blue)' : 'var(--text-secondary)',
+                      color: metric === 'tokens' ? 'var(--blue-text)' : 'var(--text-secondary)',
                       fontWeight: metric === 'tokens' ? 600 : 500,
                     }}
                     onClick={() => selectMetric('tokens')}
@@ -765,7 +765,7 @@ export function TrayWindow() {
                       fontSize: 11,
                       borderRadius: 6,
                       background: metric === 'requests' ? 'var(--blue-soft)' : 'transparent',
-                      color: metric === 'requests' ? 'var(--blue)' : 'var(--text-secondary)',
+                      color: metric === 'requests' ? 'var(--blue-text)' : 'var(--text-secondary)',
                       fontWeight: metric === 'requests' ? 600 : 500,
                     }}
                     onClick={() => selectMetric('requests')}
@@ -978,7 +978,7 @@ export function TrayWindow() {
                             style={{ maxWidth: 120 }}
                             title={selectedQuotaSshHost.hostLabel}
                           >
-                            {t(sshStateI18nKey(selectedQuotaSshHost.state))}
+                            <span className="gb-ellipsis-text">{t(sshStateI18nKey(selectedQuotaSshHost.state))}</span>
                           </span>
                         )}
                         <button
@@ -1201,16 +1201,20 @@ export function TrayWindow() {
                         <div className="gb-divider" />
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                           {contract.displayGroups.map((group) =>
-                            group.windows.map((win) => (
-                              <QuotaMeterRow
-                                key={`${group.key}-${win.id}`}
-                                title={formatBarTitle(group, win, locale)}
-                                showBrands={false}
-                                window={win}
-                                isDark={isDark}
-                                compact
-                              />
-                            )),
+                            group.windows.map((win) => {
+                              const parts = formatBarTitleParts(group, win);
+                              return (
+                                <QuotaMeterRow
+                                  key={`${group.key}-${win.id}`}
+                                  title={parts.modelName}
+                                  periodSuffix={parts.periodLabel}
+                                  showBrands={false}
+                                  window={win}
+                                  isDark={isDark}
+                                  compact
+                                />
+                              );
+                            }),
                           )}
                         </div>
                         {needsAuth && (

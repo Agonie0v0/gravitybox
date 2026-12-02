@@ -180,12 +180,14 @@ export function computeUpwardPopoverPosition(
   const maxAllowedHeight = Math.max(0, realMaxSpace);
 
   // 7. 指示小三角平直底边避障计算 (小三角半宽 7px, 圆角半径 borderRadius)
+  const roundedLeft = Math.round(clampedLeft);
   const safeWidthForArrow = Math.max(1, effectivePopoverWidth);
   const minArrow = Math.min(borderRadius + 7, safeWidthForArrow / 2);
   const maxArrow = Math.max(minArrow, safeWidthForArrow - minArrow);
-  const rawArrowPixel = capsuleCenterX - clampedLeft;
+  const rawArrowPixel = capsuleCenterX - roundedLeft;
   const clampedArrowPixel = Math.max(minArrow, Math.min(rawArrowPixel, maxArrow));
   const arrowOffsetPercent = Number(((clampedArrowPixel / safeWidthForArrow) * 100).toFixed(1));
+  const arrowPixelOffset = Math.round(clampedArrowPixel * 2) / 2;
 
   // 8. 判定对齐模式
   let alignment = 'center';
@@ -196,14 +198,14 @@ export function computeUpwardPopoverPosition(
   }
 
   return {
-    left: Math.round(clampedLeft),
+    left: roundedLeft,
     bottom: Math.round(bottom),
     top: Math.round(top),
     direction,
     width: Math.round(effectivePopoverWidth),
     maxHeight: Math.round(maxAllowedHeight),
     arrowOffsetPercent,
-    arrowPixelOffset: Math.round(clampedArrowPixel),
+    arrowPixelOffset,
     alignment,
   };
 }
@@ -266,7 +268,16 @@ export function applyPopoverGeometry(popoverEl, arrowEl, pos, options = {}) {
   }
 
   if (arrowEl) {
-    arrowEl.style.left = `${pos.arrowPixelOffset}px`;
+    const win = typeof window !== 'undefined' ? window : globalThis.window;
+    let borderLeft = 0;
+    if (typeof win?.getComputedStyle === 'function') {
+      try {
+        const parsed = parseFloat(win.getComputedStyle(popoverEl)?.borderLeftWidth || '0');
+        if (Number.isFinite(parsed) && parsed > 0) borderLeft = parsed;
+      } catch {}
+    }
+    const adjustedArrowLeft = Math.round((pos.arrowPixelOffset - borderLeft) * 2) / 2;
+    arrowEl.style.left = `${adjustedArrowLeft}px`;
   }
 
   // 包含块偏置校准：若宿主父级存在 transform/filter/contain 导致 fixed 相对非视口定位，立即补偿差值

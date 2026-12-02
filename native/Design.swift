@@ -138,6 +138,7 @@ enum Design {
     static let chartTooltipBorder = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.12) }
 
     static func isInPopover(_ view: NSView?) -> Bool {
+        if view?.window?.className.contains("Popover") == true { return true }
         var cur = view?.superview
         while let v = cur {
             if let vev = v as? NSVisualEffectView, vev.material == .popover { return true }
@@ -570,11 +571,27 @@ final class MetricCardBox: NSBox {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { hoverMotion.cancel() }
+        if window == nil {
+            hoverMotion.cancel()
+            if hovered { hovered = false }
+            hoverMotion.cancel()
+            hoverProgress = 0
+            borderColor = Design.border
+            chevronView?.contentTintColor = Design.dynamicAlpha(Design.secondary, 0.55)
+            needsDisplay = true
+        }
     }
     var hovered = false {
         didSet {
             guard oldValue != hovered, clickTarget != nil, clickAction != nil else { return }
+            guard window != nil else {
+                hoverMotion.cancel()
+                hoverProgress = 0
+                borderColor = Design.border
+                chevronView?.contentTintColor = Design.dynamicAlpha(Design.secondary, 0.55)
+                needsDisplay = true
+                return
+            }
             let target: CGFloat = hovered ? 1.0 : 0.0
             hoverMotion.animate(in: self, from: hoverProgress, to: target, curve: .hover, threshold: 0.04) { [weak self] val in
                 guard let self else { return }

@@ -568,27 +568,14 @@ export function UsageLogModal({
               {exportMenuOpen && !loading && !exporting && rows.length > 0 && (
                 <div
                   role="menu"
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 4px)',
-                    minWidth: 148,
-                    padding: 4,
-                    borderRadius: 10,
-                    background: 'var(--card-elevated, var(--surface))',
-                    border: '1px solid var(--border)',
-                    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.18)',
-                    zIndex: 40,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                  }}
+                  className="gb-dropdown"
+                  data-testid="win-usage-log-export-menu"
+                  style={{ minWidth: 152 }}
                 >
                   <button
                     type="button"
                     role="menuitem"
-                    className="gb-btn gb-btn-ghost gb-btn-sm"
-                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    className="gb-dropdown-item"
                     onClick={() => void handleExport('json')}
                   >
                     {t('usage.export.json')}
@@ -596,8 +583,7 @@ export function UsageLogModal({
                   <button
                     type="button"
                     role="menuitem"
-                    className="gb-btn gb-btn-ghost gb-btn-sm"
-                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    className="gb-dropdown-item"
                     onClick={() => void handleExport('csv')}
                   >
                     {t('usage.export.csv')}
@@ -853,7 +839,7 @@ export function UsageLogModal({
                               : accountBadgeText
                           }
                         >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{accountBadgeText}</span>
+                          <span className="gb-ellipsis-text">{accountBadgeText}</span>
                           {isInferredAccount && (
                             <Info
                               size={10}

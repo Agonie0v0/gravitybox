@@ -128,14 +128,14 @@ body,
 }
 
 .gb-btn-primary {
-  background: var(--blue);
+  background: var(--blue-fill);
   color: #ffffff;
   border-color: transparent;
   box-shadow: 0 1px 3px rgba(0, 100, 220, 0.28);
 }
 
 .gb-btn-primary:hover:not(:disabled) {
-  background: var(--blue-bright);
+  background: var(--blue-fill-hover);
   border-color: transparent;
 }
 
@@ -237,7 +237,8 @@ body,
   .gb-fade-in,
   .gb-dropdown,
   .gb-modal-overlay,
-  .gb-calendar-popover {
+  .gb-calendar-popover,
+  .gb-custom-range-popover {
     animation: none !important;
   }
   .gb-btn,
@@ -367,7 +368,7 @@ body,
 
 .gb-pill-blue {
   background: var(--blue-soft);
-  color: var(--blue);
+  color: var(--blue-text);
   border: 0.5px solid var(--blue-border);
 }
 
@@ -470,7 +471,7 @@ body,
   top: calc(100% + 5px);
   right: 0;
   min-width: 168px;
-  background: var(--card);
+  background: var(--card-elevated);
   border: 0.5px solid var(--border-strong);
   border-radius: 10px;
   padding: 4px;
@@ -498,7 +499,7 @@ body,
 
 .gb-dropdown-item:hover:not(:disabled) {
   background: var(--blue-soft);
-  color: var(--blue);
+  color: var(--blue-text);
 }
 
 .gb-dropdown-item.danger:hover:not(:disabled) {
@@ -1118,12 +1119,12 @@ body,
 }
 
 .gb-calendar-day.is-today:not(.is-selected) {
-  color: var(--blue);
+  color: var(--blue-text);
   font-weight: 600;
 }
 
 .gb-calendar-day.is-paired:not(.is-selected) {
-  color: var(--blue);
+  color: var(--blue-text);
   font-weight: 600;
 }
 
@@ -1170,7 +1171,7 @@ body,
 }
 
 .gb-calendar-day.is-selected .gb-calendar-day-circle {
-  background: var(--blue);
+  background: var(--blue-fill);
   box-shadow:
     0 1.5px 4px rgba(0, 100, 220, 0.28),
     inset 0 0.75px 0 rgba(255, 255, 255, 0.35);
@@ -1178,7 +1179,7 @@ body,
 
 [data-theme="dark"] .gb-calendar-day.is-selected .gb-calendar-day-circle {
   box-shadow:
-    0 1.5px 4px rgba(10, 132, 255, 0.38),
+    0 1.5px 4px rgba(0, 110, 224, 0.38),
     inset 0 0.75px 0 rgba(255, 255, 255, 0.30);
 }
 
@@ -1190,9 +1191,69 @@ body,
   height: 3px;
   border-radius: 50%;
   transform: translateX(-50%);
-  background: var(--blue);
+  background: var(--blue-text);
 }
 
 .gb-calendar-day.is-today:not(.is-selected) .gb-calendar-day-num {
   transform: translateY(-1px);
+}
+
+/* Hybrid Custom Date Range Popover (Portal + shared DatePicker calendar grid) */
+.gb-custom-range-popover {
+  position: fixed;
+  z-index: 950;
+  width: 524px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  border-radius: 12px;
+  background: var(--card-elevated);
+  border: 0.75px solid var(--border-strong);
+  box-shadow:
+    0 18px 44px rgba(13, 20, 41, 0.22),
+    0 2px 8px rgba(13, 20, 41, 0.08);
+  overflow: hidden;
+  animation: gb-fade-in 120ms ease-out;
+  user-select: none;
+}
+
+[data-theme="dark"] .gb-custom-range-popover {
+  box-shadow:
+    0 18px 48px rgba(0, 0, 0, 0.56),
+    0 2px 10px rgba(0, 0, 0, 0.28);
+}
+
+.gb-custom-range-item {
+  width: 100%;
+  border: none;
+  border-radius: 7px;
+  padding: 6px 8px;
+  background: transparent;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.gb-custom-range-item:hover:not(:disabled):not(.is-selected) {
+  background: var(--nav-hover-bg);
+}
+
+.gb-custom-range-item.is-selected {
+  background: var(--blue-soft);
+  color: var(--blue-text);
+}
+
+.gb-custom-range-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.gb-custom-range-item:focus-visible {
+  outline: 2px solid var(--blue-bright);
+  outline-offset: -1px;
 }

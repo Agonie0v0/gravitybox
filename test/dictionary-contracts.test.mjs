@@ -383,7 +383,7 @@ test('P1-37/P1-39：dict/base.json 无首尾空格，HUD 与 engine.js 术语和
     assert.equal(String(v).includes('会话'), false, `HUD_I18N["zh-Hans"].${k} 不应出现旧术语“会话”`);
     assert.equal(zhPack.hud[k], v);
   }
-  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中...');
+  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中…');
   assert.equal(hudMod.HUD_I18N.en.tpsMeasuring, 'Measuring…');
 
   assert.match(engineSrc, /'sessions':\s*'会话'/);

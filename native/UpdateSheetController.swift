@@ -173,6 +173,7 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     let progressReadyPill = pillBadge(L10n.t("update.sheet.ready_badge", fallback: "已就绪"), color: Design.blue)
     let progressSubtitleLabel = text("", size: 11.5, weight: .regular, color: Design.secondary)
     private let progressBar = UpdateProgressBar()
+    var progressBarView: NSView { progressBar }
     let progressStarBtn = DesignButton(title: L10n.t("update.sheet.star_cta", fallback: "点亮 Star 支持开源"), target: nil, action: #selector(openStarFromSheet))
     let progressActionBtn = button(L10n.t("about.cancel_download", fallback: "取消下载"), target: nil, action: #selector(handleProgressAction))
 
@@ -355,7 +356,10 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
 
     private func buildProgressContainer() {
         let iconBox = makeAppIconBox()
+        iconBox.setContentHuggingPriority(.required, for: .horizontal)
+        iconBox.setContentCompressionResistancePriority(.required, for: .horizontal)
         progressTitleLabel.lineBreakMode = .byTruncatingTail
+        progressTitleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         progressTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         progressPercentLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         progressPercentLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -365,25 +369,41 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
         progressReadyPill.isHidden = true
         progressSubtitleLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         progressSubtitleLabel.lineBreakMode = .byTruncatingTail
+        progressSubtitleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        progressSubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let titleRow = horizontal([progressTitleLabel, flexibleSpace(), progressPercentLabel, progressReadyPill], spacing: 8)
+        let titleSpacer = flexibleSpace()
+        titleSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        titleSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let titleRow = horizontal([progressTitleLabel, titleSpacer, progressPercentLabel, progressReadyPill], spacing: 8)
         titleRow.alignment = .centerY
+        titleRow.distribution = .fill
+        titleRow.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 2)
         titleRow.detachesHiddenViews = true
 
         let titleCol = vertical([titleRow, progressSubtitleLabel], spacing: 3)
         titleCol.alignment = .leading
+        titleCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        titleCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         fillWidth(titleRow, in: titleCol)
+        fillWidth(progressSubtitleLabel, in: titleCol)
 
         let headerRow = horizontal([iconBox, titleCol], spacing: 12)
         headerRow.alignment = .centerY
+        headerRow.distribution = .fill
 
         progressBar.translatesAutoresizingMaskIntoConstraints = false
         let sep = divider()
         sep.translatesAutoresizingMaskIntoConstraints = false
 
         progressActionBtn.setContentHuggingPriority(.required, for: .horizontal)
-        let footerRow = horizontal([progressStarBtn, flexibleSpace(), progressActionBtn], spacing: 10)
+        progressActionBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let footerSpacer = flexibleSpace()
+        footerSpacer.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        footerSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let footerRow = horizontal([progressStarBtn, footerSpacer, progressActionBtn], spacing: 10)
         footerRow.alignment = .centerY
+        footerRow.distribution = .fill
         footerRow.detachesHiddenViews = false
 
         headerRow.translatesAutoresizingMaskIntoConstraints = false
@@ -406,11 +426,11 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
 
             sep.leadingAnchor.constraint(equalTo: progressContainer.leadingAnchor, constant: 20),
             sep.trailingAnchor.constraint(equalTo: progressContainer.trailingAnchor, constant: -20),
-            sep.topAnchor.constraint(equalTo: progressBar.bottomAnchor, constant: 16),
+            sep.topAnchor.constraint(greaterThanOrEqualTo: progressBar.bottomAnchor, constant: 16),
+            sep.bottomAnchor.constraint(equalTo: footerRow.topAnchor, constant: -14),
 
             footerRow.leadingAnchor.constraint(equalTo: progressContainer.leadingAnchor, constant: 20),
             footerRow.trailingAnchor.constraint(equalTo: progressContainer.trailingAnchor, constant: -20),
-            footerRow.topAnchor.constraint(equalTo: sep.bottomAnchor, constant: 14),
             footerRow.bottomAnchor.constraint(equalTo: progressContainer.bottomAnchor, constant: -16),
         ])
     }

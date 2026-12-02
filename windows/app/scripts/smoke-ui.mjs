@@ -31,6 +31,84 @@ const MIME_TYPES = {
 export const UNRESOLVED_I18N_KEY_RE =
   /\b(?:nav|overview|accounts|usage|usage_log|settings|about|menu_panel|quota|ssh|common|status|sidebar|maintenance|pricing_sheet|assistant_account|oauth)\.[a-z][a-z0-9_.-]+\b/g;
 
+/** Scan windows/app/src for any var(--*) CSS custom property not declared in styles/tokens.css. */
+export async function findUndefinedCssVariables(srcRoot = join(appRoot, 'src')) {
+  const tokensText = await readFile(join(srcRoot, 'styles', 'tokens.css'), 'utf8');
+  const defined = new Set();
+  for (const m of tokensText.matchAll(/(--[a-zA-Z0-9-]+)\s*:/g)) {
+    defined.add(m[1]);
+  }
+  const missing = [];
+  const walk = async (dir) => {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+      } else if (/\.(?:ts|tsx|css)$/.test(entry.name)) {
+        const text = await readFile(full, 'utf8');
+        const lines = text.split(/\r?\n/);
+        lines.forEach((line, idx) => {
+          for (const m of line.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)\s*(?:,|\))/g)) {
+            if (!defined.has(m[1])) {
+              missing.push(`${m[1]} @ ${full.slice(srcRoot.length + 1)}:${idx + 1}`);
+            }
+          }
+        });
+      }
+    }
+  };
+  await walk(srcRoot);
+  return missing;
+}
+
+/** Browser-side helper snippet for exact alpha-composited WCAG 2.1 contrast & background alpha checks. */
+const BROWSER_WCAG_HELPER = `
+  const parseColor = (str) => {
+    const m = String(str || '').match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,/\\s]+([\\d.]+))?\\s*\\)/i);
+    if (!m) return { r: 0, g: 0, b: 0, a: 0 };
+    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+  };
+  const blendOver = (fg, bg) => {
+    const a = fg.a;
+    return {
+      r: fg.r * a + bg.r * (1 - a),
+      g: fg.g * a + bg.g * (1 - a),
+      b: fg.b * a + bg.b * (1 - a),
+      a: 1,
+    };
+  };
+  const effectiveBg = (el) => {
+    const chain = [];
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const c = parseColor(getComputedStyle(cur).backgroundColor);
+      if (c.a > 0) chain.push(c);
+      if (c.a >= 0.999) break;
+      cur = cur.parentElement;
+    }
+    let acc = document.documentElement.dataset.theme === 'dark'
+      ? { r: 28, g: 28, b: 30, a: 1 }
+      : { r: 245, g: 246, b: 249, a: 1 };
+    for (let i = chain.length - 1; i >= 0; i--) acc = blendOver(chain[i], acc);
+    return acc;
+  };
+  const relLum = ({ r, g, b }) => {
+    const ch = (v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
+  };
+  const contrastRatio = (fgEl, bgEl = fgEl) => {
+    const bg = effectiveBg(bgEl);
+    const rawFg = parseColor(getComputedStyle(fgEl).color);
+    const fg = rawFg.a < 1 ? blendOver(rawFg, bg) : rawFg;
+    const l1 = relLum(fg), l2 = relLum(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+`;
+
 /** Detect any unresolved GravityBox i18n keys in visible page text. */
 export function detectUnresolvedI18nKeys(visibleText) {
   const found = new Set();
@@ -195,6 +273,51 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
             },
           ],
         },
+      },
+      {
+        environmentId: 'ssh:prod-gpu-inference-node-us-west-01.example.test',
+        kind: 'ssh',
+        hostLabel: 'prod-gpu-inference-node-us-west-01.example.test',
+        lifecycleState: 'online',
+        online: true,
+        windowCount: 2,
+        accountEmail: 'alice@example.test',
+        accountName: 'Alice Demo',
+        subscriptionTier: 'PRO',
+        matchedLocalAccountId: 'acc-alice',
+        lastQuotaObservedAt: nowSec - 60,
+        lastUsageSyncedAt: nowSec - 90,
+        focused: false,
+        quota: {
+          groups: [
+            {
+              key: 'gemini_pro',
+              displayName: 'Gemini 3.1 Pro',
+              brands: ['gemini'],
+              availability: 'available',
+              quotaState: 'ok',
+              windows: [
+                { id: '5h', period: '5h', label: '5h', remaining: 0.82, resetTime: reset5hIso, known: true, stale: false },
+                { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.74, resetTime: resetWeeklyIso, known: true, stale: false },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        environmentId: 'ssh:build-node.example.test',
+        kind: 'ssh',
+        hostLabel: 'build-node.example.test',
+        lifecycleState: 'offline_recent',
+        online: false,
+        windowCount: 0,
+        accountEmail: 'bob@example.test',
+        accountName: 'Bob Standby',
+        subscriptionTier: 'ULTRA',
+        matchedLocalAccountId: 'acc-bob',
+        lastQuotaObservedAt: nowSec - 3600,
+        lastUsageSyncedAt: nowSec - 3600,
+        focused: false,
       },
     ];
 
@@ -1079,6 +1202,11 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
     const { cdp: main, errors: mainErrors } = await openMockedPage({ hash: '#main', width: 1000, height: 700, initialTheme: 'light', initialLanguage: 'zh-Hans' });
 
+    await runCheck('静态门禁-全仓 CSS 变量存在性校验 (tokens.css)', async () => {
+      const undefinedVars = await findUndefinedCssVariables();
+      assert.deepEqual(undefinedVars, [], `发现未在 tokens.css 中定义的 CSS 变量:\n${undefinedVars.join('\n')}`);
+    });
+
     await runCheck('主窗口-总览页与缓存清理弹窗 (1000x700 浅色)', async () => {
       await waitUntil(async () => main.evaluate(`document.body.innerText.includes('alice@example.test') && document.body.innerText.includes('82%')`), 8000, 'overview data + quota');
       await assertViewHealthy(main, '总览页', mainErrors);
@@ -1102,6 +1230,20 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[1]?.click()`);
       await waitUntil(async () => main.evaluate(`document.body.innerText.includes('alice@example.test') && document.body.innerText.includes('bob@example.test')`), 8000, 'accounts list');
       await assertViewHealthy(main, '账号页', mainErrors);
+      // Verify friendly monitored model display name & .gb-pill-truncate structural ellipsis
+      const accountsCheck = await main.evaluate(`(() => {
+        const text = document.body.innerText || '';
+        const pills = Array.from(document.querySelectorAll('.gb-pill-truncate'));
+        const missingEllipsis = pills.filter((p) => !p.querySelector('.gb-ellipsis-text')).length;
+        return {
+          hasFriendlyModel: text.includes('Gemini 3 Pro') && !text.includes('gemini-3-pro-high'),
+          pillCount: pills.length,
+          missingEllipsis,
+        };
+      })()`);
+      assert.equal(accountsCheck.hasFriendlyModel, true, '账号页备用推荐应展示友好模型名（Gemini 3 Pro），不应暴露原始 slug');
+      assert.ok(accountsCheck.pillCount > 0, '账号页应存在 .gb-pill-truncate 胶囊以验证省略结构');
+      assert.equal(accountsCheck.missingEllipsis, 0, `存在 ${accountsCheck.missingEllipsis} 个 .gb-pill-truncate 缺少 .gb-ellipsis-text 子节点`);
       await captureShot(main, screenshotDir, '02-accounts-light.png');
 
       // Toggle 1.3.0 privacy mask
@@ -1158,10 +1300,52 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.equal(switchedCustom, true, '未找到「自定义」日期区间按钮');
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-popover"], [role="dialog"]'))`), 5000, 'custom range popover');
       await assertViewHealthy(main, '用量页-自定义日历', mainErrors);
+      const customPopoverCheck = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const pop = document.querySelector('[data-testid="win-usage-custom-popover"]');
+        if (!pop) return null;
+        const bg = parseColor(getComputedStyle(pop).backgroundColor);
+        const rect = pop.getBoundingClientRect();
+        const selectedDays = Array.from(pop.querySelectorAll('.gb-calendar-day.is-selected'));
+        const dayContrasts = selectedDays.map((d) => {
+          const circle = d.querySelector('.gb-calendar-day-circle') || d;
+          return contrastRatio(d, circle);
+        });
+        return {
+          alpha: bg.a,
+          left: rect.left,
+          right: rect.right,
+          innerWidth: window.innerWidth,
+          selectedCount: selectedDays.length,
+          minDayContrast: dayContrasts.length ? Math.min(...dayContrasts) : 0,
+        };
+      })()`);
+      assert.ok(customPopoverCheck && customPopoverCheck.alpha >= 0.85, `UsageCustomRangePopover 背景不透明度不足 (alpha=${customPopoverCheck?.alpha})`);
+      assert.ok(customPopoverCheck.left >= 0 && customPopoverCheck.right <= customPopoverCheck.innerWidth, `UsageCustomRangePopover 越界 (${customPopoverCheck.left}..${customPopoverCheck.right} / ${customPopoverCheck.innerWidth})`);
+      assert.ok(customPopoverCheck.selectedCount > 0 && customPopoverCheck.minDayContrast >= 4.5, `自定义日历选中日期对比度不足 (${customPopoverCheck.minDayContrast.toFixed(2)})`);
       await captureShot(main, screenshotDir, '06-usage-custom-datepicker.png');
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-custom-popover"]')`), 5000, 'custom range popover close');
 
-      // Open and close UsageLogModal and PricingSyncModal
+      // Open UsagePage export menu and assert opaque surface
+      const openedUsageExport = await main.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('.gb-usage-sticky-header button')).find(b => b.getAttribute('aria-haspopup') === 'menu');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(openedUsageExport, true, '用量页未找到导出下拉按钮');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-export-menu"]'))`), 5000, 'usage export menu');
+      const usageExportAlpha = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const m = document.querySelector('[data-testid="win-usage-export-menu"]');
+        return m ? parseColor(getComputedStyle(m).backgroundColor).a : 0;
+      })()`);
+      assert.ok(usageExportAlpha >= 0.85, `UsagePage 导出菜单背景不透明度不足 (alpha=${usageExportAlpha})`);
+      await main.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-export-menu"]')`), 5000, 'usage export menu close');
+
+      // Open and close UsageLogModal and verify its export menu opacity
       const openedLog = await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('button')).find(b => /请求明细|Request Log/i.test(b.textContent || ''));
         if (!btn) return false;
@@ -1171,6 +1355,20 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.equal(openedLog, true, '用量页未找到请求明细按钮');
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay')) && document.body.innerText.includes('gemini-3.1-pro-high')`), 5000, 'usage log modal');
       await assertViewHealthy(main, '请求明细弹窗', mainErrors);
+      const openedLogExport = await main.evaluate(`(() => {
+        const btn = Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => b.getAttribute('aria-haspopup') === 'menu');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(openedLogExport, true, '请求明细弹窗未找到导出下拉按钮');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-log-export-menu"]'))`), 5000, 'usage log export menu');
+      const logExportAlpha = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const m = document.querySelector('[data-testid="win-usage-log-export-menu"]');
+        return m ? parseColor(getComputedStyle(m).backgroundColor).a : 0;
+      })()`);
+      assert.ok(logExportAlpha >= 0.85, `UsageLogModal 导出菜单背景不透明度不足 (alpha=${logExportAlpha})`);
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.querySelector('.gb-modal-overlay')`), 5000, 'usage log modal close');
 
@@ -1301,22 +1499,88 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await captureShot(main, screenshotDir, '08-about-light.png');
     });
 
-    await runCheck('主窗口-深色主题与最小窗口尺寸 (860x580) 无溢出', async () => {
+    await runCheck('主窗口-深色主题与最小窗口尺寸 (880x580) 防碰撞/吸顶/英文浮层边界/对比度门禁', async () => {
       await main.evaluate(`document.querySelector('.gb-sidebar-footer button.gb-icon-btn')?.click()`);
       await waitUntil(async () => main.evaluate(`document.documentElement.dataset.theme === 'dark'`), 5000, 'dark theme');
-      await main.send('Emulation.setDeviceMetricsOverride', { width: 860, height: 580, deviceScaleFactor: 2, mobile: false });
+      await main.send('Emulation.setDeviceMetricsOverride', { width: 880, height: 580, deviceScaleFactor: 2, mobile: false });
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[0]?.click()`);
-      await assertViewHealthy(main, '总览页-深色860x580', mainErrors);
-      await captureShot(main, screenshotDir, '09-overview-dark-860x580.png');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-overview-ssh-strip"]'))`), 5000, 'overview ssh strip');
+      await assertViewHealthy(main, '总览页-深色880x580', mainErrors);
+      const overviewMetrics = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const strip = document.querySelector('[data-testid="win-overview-ssh-strip"]');
+        let siblingOverlap = false;
+        if (strip && strip.children.length >= 2) {
+          const leftRect = strip.children[0].getBoundingClientRect();
+          const rightRect = strip.children[1].getBoundingClientRect();
+          siblingOverlap = leftRect.right > rightRect.left + 0.5 && leftRect.top < rightRect.bottom && rightRect.top < leftRect.bottom;
+        }
+        const proPill = Array.from(document.querySelectorAll('.gb-pill-blue')).find((el) => /PRO/i.test(el.textContent || ''));
+        const proContrast = proPill ? contrastRatio(proPill) : 0;
+        const suffixes = Array.from(document.querySelectorAll('.gb-quota-period-suffix'));
+        const overflowingSuffixes = suffixes.filter((el) => el.scrollWidth > el.clientWidth + 0.5).length;
+        return { siblingOverlap, proContrast, suffixCount: suffixes.length, overflowingSuffixes };
+      })()`);
+      assert.equal(overviewMetrics.siblingOverlap, false, '880x580 多 SSH 总览页顶条发生兄弟控件碰撞重叠');
+      assert.ok(overviewMetrics.proContrast >= 4.5, `深色总览页 PRO 徽章对比度不足 (${overviewMetrics.proContrast.toFixed(2)})`);
+      assert.ok(overviewMetrics.suffixCount > 0 && overviewMetrics.overflowingSuffixes === 0, `QuotaBar 周期后缀发生截断溢出 (${overviewMetrics.overflowingSuffixes}/${overviewMetrics.suffixCount})`);
+      await captureShot(main, screenshotDir, '09-overview-dark-880x580.png');
+
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
-      await assertViewHealthy(main, '用量页-深色860x580', mainErrors);
-      await captureShot(main, screenshotDir, '10-usage-dark-860x580.png');
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-usage-sticky-header'))`), 5000, 'usage sticky header');
+      await assertViewHealthy(main, '用量页-深色880x580', mainErrors);
+      const stickyHeight = await main.evaluate(`document.querySelector('.gb-usage-sticky-header')?.getBoundingClientRect().height || 0`);
+      assert.ok(stickyHeight > 0 && stickyHeight <= 132, `880x580 多 SSH 用量页吸顶头过高 (${Math.round(stickyHeight)}px > 132px)`);
+      await captureShot(main, screenshotDir, '10-usage-dark-880x580.png');
+
+      // Open English 880x580 UsageCustomRangePopover and verify zero left/right clipping & dark contrast
+      const { cdp: mainEn, errors: mainEnErrors } = await openMockedPage({ hash: '#main', width: 880, height: 580, initialTheme: 'light', initialLanguage: 'en' });
+      await mainEn.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
+      await waitUntil(async () => mainEn.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-trigger"]'))`), 8000, 'en usage custom trigger');
+      await mainEn.evaluate(`document.querySelector('[data-testid="win-usage-custom-trigger"]')?.click()`);
+      await waitUntil(async () => mainEn.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-popover"]'))`), 5000, 'en custom popover');
+      const enPopBounds = await mainEn.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const pop = document.querySelector('[data-testid="win-usage-custom-popover"]');
+        const r = pop.getBoundingClientRect();
+        const stickyH = document.querySelector('.gb-usage-sticky-header')?.getBoundingClientRect().height || 0;
+        return {
+          left: r.left,
+          right: r.right,
+          width: r.width,
+          innerWidth: window.innerWidth,
+          alpha: parseColor(getComputedStyle(pop).backgroundColor).a,
+          stickyH,
+        };
+      })()`);
+      assert.equal(mainEnErrors.length, 0, `英文 880x580 用量页出现错误:\n${mainEnErrors.join('\n')}`);
+      assert.ok(enPopBounds.alpha >= 0.85, `英文 880x580 Popover 背景透明 (alpha=${enPopBounds.alpha})`);
+      assert.ok(enPopBounds.left >= 0 && enPopBounds.right <= enPopBounds.innerWidth, `英文 880x580 Popover 越界裁切 (${enPopBounds.left}..${enPopBounds.right} / ${enPopBounds.innerWidth})`);
+      assert.ok(enPopBounds.stickyH <= 132, `英文 880x580 用量页吸顶头过高 (${Math.round(enPopBounds.stickyH)}px > 132px)`);
+
+      // Also verify 880x580 English AccountsPage QuotaBar period suffixes never overflow
+      await mainEn.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await mainEn.evaluate(`document.querySelectorAll('.gb-nav-item')[1]?.click()`);
+      await waitUntil(async () => mainEn.evaluate(`document.querySelectorAll('.gb-quota-period-suffix').length > 0`), 6000, 'en accounts quota suffixes');
+      const enSuffixOverflow = await mainEn.evaluate(`Array.from(document.querySelectorAll('.gb-quota-period-suffix')).filter(el => el.scrollWidth > el.clientWidth + 0.5).length`);
+      assert.equal(enSuffixOverflow, 0, `英文 880x580 账号页存在 ${enSuffixOverflow} 处 QuotaBar 周期后缀截断`);
     });
 
-    await runCheck('系统托盘窗口 (#tray 424x535 浅色/深色与用量/配额/账号三标签)', async () => {
+    await runCheck('系统托盘窗口 (#tray 424x535 浅色/深色与用量/配额/账号三标签 + WCAG 对比度)', async () => {
       const { cdp: tray, errors: trayErrors } = await openMockedPage({ hash: '#tray', width: 424, height: 535, initialTheme: 'light', initialLanguage: 'zh-Hans' });
       await waitUntil(async () => tray.evaluate(`document.body.innerText.includes('1.35M') && document.body.innerText.includes('40.2%')`), 8000, 'tray usage loaded');
       await assertViewHealthy(tray, '托盘窗口-用量', trayErrors);
+      const trayLightWcag = await tray.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const activePeriod = document.querySelector('.gb-segmented-full .gb-segmented-btn.active');
+        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
+        return {
+          periodContrast: activePeriod ? contrastRatio(activePeriod) : 0,
+          metricContrast: activeMetric ? contrastRatio(activeMetric) : 0,
+        };
+      })()`);
+      assert.ok(trayLightWcag.periodContrast >= 4.5, `浅色托盘选中期段对比度不足 (${trayLightWcag.periodContrast.toFixed(2)})`);
+      assert.ok(trayLightWcag.metricContrast >= 4.5, `浅色托盘选中维度对比度不足 (${trayLightWcag.metricContrast.toFixed(2)})`);
       await captureShot(tray, screenshotDir, '11-tray-usage-light.png');
 
       // Switch to Quota tab inside TrayWindow
@@ -1330,6 +1594,12 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.equal(switchedQuotaTab, true, '托盘窗口未找到配额标签按钮');
       await waitUntil(async () => tray.evaluate(`document.body.innerText.includes('82%') && document.body.innerText.includes('Gemini 3.1 Pro')`), 5000, 'tray quota tab');
       await assertViewHealthy(tray, '托盘窗口-配额', trayErrors);
+      const trayLightPro = await tray.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const pro = Array.from(document.querySelectorAll('.gb-pill-blue')).find((el) => /PRO/i.test(el.textContent || ''));
+        return pro ? contrastRatio(pro) : 0;
+      })()`);
+      assert.ok(trayLightPro >= 4.5, `浅色托盘 PRO 徽章对比度不足 (${trayLightPro.toFixed(2)})`);
       await captureShot(tray, screenshotDir, '12-tray-quota-light.png');
 
       // Switch to Accounts tab inside TrayWindow
@@ -1345,11 +1615,34 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await assertViewHealthy(tray, '托盘窗口-账号', trayErrors);
       await captureShot(tray, screenshotDir, '13-tray-accounts-light.png');
 
-      // Also verify dark theme on #tray
+      // Also verify dark theme on #tray (Usage + Quota WCAG >= 4.5)
       const { cdp: trayDark, errors: trayDarkErrors } = await openMockedPage({ hash: '#tray', width: 424, height: 535, initialTheme: 'dark', initialLanguage: 'zh-Hans' });
       await waitUntil(async () => trayDark.evaluate(`document.documentElement.dataset.theme === 'dark' && document.body.innerText.includes('1.35M') && document.body.innerText.includes('40.2%')`), 8000, 'tray dark usage loaded');
       await assertViewHealthy(trayDark, '托盘窗口-深色', trayDarkErrors);
+      const trayDarkWcag = await trayDark.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const activePeriod = document.querySelector('.gb-segmented-full .gb-segmented-btn.active');
+        const activeMetric = Array.from(document.querySelectorAll('.gb-tray-card .gb-segmented-btn')).find((b) => parseColor(getComputedStyle(b).backgroundColor).a > 0.01);
+        return {
+          periodContrast: activePeriod ? contrastRatio(activePeriod) : 0,
+          metricContrast: activeMetric ? contrastRatio(activeMetric) : 0,
+        };
+      })()`);
+      assert.ok(trayDarkWcag.periodContrast >= 4.5, `深色托盘选中期段对比度不足 (${trayDarkWcag.periodContrast.toFixed(2)})`);
+      assert.ok(trayDarkWcag.metricContrast >= 4.5, `深色托盘选中维度对比度不足 (${trayDarkWcag.metricContrast.toFixed(2)})`);
       await captureShot(trayDark, screenshotDir, '14-tray-usage-dark.png');
+
+      await trayDark.evaluate(`(() => {
+        const target = Array.from(document.querySelectorAll('button')).find(b => /^(配额|Quota)$/i.test((b.textContent || '').trim()));
+        target?.click();
+      })()`);
+      await waitUntil(async () => trayDark.evaluate(`document.body.innerText.includes('82%') && document.body.innerText.includes('PRO')`), 5000, 'tray dark quota tab');
+      const trayDarkPro = await trayDark.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const pro = Array.from(document.querySelectorAll('.gb-pill-blue')).find((el) => /PRO/i.test(el.textContent || ''));
+        return pro ? contrastRatio(pro) : 0;
+      })()`);
+      assert.ok(trayDarkPro >= 4.5, `深色托盘 PRO 徽章对比度不足 (${trayDarkPro.toFixed(2)})`);
     });
 
     const invokedSummary = await main.evaluate(`({

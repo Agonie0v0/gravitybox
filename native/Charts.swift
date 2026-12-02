@@ -107,12 +107,27 @@ final class QuotaBarView: NSView {
     private(set) var percentage: Int = 0
     private(set) var percentageKnown: Bool = true
     private(set) var staleData: Bool = false
+    private var rawResetText: String = ""
     var resetUrgency: ResetUrgency = .auto {
         didSet {
             if oldValue != resetUrgency { applyColor() }
         }
     }
     var unknownPlaceholder: String = L10n.t("common.pending_refresh", fallback: "待刷新")
+
+    private static func displayResetText(from normalized: String) -> String {
+        guard !normalized.isEmpty else { return "" }
+        if normalized.localizedCaseInsensitiveContains("reset overdue"),
+           normalized.localizedCaseInsensitiveContains("stale data") {
+            return "Overdue · Stale"
+        }
+        return normalized
+    }
+
+    private func applyResetTypography(for displayText: String) {
+        let isCompactLong = displayText.count > 16 && (staleData || displayText.localizedCaseInsensitiveContains("overdue"))
+        resetLabel.font = .systemFont(ofSize: isCompactLong ? 9.5 : 10, weight: .regular)
+    }
 
     private var leftStack: NSStackView!
     private var topRow: NSStackView!
@@ -197,11 +212,15 @@ final class QuotaBarView: NSView {
         titleLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(245), for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(240), for: .horizontal)
 
-        resetLabel.stringValue = InterfaceText.countdown(resetText)
+        let normalizedReset = InterfaceText.countdown(resetText)
+        self.rawResetText = normalizedReset
+        let shownReset = Self.displayResetText(from: normalizedReset)
+        resetLabel.stringValue = shownReset
+        applyResetTypography(for: shownReset)
         resetLabel.alignment = .right
         resetLabel.lineBreakMode = .byTruncatingTail
         resetLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(230), for: .horizontal)
-        resetLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(230), for: .horizontal)
+        resetLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(235), for: .horizontal)
         resetLabel.isHidden = resetLabel.stringValue.isEmpty
 
         percentageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -268,8 +287,9 @@ final class QuotaBarView: NSView {
         var desc = titleLabel.stringValue.isEmpty ? L10n.t("component.quota.remaining", fallback: "剩余配额") : titleLabel.stringValue
         desc += percentageKnown ? L10n.t("component.quota.a11y_pct", ["pct": percentage], fallback: " 剩余 \(percentage)%") : " \(unknownPlaceholder)"
         if staleData { desc += L10n.t("component.quota.a11y_stale", fallback: " · 数据已过期") }
-        if !resetLabel.stringValue.isEmpty {
-            desc += ", \(resetLabel.stringValue)"
+        let a11yReset = rawResetText.isEmpty ? resetLabel.stringValue : rawResetText
+        if !a11yReset.isEmpty {
+            desc += ", \(a11yReset)"
         }
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
@@ -302,7 +322,8 @@ final class QuotaBarView: NSView {
         let nextPlaceholder = unknownPlaceholder ?? self.unknownPlaceholder
         let nextPct = max(0, min(100, percentage ?? 0))
         let nextKnown = percentage != nil
-        let nextReset = InterfaceText.countdown(resetText)
+        let normalizedReset = InterfaceText.countdown(resetText)
+        let nextReset = Self.displayResetText(from: normalizedReset)
         let nextUrgency = resetUrgency ?? self.resetUrgency
         let titleChanged = titleLabel.stringValue != nextTitle
         if !titleChanged
@@ -311,6 +332,7 @@ final class QuotaBarView: NSView {
             && self.percentageKnown == nextKnown
             && self.staleData == stale
             && self.resetUrgency == nextUrgency
+            && self.rawResetText == normalizedReset
             && resetLabel.stringValue == nextReset
             && icon == nil {
             return
@@ -334,6 +356,7 @@ final class QuotaBarView: NSView {
         self.percentage = nextPct
         self.percentageKnown = nextKnown
         self.staleData = stale
+        self.rawResetText = normalizedReset
         trackView.percentage = self.percentage
         trackView.percentageKnown = self.percentageKnown
         trackView.staleData = self.staleData
@@ -344,6 +367,7 @@ final class QuotaBarView: NSView {
         if resetLabel.stringValue != nextReset {
             resetLabel.stringValue = nextReset
         }
+        applyResetTypography(for: nextReset)
         trackView.isHidden = false
         let shouldHideReset = resetLabel.stringValue.isEmpty
         if resetLabel.isHidden != shouldHideReset {

@@ -432,18 +432,30 @@ export function parseQuotaContract(
   };
 }
 
-export function formatBarTitle(group: QuotaGroupView, win: QuotaWindowView, locale: ResolvedLocale): string {
+export function formatBarTitleParts(
+  group: QuotaGroupView,
+  win: QuotaWindowView,
+): { modelName: string; periodLabel: string | null } {
   const name = group.displayName || group.summaryLabel || group.key;
   if (!group.isStandalone) {
-    return `${name} · ${win.label}`;
+    return { modelName: name, periodLabel: win.label || null };
   }
   if (group.windows.length > 1 || win.percentage !== null || group.quotaState === 'known' || group.quotaState === 'stale') {
     const p = win.period.toLowerCase();
     if (['weekly', '5h', 'fivehour', 'daily', '24h', 'day'].includes(p)) {
-      return translate(locale, 'quota.model_with_period', { model: name, period: win.label });
+      return { modelName: name, periodLabel: win.label || null };
     }
   }
-  return name;
+  return { modelName: name, periodLabel: null };
+}
+
+export function formatBarTitle(group: QuotaGroupView, win: QuotaWindowView, locale: ResolvedLocale): string {
+  const { modelName, periodLabel } = formatBarTitleParts(group, win);
+  if (!periodLabel) return modelName;
+  if (!group.isStandalone) {
+    return `${modelName} · ${periodLabel}`;
+  }
+  return translate(locale, 'quota.model_with_period', { model: modelName, period: periodLabel });
 }
 
 export function formatCollapsedQuotaSummary(contract: QuotaContractView, locale: ResolvedLocale): string {

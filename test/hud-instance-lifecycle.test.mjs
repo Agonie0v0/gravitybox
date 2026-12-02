@@ -638,7 +638,7 @@ describe('HUD raw 数值精度与缺值展示', () => {
       const { text } = render({
         session: { outputTps: 0, outputTpsFormatted: '计算中...' },
       }, lang);
-      assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中...');
+      assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中…');
       assert.equal(text('#val-ttft-latest'), '—');
       assert.equal(text('#val-tps-latest'), '—');
     }
@@ -652,7 +652,7 @@ describe('HUD raw 数值精度与缺值展示', () => {
             latestStepOutputTps: null,
           },
         }, lang);
-        assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中...');
+        assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中…');
         assert.equal(text('#val-ttft-latest'), '—');
         assert.equal(text('#val-tps-latest'), '—');
       }
@@ -1790,7 +1790,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
 
       // 1. 首次从 计算中... / 骨架进入无真实读数状态 -> 同步直接写入、不启动 rAF、不挂载呼吸类
       instance.applyMetricsToDom(baseMetrics(0, 0, 0, 'generating', 0, 0, 0.1));
-      assert.equal(speedEl.textContent, ' · 计算中...');
+      assert.equal(speedEl.textContent, ' · 计算中…');
       assert.equal(speedEl.classList.contains('is-tps-measuring'), false);
       assert.equal(popLatestTtftEl.textContent, '—');
       assert.equal(popLatestTpsEl.textContent, '—', '固定占位行无样本时应展示 —');
@@ -2392,7 +2392,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       assert.equal(inst.shadow.querySelector('#hud-txt-context').textContent, '91%');
       assert.equal(
         inst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Hydrogen ' : '当前上下文 · Hydrogen '
+        lang === 'en' ? 'Context · Hydrogen ' : '当前上下文 · Hydrogen '
       );
       const popRole = inst.shadow.querySelector('#pop-ctx-role');
       assert.equal(popRole.hasAttribute('hidden'), false);
@@ -2534,7 +2534,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       const inst = renderWithLang(historyMetrics, lang);
       assert.equal(
         inst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Carbon ' : '当前上下文 · Carbon '
+        lang === 'en' ? 'Context · Carbon ' : '当前上下文 · Carbon '
       );
       const popRole = inst.shadow.querySelector('#pop-ctx-role');
       assert.equal(popRole.hasAttribute('hidden'), false);
@@ -2627,7 +2627,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       const pendingInst = renderWithLang(pendingOnlyMetrics, lang);
       assert.equal(
         pendingInst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Carbon ' : '当前上下文 · Carbon '
+        lang === 'en' ? 'Context · Carbon ' : '当前上下文 · Carbon '
       );
       const pendingRole = pendingInst.shadow.querySelector('#pop-ctx-role');
       assert.equal(pendingRole.hasAttribute('hidden'), false);
@@ -3085,7 +3085,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       });
       assert.equal(
         nonOrchInst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Hydrogen ' : '当前上下文 · Hydrogen '
+        lang === 'en' ? 'Context · Hydrogen ' : '当前上下文 · Hydrogen '
       );
       assert.equal(nonOrchInst.shadow.querySelector('#pop-ctx-role').hasAttribute('hidden'), true);
       assert.equal(

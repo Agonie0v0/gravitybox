@@ -1821,7 +1821,7 @@
     "popoverContextAria": "当前上下文实况明细",
     "turnsUnit": "{count} 轮 ",
     "turnCompactDefault": "本轮 0s",
-    "tpsMeasuring": "计算中...",
+    "tpsMeasuring": "计算中…",
     "subagentTagSingle": " · 子智能体运行中",
     "subagentTagPlural": " · {count} 子智能体运行中",
     "cachePrefix": "缓存",

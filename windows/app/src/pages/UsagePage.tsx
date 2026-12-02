@@ -28,6 +28,7 @@ import {
 import { parseQuotaContract } from '../lib/quota';
 import {
   normalizeSshEnvironment,
+  sshStateI18nKey,
   sshStateSortOrder,
 } from '../lib/ssh';
 import { pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
@@ -104,19 +105,15 @@ export function UsagePage() {
   const exportMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!exportMenuOpen && !customPopoverOpen) return;
+    if (!exportMenuOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
-      if (exportMenuOpen && exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
         setExportMenuOpen(false);
-      }
-      if (customPopoverOpen && customPopoverRef.current && !customPopoverRef.current.contains(ev.target as Node)) {
-        setCustomPopoverOpen(false);
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setExportMenuOpen(false);
-        setCustomPopoverOpen(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -125,7 +122,7 @@ export function UsagePage() {
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [exportMenuOpen, customPopoverOpen]);
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     const scroller = stickyHeaderRef.current?.closest('.gb-page-scroll') as HTMLElement | null;
@@ -815,9 +812,9 @@ export function UsagePage() {
                 style={{
                   gap: 4,
                   fontWeight: period === 'custom' ? 600 : 500,
-                  color: period === 'custom' ? 'var(--accent)' : undefined,
+                  color: period === 'custom' ? 'var(--blue-text)' : undefined,
                   background: period === 'custom' ? 'var(--blue-soft)' : undefined,
-                  borderColor: period === 'custom' ? 'rgba(59, 130, 246, 0.32)' : undefined,
+                  borderColor: period === 'custom' ? 'var(--blue-border)' : undefined,
                 }}
                 onClick={() => setCustomPopoverOpen((prev) => !prev)}
               >
@@ -826,6 +823,8 @@ export function UsagePage() {
               </button>
               {customPopoverOpen && (
                 <UsageCustomRangePopover
+                  anchorRef={customPopoverRef}
+                  onClose={() => setCustomPopoverOpen(false)}
                   startDate={customStartDate}
                   endDate={customEndDate}
                   cycleOptions={quotaCycleOptions}
@@ -893,27 +892,14 @@ export function UsagePage() {
               {exportMenuOpen && canExport && (
                 <div
                   role="menu"
-                  style={{
-                    position: 'absolute',
-                    right: 0,
-                    top: 'calc(100% + 4px)',
-                    minWidth: 148,
-                    padding: 4,
-                    borderRadius: 10,
-                    background: 'var(--card-elevated, var(--surface))',
-                    border: '1px solid var(--border)',
-                    boxShadow: '0 10px 28px rgba(0, 0, 0, 0.18)',
-                    zIndex: 40,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 2,
-                  }}
+                  className="gb-dropdown"
+                  data-testid="win-usage-export-menu"
+                  style={{ minWidth: 152 }}
                 >
                   <button
                     type="button"
                     role="menuitem"
-                    className="gb-btn gb-btn-ghost gb-btn-sm"
-                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    className="gb-dropdown-item"
                     onClick={() => void handleExport('json')}
                   >
                     {t('usage.export.json')}
@@ -921,8 +907,7 @@ export function UsagePage() {
                   <button
                     type="button"
                     role="menuitem"
-                    className="gb-btn gb-btn-ghost gb-btn-sm"
-                    style={{ justifyContent: 'flex-start', width: '100%' }}
+                    className="gb-dropdown-item"
                     onClick={() => void handleExport('csv')}
                   >
                     {t('usage.export.csv')}
@@ -936,77 +921,60 @@ export function UsagePage() {
         {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0 || hasThinkingEffortVariants) && (
           <div className="gb-usage-context-bar">
             {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                {normalizedSshHosts.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      <Server size={12} />
-                      <span>{t('usage.env.label')}</span>
-                    </span>
-                    <div className="gb-segmented" role="tablist" aria-label={t('usage.env.a11y')}>
-                      <button
-                        type="button"
-                        className={`gb-segmented-btn ${environmentId === 'all' ? 'active' : ''}`}
-                        onClick={() => setEnvironmentId('all')}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+                {normalizedSshHosts.length > 0 && (() => {
+                  const onlineHosts = normalizedSshHosts.filter((h) => h.state === 'online' || h.state === 'auth_expired');
+                  const offlineHosts = normalizedSshHosts.filter((h) => h.state !== 'online' && h.state !== 'auth_expired');
+                  return (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                      <span
+                        style={{ display: 'inline-flex', alignItems: 'center', color: 'var(--text-secondary)', flexShrink: 0 }}
+                        title={t('usage.env.label')}
                       >
-                        {t('usage.env.all_chip')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`gb-segmented-btn ${environmentId === 'local' ? 'active' : ''}`}
-                        onClick={() => setEnvironmentId('local')}
-                      >
-                        {t('usage.env.local_label')}
-                      </button>
-                      {normalizedSshHosts.slice(0, 4).map((host) => (
-                        <button
-                          key={host.id}
-                          type="button"
-                          title={host.hostLabel}
-                          className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
-                          style={{ maxWidth: 150, minWidth: 0 }}
-                          onClick={() => setEnvironmentId(host.id)}
-                        >
-                          <span className="gb-ellipsis-text">
-                            {host.state === 'offline_recent' || host.state === 'historical_only'
-                              ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
-                              : t('usage.env.ssh_label', { host: host.hostLabel })}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                    {normalizedSshHosts.length > 4 && (
+                        <Server size={12} />
+                      </span>
                       <select
                         className="gb-select"
-                        style={{ height: 26, fontSize: 11.5 }}
-                        aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 4 })}
-                        value={normalizedSshHosts.slice(4).some((h) => h.id === environmentId) ? environmentId : ''}
-                        onChange={(e) => {
-                          if (e.target.value) setEnvironmentId(e.target.value);
-                        }}
+                        data-testid="win-usage-env-select"
+                        style={{ height: 26, fontSize: 11.5, maxWidth: 158 }}
+                        aria-label={t('usage.env.a11y')}
+                        value={environmentId}
+                        onChange={(e) => setEnvironmentId(e.target.value)}
                       >
-                        <option value="">
-                          {normalizedSshHosts.length - 4 === 1
-                            ? t('usage.env.more_hosts_one')
-                            : t('usage.env.more_hosts_many', { count: normalizedSshHosts.length - 4 })}
-                        </option>
-                        {normalizedSshHosts.slice(4).map((host) => (
-                          <option key={host.id} value={host.id}>
-                            {t('usage.env.ssh_label', { host: host.hostLabel })}
-                          </option>
-                        ))}
+                        <option value="all">{t('usage.env.all')}</option>
+                        <option value="local">{t('usage.env.local_label')}</option>
+                        {onlineHosts.length > 0 && (
+                          <optgroup label={t('ssh.picker.group.online')}>
+                            {onlineHosts.map((host) => (
+                              <option key={host.id} value={host.id}>
+                                {host.state === 'auth_expired'
+                                  ? `${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`
+                                  : host.hostLabel}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {offlineHosts.length > 0 && (
+                          <optgroup label={t('ssh.picker.group.offline')}>
+                            {offlineHosts.map((host) => (
+                              <option key={host.id} value={host.id}>
+                                {t('usage.env.offline_suffix', { label: host.hostLabel })}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  );
+                })()}
                 {availableAccountOptions.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
                       <Users size={12} />
                     </span>
                     <select
                       className="gb-select"
-                      style={{ height: 26, fontSize: 11.5, maxWidth: 200 }}
+                      style={{ height: 26, fontSize: 11.5, maxWidth: 162 }}
                       aria-label={t('usage.account.a11y')}
                       value={accountId}
                       onChange={(e) => handleAccountSelectChange(e.target.value)}
@@ -1135,7 +1103,7 @@ export function UsagePage() {
               className="gb-pill gb-pill-neutral gb-pill-truncate"
               title={t('usage.env.offline_tooltip', { hosts: envOfflineHosts.join(', ') })}
             >
-              {t('usage.env.offline_badge', { count: envOfflineHosts.length })}
+              <span className="gb-ellipsis-text">{t('usage.env.offline_badge', { count: envOfflineHosts.length })}</span>
             </span>
           )}
         </div>
@@ -1168,11 +1136,13 @@ export function UsagePage() {
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
             <button
               type="button"
+              className="gb-focusable"
               onClick={() => {
                 if (period === 'custom') setCustomPopoverOpen(true);
               }}
               style={{
                 border: 'none',
+                borderRadius: 4,
                 background: 'transparent',
                 padding: 0,
                 color: 'var(--text)',
@@ -1211,7 +1181,7 @@ export function UsagePage() {
         </div>
 
         {hoveredPt && (
-          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--blue)', fontWeight: 500 }}>
+          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--blue-text)', fontWeight: 500 }}>
             {hoveredPt.tooltipLabel} ·{' '}
             {chartMetric === 'requests'
               ? `${formatInteger(hoveredPt.value, locale)} ${t('menu_panel.dim.requests')}`

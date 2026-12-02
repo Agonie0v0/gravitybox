@@ -417,20 +417,24 @@ final class UsageCustomPopoverRow: NSControl {
         metaLabel.setContentHuggingPriority(.required, for: .horizontal)
         metaLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let leftStack = vertical([titleLabel, subtitleLabel], spacing: 1.5)
-        leftStack.alignment = .leading
-        leftStack.detachesHiddenViews = true
-        leftStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let topSpacer = flexibleSpace()
+        topSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let topRow = horizontal([titleLabel, topSpacer, metaLabel], spacing: 6)
+        topRow.alignment = .centerY
+        topRow.detachesHiddenViews = true
 
-        let row = horizontal([leftStack, flexibleSpace(), metaLabel], spacing: 8)
-        row.alignment = .centerY
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        let contentStack = vertical([topRow, subtitleLabel], spacing: 2)
+        contentStack.alignment = .leading
+        contentStack.detachesHiddenViews = true
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        fillWidth(topRow, in: contentStack)
+        fillWidth(subtitleLabel, in: contentStack)
+        addSubview(contentStack)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            row.topAnchor.constraint(equalTo: topAnchor, constant: (subtitle ?? "").isEmpty ? 6 : 5),
-            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: (subtitle ?? "").isEmpty ? -6 : -5)
+            contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            contentStack.topAnchor.constraint(equalTo: topAnchor, constant: (subtitle ?? "").isEmpty ? 6 : 5),
+            contentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: (subtitle ?? "").isEmpty ? -6 : -5)
         ])
 
         setAccessibilityElement(true)
@@ -461,9 +465,16 @@ final class UsageCustomPopoverRow: NSControl {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
         trackingArea = area
         addTrackingArea(area)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hovered = false
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -501,7 +512,14 @@ final class UsageCustomTriggerButton: NSButton {
     override var allowsVibrancy: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    var isActiveState: Bool = false { didSet { if oldValue != isActiveState { needsDisplay = true } } }
+    var isActiveState: Bool = false {
+        didSet {
+            if oldValue != isActiveState {
+                invalidateIntrinsicContentSize()
+                needsDisplay = true
+            }
+        }
+    }
     private var hovered: Bool = false { didSet { if oldValue != hovered { needsDisplay = true } } }
     private var trackingArea: NSTrackingArea?
 
@@ -549,6 +567,13 @@ final class UsageCustomTriggerButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hovered = false
+        }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
@@ -622,13 +647,20 @@ private final class UsageDatePillButton: NSButton {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let trackingArea { removeTrackingArea(trackingArea) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
         trackingArea = area
         addTrackingArea(area)
     }
 
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hovered = false
+        }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua

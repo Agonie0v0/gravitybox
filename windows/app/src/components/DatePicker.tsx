@@ -7,6 +7,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
 import { Calendar as CalendarIcon, ChevronLeft, ChevronRight } from 'lucide-react';
@@ -37,9 +38,243 @@ export interface DatePickerProps {
   testId?: string;
 }
 
+export interface CalendarMonthGridProps {
+  viewYear: number;
+  viewMonth0: number;
+  onStepMonth: (delta: number) => void;
+  onTodayClick: () => void;
+  locale: ResolvedLocale;
+  t: (key: string, params?: Record<string, string | number>, fallback?: string) => string;
+  selectedIsos: string[];
+  pairedIso?: string;
+  rangeStart?: string;
+  rangeEnd?: string;
+  invalid?: boolean;
+  focusedIso: string;
+  onFocusedIsoChange: (nextIso: string) => void;
+  onSelectDate: (iso: string) => void;
+  onEscape?: () => void;
+  gridRef?: RefObject<HTMLDivElement | null>;
+}
+
 const POPOVER_WIDTH = 248;
 const POPOVER_EST_HEIGHT = 252;
 const VIEWPORT_PAD = 12;
+
+export function computeFixedPopoverPosition(
+  anchorRect: DOMRect,
+  popoverWidth: number,
+  popoverHeight: number,
+  align: 'left' | 'right' = 'left',
+  gap = 6,
+): { top: number; left: number } {
+  const effectiveWidth = Math.min(popoverWidth, Math.max(200, window.innerWidth - VIEWPORT_PAD * 2));
+  const spaceBelow = window.innerHeight - anchorRect.bottom - VIEWPORT_PAD;
+  const spaceAbove = anchorRect.top - VIEWPORT_PAD;
+  let top: number;
+  if (spaceBelow >= popoverHeight + gap) {
+    top = anchorRect.bottom + gap;
+  } else if (spaceAbove >= popoverHeight + gap) {
+    top = anchorRect.top - popoverHeight - gap;
+  } else if (spaceBelow >= spaceAbove) {
+    top = Math.max(VIEWPORT_PAD, Math.min(window.innerHeight - popoverHeight - VIEWPORT_PAD, anchorRect.bottom + gap));
+  } else {
+    top = Math.max(VIEWPORT_PAD, anchorRect.top - popoverHeight - gap);
+  }
+  const preferredLeft = align === 'right' ? anchorRect.right - effectiveWidth : anchorRect.left;
+  const left = Math.max(
+    VIEWPORT_PAD,
+    Math.min(window.innerWidth - effectiveWidth - VIEWPORT_PAD, preferredLeft),
+  );
+  return { top: Math.round(top), left: Math.round(left) };
+}
+
+export function CalendarMonthGrid({
+  viewYear,
+  viewMonth0,
+  onStepMonth,
+  onTodayClick,
+  locale,
+  t,
+  selectedIsos,
+  pairedIso,
+  rangeStart,
+  rangeEnd,
+  invalid = false,
+  focusedIso,
+  onFocusedIsoChange,
+  onSelectDate,
+  onEscape,
+  gridRef,
+}: CalendarMonthGridProps) {
+  const todayIso = todayIsoDay();
+  const firstWeekday: 0 | 1 = locale === 'en' ? 0 : 1;
+
+  const cells = useMemo<CalendarDayCell[]>(
+    () => buildMonthGrid(viewYear, viewMonth0, firstWeekday, todayIso),
+    [firstWeekday, todayIso, viewMonth0, viewYear],
+  );
+
+  const weekdayLabels = useMemo(
+    () => (locale === 'en' ? ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'] : ['一', '二', '三', '四', '五', '六', '日']),
+    [locale],
+  );
+
+  const monthTitle = useMemo(
+    () => formatCalendarMonthTitle(viewYear, viewMonth0, locale),
+    [locale, viewMonth0, viewYear],
+  );
+
+  const selectedSet = useMemo(() => new Set(selectedIsos.filter(Boolean)), [selectedIsos]);
+
+  const rangeBands = useMemo(() => {
+    if (invalid || !rangeStart || !rangeEnd || rangeStart >= rangeEnd) return [];
+    const bands: Array<{ key: string; left: number; top: number; width: number; radius: string }> = [];
+    for (let row = 0; row < 6; row += 1) {
+      const rowCells = cells.filter((c) => c.row === row && c.iso >= rangeStart && c.iso <= rangeEnd);
+      if (rowCells.length === 0) continue;
+      const first = rowCells[0]!;
+      const last = rowCells[rowCells.length - 1]!;
+      const isStartEdge = first.iso === rangeStart;
+      const isEndEdge = last.iso === rangeEnd;
+      const left = first.col * 32 + (isStartEdge ? 4 : 0);
+      const width = (last.col - first.col + 1) * 32 - (isStartEdge ? 4 : 0) - (isEndEdge ? 4 : 0);
+      const leftR = isStartEdge ? '12px' : '3px';
+      const rightR = isEndEdge ? '12px' : '3px';
+      bands.push({
+        key: `band-${row}`,
+        left,
+        top: row * 28 + 2,
+        width: Math.max(0, width),
+        radius: `${leftR} ${rightR} ${rightR} ${leftR}`,
+      });
+    }
+    return bands;
+  }, [cells, invalid, rangeEnd, rangeStart]);
+
+  const handleGridKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    let deltaDays = 0;
+    if (e.key === 'ArrowLeft') deltaDays = -1;
+    else if (e.key === 'ArrowRight') deltaDays = 1;
+    else if (e.key === 'ArrowUp') deltaDays = -7;
+    else if (e.key === 'ArrowDown') deltaDays = 7;
+    else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onSelectDate(focusedIso || selectedIsos[0] || todayIso);
+      return;
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      onEscape?.();
+      return;
+    }
+    if (deltaDays !== 0) {
+      e.preventDefault();
+      const nextIso = addDaysToIso(focusedIso || selectedIsos[0] || todayIso, deltaDays);
+      onFocusedIsoChange(nextIso);
+    }
+  };
+
+  return (
+    <div style={{ width: 224, margin: '0 auto' }}>
+      <div className="gb-calendar-header">
+        <span className="gb-calendar-month-title tabular">{monthTitle}</span>
+        <div className="gb-calendar-nav">
+          <button
+            type="button"
+            className="gb-calendar-nav-btn"
+            aria-label={t('usage.custom.prev_month')}
+            onClick={() => onStepMonth(-1)}
+          >
+            <ChevronLeft size={13.5} strokeWidth={2.1} />
+          </button>
+          <button
+            type="button"
+            className="gb-calendar-today-btn"
+            onClick={onTodayClick}
+          >
+            {t('usage.custom.today')}
+          </button>
+          <button
+            type="button"
+            className="gb-calendar-nav-btn"
+            aria-label={t('usage.custom.next_month')}
+            onClick={() => onStepMonth(1)}
+          >
+            <ChevronRight size={13.5} strokeWidth={2.1} />
+          </button>
+        </div>
+      </div>
+
+      <div className="gb-calendar-weekdays" aria-hidden="true">
+        {weekdayLabels.map((wd) => (
+          <span key={wd} className="gb-calendar-weekday">
+            {wd}
+          </span>
+        ))}
+      </div>
+
+      <div
+        ref={gridRef}
+        className="gb-calendar-grid-wrap"
+        tabIndex={0}
+        role="grid"
+        aria-label={monthTitle}
+        onKeyDown={handleGridKeyDown}
+      >
+        {rangeBands.map((band) => (
+          <div
+            key={band.key}
+            className="gb-calendar-range-band"
+            aria-hidden="true"
+            style={{
+              left: band.left,
+              top: band.top,
+              width: band.width,
+              borderRadius: band.radius,
+            }}
+          />
+        ))}
+
+        <div className="gb-calendar-grid">
+          {cells.map((cell) => {
+            const isSelected = selectedSet.has(cell.iso);
+            const isPaired = !invalid && Boolean(pairedIso && cell.iso === pairedIso && !isSelected);
+            const isKbdFocused = cell.iso === focusedIso && !isSelected;
+            const cls = [
+              'gb-calendar-day',
+              'tabular',
+              cell.inCurrentMonth ? '' : 'is-outside',
+              cell.isToday ? 'is-today' : '',
+              isPaired ? 'is-paired' : '',
+              isKbdFocused ? 'is-kbd-focused' : '',
+              isSelected ? 'is-selected' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return (
+              <button
+                key={cell.iso}
+                type="button"
+                tabIndex={-1}
+                className={cls}
+                aria-label={cell.iso}
+                aria-selected={isSelected}
+                onClick={() => onSelectDate(cell.iso)}
+              >
+                <span className="gb-calendar-day-circle">
+                  <span className="gb-calendar-day-num">{cell.day}</span>
+                  {cell.isToday && !isSelected && (
+                    <span className="gb-calendar-today-dot" aria-hidden="true" />
+                  )}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function DatePicker({
   value,
@@ -126,23 +361,7 @@ export function DatePicker({
     if (!anchor) return;
     const rect = anchor.getBoundingClientRect();
     const popHeight = popoverRef.current?.offsetHeight || POPOVER_EST_HEIGHT;
-    const spaceBelow = window.innerHeight - rect.bottom - VIEWPORT_PAD;
-    const spaceAbove = rect.top - VIEWPORT_PAD;
-    let top: number;
-    if (spaceBelow >= popHeight + 6) {
-      top = rect.bottom + 6;
-    } else if (spaceAbove >= popHeight + 6) {
-      top = rect.top - popHeight - 6;
-    } else if (spaceBelow >= spaceAbove) {
-      top = rect.bottom + 6;
-    } else {
-      top = Math.max(VIEWPORT_PAD, rect.top - popHeight - 6);
-    }
-    const left = Math.max(
-      VIEWPORT_PAD,
-      Math.min(window.innerWidth - POPOVER_WIDTH - VIEWPORT_PAD, rect.left),
-    );
-    setPopoverPos({ top: Math.round(top), left: Math.round(left) });
+    setPopoverPos(computeFixedPopoverPosition(rect, POPOVER_WIDTH, popHeight, 'left'));
   }, []);
 
   useLayoutEffect(() => {
@@ -239,53 +458,17 @@ export function DatePicker({
     [setOpen],
   );
 
-  const handleTodayClick = () => {
-    pickDate(todayIsoDay());
-  };
-
-  const handleGridKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    let deltaDays = 0;
-    if (e.key === 'ArrowLeft') deltaDays = -1;
-    else if (e.key === 'ArrowRight') deltaDays = 1;
-    else if (e.key === 'ArrowUp') deltaDays = -7;
-    else if (e.key === 'ArrowDown') deltaDays = 7;
-    else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      pickDate(focusedIso || value || todayIsoDay());
-      return;
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      setOpen(false);
-      mainBtnRef.current?.focus();
-      return;
+  const handleFocusedIsoChange = useCallback((nextIso: string) => {
+    setFocusedIso(nextIso);
+    const nextDate = parseIsoDay(nextIso);
+    if (nextDate) {
+      setViewYM((prev) =>
+        nextDate.getFullYear() !== prev.year || nextDate.getMonth() !== prev.month0
+          ? { year: nextDate.getFullYear(), month0: nextDate.getMonth() }
+          : prev,
+      );
     }
-    if (deltaDays !== 0) {
-      e.preventDefault();
-      const nextIso = addDaysToIso(focusedIso || value || todayIsoDay(), deltaDays);
-      setFocusedIso(nextIso);
-      const nextDate = parseIsoDay(nextIso);
-      if (nextDate && (nextDate.getFullYear() !== viewYear || nextDate.getMonth() !== viewMonth0)) {
-        setViewYM({ year: nextDate.getFullYear(), month0: nextDate.getMonth() });
-      }
-    }
-  };
-
-  const todayIso = todayIsoDay();
-  const firstWeekday: 0 | 1 = locale === 'en' ? 0 : 1;
-  const cells = useMemo<CalendarDayCell[]>(
-    () => buildMonthGrid(viewYear, viewMonth0, firstWeekday, todayIso),
-    [firstWeekday, todayIso, viewMonth0, viewYear],
-  );
-
-  const weekdayLabels = useMemo(
-    () => (locale === 'en' ? ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'] : ['一', '二', '三', '四', '五', '六', '日']),
-    [locale],
-  );
-
-  const monthTitle = useMemo(
-    () => formatCalendarMonthTitle(viewYear, viewMonth0, locale),
-    [locale, viewMonth0, viewYear],
-  );
+  }, []);
 
   const pairedIso = useMemo(() => {
     if (role === 'rangeStart') return rangeEnd;
@@ -293,30 +476,7 @@ export function DatePicker({
     return undefined;
   }, [rangeEnd, rangeStart, role]);
 
-  const rangeBands = useMemo(() => {
-    if (invalid || !rangeStart || !rangeEnd || rangeStart >= rangeEnd) return [];
-    const bands: Array<{ key: string; left: number; top: number; width: number; radius: string }> = [];
-    for (let row = 0; row < 6; row += 1) {
-      const rowCells = cells.filter((c) => c.row === row && c.iso >= rangeStart && c.iso <= rangeEnd);
-      if (rowCells.length === 0) continue;
-      const first = rowCells[0]!;
-      const last = rowCells[rowCells.length - 1]!;
-      const isStartEdge = first.iso === rangeStart;
-      const isEndEdge = last.iso === rangeEnd;
-      const left = first.col * 32 + (isStartEdge ? 4 : 0);
-      const width = (last.col - first.col + 1) * 32 - (isStartEdge ? 4 : 0) - (isEndEdge ? 4 : 0);
-      const leftR = isStartEdge ? '12px' : '3px';
-      const rightR = isEndEdge ? '12px' : '3px';
-      bands.push({
-        key: `band-${row}`,
-        left,
-        top: row * 28 + 2,
-        width: Math.max(0, width),
-        radius: `${leftR} ${rightR} ${rightR} ${leftR}`,
-      });
-    }
-    return bands;
-  }, [cells, invalid, rangeEnd, rangeStart]);
+  const selectedIsos = useMemo(() => (value ? [value] : []), [value]);
 
   const rootClassName = [
     'gb-datepicker',
@@ -401,102 +561,27 @@ export function DatePicker({
             aria-label={ariaLabel}
             style={{ top: popoverPos.top, left: popoverPos.left }}
           >
-            <div className="gb-calendar-header">
-              <span className="gb-calendar-month-title tabular">{monthTitle}</span>
-              <div className="gb-calendar-nav">
-                <button
-                  type="button"
-                  className="gb-calendar-nav-btn"
-                  aria-label={t('usage.custom.prev_month')}
-                  onClick={() => stepMonth(-1)}
-                >
-                  <ChevronLeft size={13.5} strokeWidth={2.1} />
-                </button>
-                <button
-                  type="button"
-                  className="gb-calendar-today-btn"
-                  onClick={handleTodayClick}
-                >
-                  {t('usage.custom.today')}
-                </button>
-                <button
-                  type="button"
-                  className="gb-calendar-nav-btn"
-                  aria-label={t('usage.custom.next_month')}
-                  onClick={() => stepMonth(1)}
-                >
-                  <ChevronRight size={13.5} strokeWidth={2.1} />
-                </button>
-              </div>
-            </div>
-
-            <div className="gb-calendar-weekdays" aria-hidden="true">
-              {weekdayLabels.map((wd) => (
-                <span key={wd} className="gb-calendar-weekday">
-                  {wd}
-                </span>
-              ))}
-            </div>
-
-            <div
-              ref={gridRef}
-              className="gb-calendar-grid-wrap"
-              tabIndex={0}
-              role="grid"
-              aria-label={monthTitle}
-              onKeyDown={handleGridKeyDown}
-            >
-              {rangeBands.map((band) => (
-                <div
-                  key={band.key}
-                  className="gb-calendar-range-band"
-                  aria-hidden="true"
-                  style={{
-                    left: band.left,
-                    top: band.top,
-                    width: band.width,
-                    borderRadius: band.radius,
-                  }}
-                />
-              ))}
-
-              <div className="gb-calendar-grid">
-                {cells.map((cell) => {
-                  const isSelected = cell.iso === value;
-                  const isPaired = !invalid && Boolean(pairedIso && cell.iso === pairedIso && !isSelected);
-                  const isKbdFocused = cell.iso === focusedIso && !isSelected;
-                  const cls = [
-                    'gb-calendar-day',
-                    'tabular',
-                    cell.inCurrentMonth ? '' : 'is-outside',
-                    cell.isToday ? 'is-today' : '',
-                    isPaired ? 'is-paired' : '',
-                    isKbdFocused ? 'is-kbd-focused' : '',
-                    isSelected ? 'is-selected' : '',
-                  ]
-                    .filter(Boolean)
-                    .join(' ');
-                  return (
-                    <button
-                      key={cell.iso}
-                      type="button"
-                      tabIndex={-1}
-                      className={cls}
-                      aria-label={cell.iso}
-                      aria-selected={isSelected}
-                      onClick={() => pickDate(cell.iso)}
-                    >
-                      <span className="gb-calendar-day-circle">
-                        <span className="gb-calendar-day-num">{cell.day}</span>
-                        {cell.isToday && !isSelected && (
-                          <span className="gb-calendar-today-dot" aria-hidden="true" />
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <CalendarMonthGrid
+              viewYear={viewYear}
+              viewMonth0={viewMonth0}
+              onStepMonth={stepMonth}
+              onTodayClick={() => pickDate(todayIsoDay())}
+              locale={locale}
+              t={t}
+              selectedIsos={selectedIsos}
+              pairedIso={pairedIso}
+              rangeStart={rangeStart}
+              rangeEnd={rangeEnd}
+              invalid={invalid}
+              focusedIso={focusedIso}
+              onFocusedIsoChange={handleFocusedIsoChange}
+              onSelectDate={pickDate}
+              onEscape={() => {
+                setOpen(false);
+                mainBtnRef.current?.focus();
+              }}
+              gridRef={gridRef}
+            />
           </div>,
           document.body,
         )}

@@ -38,14 +38,15 @@ export const HUD_STYLES_CSS = `
   /* 与原生 App / 菜单栏 accessibleWarningColor (#B45309) / accessibleDangerColor (#B91C1C) 同色系 */
   --hud-warn-color: #B45309;
   --hud-danger-color: #B91C1C;
-  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-subagent-fg: #1D64D8;
+  --hud-compaction-low-bg: #1D64D8;
   --hud-compaction-low-fg: #FFFFFF;
   --hud-compaction-low-border: transparent;
-  --hud-compaction-low-shadow: 0 1px 2px rgba(49, 134, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
-  --hud-compaction-warn-bg: linear-gradient(180deg, #D97706 0%, #B45309 100%);
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
   --hud-compaction-warn-fg: #FFFFFF;
   --hud-compaction-warn-border: transparent;
-  --hud-compaction-warn-shadow: 0 1px 2px rgba(180, 83, 9, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
   --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
   --hud-compaction-danger-fg: #FFFFFF;
   --hud-compaction-danger-border: transparent;
@@ -103,18 +104,19 @@ export const HUD_STYLES_CSS = `
   /* 与原生 App / 菜单栏 Dark systemOrange (#FF9F0A) / systemRed (#FF453A) 同色系 */
   --hud-warn-color: #FF9F0A;
   --hud-danger-color: #FF453A;
-  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-subagent-fg: var(--hud-accent-blue);
+  --hud-compaction-low-bg: #1D64D8;
   --hud-compaction-low-fg: #FFFFFF;
   --hud-compaction-low-border: transparent;
-  --hud-compaction-low-shadow: 0 1px 2px rgba(37, 99, 235, 0.32), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
-  --hud-compaction-warn-bg: linear-gradient(180deg, #FF9F0A 0%, #D97706 100%);
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
   --hud-compaction-warn-fg: #FFFFFF;
   --hud-compaction-warn-border: transparent;
-  --hud-compaction-warn-shadow: 0 1px 2px rgba(217, 119, 6, 0.34), inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
-  --hud-compaction-danger-bg: linear-gradient(180deg, #FF453A 0%, #DC2626 100%);
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
   --hud-compaction-danger-fg: #FFFFFF;
   --hud-compaction-danger-border: transparent;
-  --hud-compaction-danger-shadow: 0 1px 3px rgba(239, 68, 68, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.26);
+  --hud-compaction-danger-shadow: 0 1px 3px rgba(220, 38, 38, 0.36), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
   --hud-role-badge-bg: rgba(255, 255, 255, 0.08);
   --hud-role-badge-fg: #A1A1AA;
 
@@ -153,14 +155,15 @@ export const HUD_STYLES_CSS = `
   --hud-seg-msg-color: #10B981;
   --hud-warn-color: #B45309;
   --hud-danger-color: #B91C1C;
-  --hud-compaction-low-bg: var(--hud-accent-blue);
+  --hud-subagent-fg: #1D64D8;
+  --hud-compaction-low-bg: #1D64D8;
   --hud-compaction-low-fg: #FFFFFF;
   --hud-compaction-low-border: transparent;
-  --hud-compaction-low-shadow: 0 1px 2px rgba(49, 134, 255, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
-  --hud-compaction-warn-bg: linear-gradient(180deg, #D97706 0%, #B45309 100%);
+  --hud-compaction-low-shadow: 0 1px 2px rgba(29, 100, 216, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-bg: linear-gradient(180deg, #B45309 0%, #92400E 100%);
   --hud-compaction-warn-fg: #FFFFFF;
   --hud-compaction-warn-border: transparent;
-  --hud-compaction-warn-shadow: 0 1px 2px rgba(180, 83, 9, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
+  --hud-compaction-warn-shadow: 0 1px 2px rgba(146, 64, 14, 0.30), inset 0 0.5px 0 rgba(255, 255, 255, 0.24);
   --hud-compaction-danger-bg: linear-gradient(180deg, #DC2626 0%, #B91C1C 100%);
   --hud-compaction-danger-fg: #FFFFFF;
   --hud-compaction-danger-border: transparent;
@@ -179,7 +182,7 @@ export const HUD_STYLES_CSS = `
   --hud-popover-shadow: 0 12px 32px -4px rgba(10, 10, 12, 0.13), 0 4px 12px -2px rgba(10, 10, 12, 0.06), inset 0 0.5px 0 color-mix(in srgb, #ffffff 78%, transparent);
   --hud-text-primary: var(--foreground, #0A0A0C);
   --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #52525B));
-  --hud-text-muted: var(--muted-foreground, #71717A);
+  --hud-text-muted: color-mix(in srgb, var(--muted-foreground, #71717A) 80%, var(--foreground, #0A0A0C) 20%);
   --hud-dock-bg: color-mix(in srgb, var(--foreground, #0A0A0C) 3.8%, transparent);
   --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #0A0A0C) 7.5%, transparent));
   --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 65%, transparent);
@@ -201,7 +204,7 @@ export const HUD_STYLES_CSS = `
   --hud-popover-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.60), 0 6px 16px rgba(0, 0, 0, 0.40), inset 0 0.5px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 10%, transparent);
   --hud-text-primary: var(--foreground, #F4F4F6);
   --hud-text-secondary: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
-  --hud-text-muted: var(--muted-foreground, #8E8E98);
+  --hud-text-muted: color-mix(in srgb, var(--muted-foreground, #8E8E98) 80%, var(--foreground, #F4F4F6) 20%);
   --hud-dock-bg: color-mix(in srgb, var(--foreground, #FFFFFF) 4.5%, transparent);
   --hud-dock-border: var(--border, color-mix(in srgb, var(--foreground, #FFFFFF) 8.5%, transparent));
   --hud-dock-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground, #FFFFFF) 4%, transparent);
@@ -215,6 +218,13 @@ export const HUD_STYLES_CSS = `
   --hud-role-badge-fg: var(--secondary-foreground, var(--muted-foreground, #A1A1AA));
   --hud-skeleton-base: color-mix(in srgb, var(--foreground, #FFFFFF) 5%, transparent);
   --hud-skeleton-highlight: color-mix(in srgb, var(--foreground, #FFFFFF) 13%, transparent);
+}
+
+:host([data-theme="dark"][data-theme-sync="native"][data-theme-oled="true"]) {
+  --hud-popover-bg: color-mix(in srgb, var(--onyx-raised, var(--card, #16171B)) 93%, #ffffff 7%);
+  --hud-popover-border: rgba(255, 255, 255, 0.14);
+  --hud-dock-bg: rgba(255, 255, 255, 0.06);
+  --hud-dock-border: rgba(255, 255, 255, 0.14);
 }
 
 @keyframes hud-shimmer {
@@ -309,12 +319,18 @@ export const HUD_STYLES_CSS = `
 }
 
 .capsule:hover,
-.capsule.is-active,
-.capsule:focus-visible {
+.capsule.is-active {
   background-color: var(--hud-bg-hover);
   border-color: var(--hud-border-hover);
   color: var(--hud-text-primary);
   box-shadow: var(--hud-seg-shadow-hover);
+}
+
+.capsule:focus-visible {
+  background-color: var(--hud-bg-hover);
+  border-color: var(--hud-accent-blue);
+  color: var(--hud-text-primary);
+  box-shadow: 0 0 0 1.5px var(--hud-accent-blue), var(--hud-seg-shadow-hover);
 }
 
 .capsule:active {
@@ -445,7 +461,12 @@ export const HUD_STYLES_CSS = `
 }
 
 .hud-ctx-model-full {
-  display: inline;
+  display: inline-block;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
 }
 
 .hud-ctx-model-short {
@@ -484,6 +505,32 @@ export const HUD_STYLES_CSS = `
   font-variant-numeric: tabular-nums;
 }
 
+#hud-txt-session {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hud-turns {
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: pre;
+}
+
+.hud-turn-dot {
+  white-space: pre;
+}
+
+.hud-speed {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
+}
+
 #hud-txt-tokens {
   display: inline-flex;
   align-items: baseline;
@@ -492,21 +539,28 @@ export const HUD_STYLES_CSS = `
   white-space: nowrap;
 }
 
-.hud-tok-total {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+#hud-txt-context {
+  flex-shrink: 0;
 }
 
-.hud-tok-cache {
-  display: inline-flex;
-  align-items: baseline;
+.hud-tok-total {
+  flex: 0 0 auto;
   flex-shrink: 0;
   white-space: nowrap;
 }
 
+.hud-tok-cache {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
 .hud-cache-dot,
+.hud-cache-label,
 .hud-cache-space {
   white-space: pre;
   flex-shrink: 0;
@@ -526,7 +580,7 @@ export const HUD_STYLES_CSS = `
 }
 
 .capsule-session {
-  flex-shrink: 1;
+  flex-shrink: 2;
   min-width: 28px;
   max-width: 320px;
 }
@@ -535,13 +589,18 @@ export const HUD_STYLES_CSS = `
   color: inherit;
   font-feature-settings: 'tnum';
   font-variant-numeric: tabular-nums;
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hud-subagent-tag {
   display: inline-flex;
   align-items: center;
   gap: 1.5px;
-  color: var(--hud-accent-blue);
+  flex: 0 0 auto;
+  flex-shrink: 0;
+  color: var(--hud-subagent-fg, var(--hud-accent-blue));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   vertical-align: -1px;
@@ -574,7 +633,7 @@ export const HUD_STYLES_CSS = `
 }
 
 .capsule-tokens {
-  flex-shrink: 2;
+  flex-shrink: 1;
   min-width: 28px;
   max-width: 260px;
 }
@@ -590,9 +649,15 @@ export const HUD_STYLES_CSS = `
   }
 }
 
-/* 状态 1：标准紧凑 (360px ~ 440px) - 隐藏 "命中" 冗余词汇，模型短标缩为单字母徽标，按比例收窄上下文胶囊 */
-.hud-container.is-compact .hud-cache-label {
-  display: none;
+/* 状态 1：标准紧凑 (360px ~ 440px) - 隐藏次要缓存命中段，模型短标缩为单字母徽标，按比例收窄上下文胶囊 */
+.hud-container.is-compact .hud-cache-label,
+.hud-container.is-compact .hud-tok-cache {
+  display: none !important;
+}
+
+.hud-container.is-compact .capsule-tokens,
+.hud-container.is-ultra-compact .capsule-tokens {
+  flex-shrink: 0;
 }
 
 .hud-container.is-compact .hud-ctx-model-tag {
@@ -645,8 +710,12 @@ export const HUD_STYLES_CSS = `
 }
 
 @container hud (max-width: 440px) {
-  .hud-cache-label {
-    display: none;
+  .hud-cache-label,
+  .hud-tok-cache {
+    display: none !important;
+  }
+  .capsule-tokens {
+    flex-shrink: 0;
   }
   .hud-ctx-model-tag {
     margin-right: 4.5px;
@@ -757,8 +826,24 @@ export const HUD_STYLES_CSS = `
 }
 
 .hud-container.is-micro-compact .capsule-donut,
-.hud-container.is-micro-compact .hud-subagent-sep {
+.hud-container.is-micro-compact .hud-subagent-sep,
+.hud-container.is-micro-compact .hud-ctx-model-tag {
   display: none !important;
+}
+
+.hud-container.is-micro-compact .capsule-context {
+  flex-shrink: 0;
+}
+
+.hud-container.is-micro-compact .hud-turn-dur {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-container.is-micro-compact .hud-subagent-tag {
+  margin-left: 3px;
 }
 
 @container hud (max-width: 359.98px) {
@@ -811,8 +896,21 @@ export const HUD_STYLES_CSS = `
 
 @container hud (max-width: 259.98px) {
   .capsule-donut,
-  .hud-subagent-sep {
+  .hud-subagent-sep,
+  .hud-ctx-model-tag {
     display: none !important;
+  }
+  .capsule-context {
+    flex-shrink: 0;
+  }
+  .hud-turn-dur {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hud-subagent-tag {
+    margin-left: 3px;
   }
 }
 
@@ -882,8 +980,36 @@ export const HUD_STYLES_CSS = `
   max-height: calc(var(--hud-popover-max-height, calc(100vh - 8px)) - 2px);
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--hud-divider) transparent;
   padding: 12px 14px;
   border-radius: var(--hud-radius-card);
+}
+
+.hud-popover-inner::-webkit-scrollbar {
+  width: 5px;
+}
+
+.hud-popover-inner::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.hud-popover-inner::-webkit-scrollbar-thumb {
+  background-color: var(--hud-divider);
+  border-radius: 9999px;
+}
+
+.hud-popover.is-scrollable::before {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  bottom: 1px;
+  height: 20px;
+  border-radius: 0 0 calc(var(--hud-radius-card) - 1px) calc(var(--hud-radius-card) - 1px);
+  background: linear-gradient(to bottom, transparent, var(--hud-popover-bg));
+  pointer-events: none;
+  z-index: 1;
 }
 
 .hud-popover-arrow {
@@ -933,6 +1059,10 @@ export const HUD_STYLES_CSS = `
   flex-wrap: wrap;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.hud-popover-title .hud-status-dot {
+  margin-right: 0;
 }
 
 .hud-popover-title-regular {
@@ -1100,8 +1230,20 @@ export const HUD_STYLES_CSS = `
 #val-est-cost,
 #val-cache-saved,
 #val-ctx-step-cache,
-#val-ctx-compactions {
+#val-ctx-compactions,
+#val-seg-sys,
+#val-seg-tool,
+#val-seg-msg,
+#val-uncached-in,
+#val-cached-read,
+#val-cache-write,
+#val-output-tok {
   white-space: nowrap;
+}
+
+#hud-popover-context #lbl-seg-msg,
+#hud-popover-context #lbl-ctx-step-cache {
+  padding-left: 13px;
 }
 
 @media (prefers-reduced-motion: reduce) {

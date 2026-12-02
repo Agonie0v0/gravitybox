@@ -687,6 +687,10 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
+        panel.minSize = NSSize(width: MenuPanelController.panelWidth, height: 240)
+        panel.maxSize = NSSize(width: MenuPanelController.panelWidth, height: 1200)
+        panel.contentMinSize = NSSize(width: MenuPanelController.panelWidth, height: 240)
+        panel.contentMaxSize = NSSize(width: MenuPanelController.panelWidth, height: 1200)
         // Match NSPopover/statusBar layer (25) so screenshot window pickers (e.g. WeChat) can snap to the card while NSMenu popups (.popUpMenu) remain above it.
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications, .ignoresCycle]

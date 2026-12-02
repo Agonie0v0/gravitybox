@@ -59,6 +59,10 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
         ])
         sheet.isOpaque = false
         sheet.backgroundColor = .clear
+        sheet.minSize = NSSize(width: Self.sheetWidth, height: 420)
+        sheet.maxSize = NSSize(width: Self.sheetWidth, height: 700)
+        sheet.contentMinSize = NSSize(width: Self.sheetWidth, height: 420)
+        sheet.contentMaxSize = NSSize(width: Self.sheetWidth, height: 700)
         sheet.contentView = surface
         Design.applyControls(surface)
     }

@@ -688,10 +688,77 @@ func saveUsageJSON(_ report: [String: Any], name: String, window: NSWindow, app:
 
 typealias PageNumberField = PolicyNumberField
 
+private final class BorderlessSearchFieldCell: NSSearchFieldCell {
+    override func searchButtonRect(forBounds rect: NSRect) -> NSRect {
+        let size: CGFloat = 14
+        let y = rect.minY + floor((rect.height - size) / 2)
+        return NSRect(x: rect.minX + 3, y: y, width: size, height: size)
+    }
+
+    override func cancelButtonRect(forBounds rect: NSRect) -> NSRect {
+        let size: CGFloat = 14
+        let y = rect.minY + floor((rect.height - size) / 2)
+        return NSRect(x: max(rect.minX + 24, rect.maxX - size - 3), y: y, width: size, height: size)
+    }
+
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        let btnRect = searchButtonRect(forBounds: rect)
+        let cancelRect = cancelButtonRect(forBounds: rect)
+        let textMinX = btnRect.maxX + 6
+        let textMaxX = max(textMinX + 8, cancelRect.minX - 4)
+        let textHeight: CGFloat
+        if let f = font {
+            textHeight = min(rect.height, ceil(f.ascender - f.descender + f.leading) + 2)
+        } else {
+            textHeight = min(rect.height, 17)
+        }
+        let textY = rect.minY + floor((rect.height - textHeight) / 2)
+        return NSRect(x: textMinX, y: textY, width: textMaxX - textMinX, height: textHeight)
+    }
+
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        searchTextRect(forBounds: rect)
+    }
+
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: searchTextRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: searchTextRect(forBounds: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+}
+
+private final class BorderlessSearchField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { BorderlessSearchFieldCell.self }
+        set {}
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        if !(cell is BorderlessSearchFieldCell) {
+            let customCell = BorderlessSearchFieldCell(textCell: "")
+            customCell.isEditable = true
+            customCell.isSelectable = true
+            customCell.isScrollable = true
+            customCell.usesSingleLineMode = true
+            customCell.wraps = false
+            customCell.sendsWholeSearchString = false
+            customCell.sendsSearchStringImmediately = false
+            cell = customCell
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+    }
+}
+
 final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSTextFieldDelegate {
     weak var app: Assistant?
     let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 540), styleMask: [.titled], backing: .buffered, defer: false)
-    let search = NSSearchField()
+    let search: NSSearchField = BorderlessSearchField()
     let searchSpinner = NSProgressIndicator()
     let table = NSTableView()
     let listHost = NSView()
@@ -851,7 +918,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             searchBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
             search.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 6),
             search.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -6),
-            search.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor)
+            search.topAnchor.constraint(equalTo: searchBox.topAnchor, constant: 2),
+            search.bottomAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: -2)
         ])
         if usingCustomRange {
             period.updateSegments(

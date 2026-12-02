@@ -351,7 +351,7 @@ export function PricingSyncModal({
                   border: 'none',
                   background: 'transparent',
                   padding: 0,
-                  color: 'var(--blue)',
+                  color: 'var(--blue-text)',
                   cursor: 'pointer',
                   fontSize: 10.5,
                   fontWeight: 500,

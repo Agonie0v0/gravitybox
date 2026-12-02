@@ -1296,6 +1296,7 @@ export class HudInstance {
 
     const lum = perceivedLuminance(cardRgba);
     if (isDark ? lum >= 128 : lum < 128) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
@@ -1305,6 +1306,7 @@ export class HudInstance {
       fgRgba = parseCssColor(rawFg);
     }
     if (rawFg && (!fgRgba || fgRgba.a < 0.7)) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
@@ -1312,7 +1314,8 @@ export class HudInstance {
       ? { r: 244, g: 244, b: 246, a: 1 }
       : { r: 10, g: 10, b: 12, a: 1 };
     const resolvedFg = fgRgba && fgRgba.a >= 0.7 ? alphaCompositeColor(fgRgba, cardRgba) : fallbackFg;
-    if (computeContrastRatio(cardRgba, resolvedFg) < 4.0) {
+    if (computeContrastRatio(cardRgba, resolvedFg) < 4.5) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
@@ -1321,10 +1324,12 @@ export class HudInstance {
       let secRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
       if (!secRgba || secRgba.a <= 0) secRgba = parseCssColor(rawSecFg);
       if (!secRgba || secRgba.a <= 0) {
+        this.lastNativeDarkOled = false;
         return false;
       }
       const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
-      if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
+      if (computeContrastRatio(cardRgba, resolvedSec) < 4.0) {
+        this.lastNativeDarkOled = false;
         return false;
       }
     }
@@ -1334,13 +1339,16 @@ export class HudInstance {
       let mutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
       if (!mutedRgba || mutedRgba.a <= 0) mutedRgba = parseCssColor(rawMutedFg);
       if (!mutedRgba || mutedRgba.a <= 0) {
+        this.lastNativeDarkOled = false;
         return false;
       }
       const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
-      if (computeContrastRatio(cardRgba, resolvedMuted) < 2.0) {
+      if (computeContrastRatio(cardRgba, resolvedMuted) < 2.5) {
+        this.lastNativeDarkOled = false;
         return false;
       }
     }
+    this.lastNativeDarkOled = Boolean(isDark && lum < 12);
     return true;
   }
 
@@ -1477,8 +1485,20 @@ export class HudInstance {
       if (this.host.getAttribute('data-theme-sync') !== 'native') {
         this.host.setAttribute('data-theme-sync', 'native');
       }
-    } else if (this.host.getAttribute('data-theme-sync') !== null) {
-      this.host.removeAttribute?.('data-theme-sync');
+      if (this.lastNativeDarkOled) {
+        if (this.host.getAttribute('data-theme-oled') !== 'true') {
+          this.host.setAttribute('data-theme-oled', 'true');
+        }
+      } else if (this.host.getAttribute('data-theme-oled') !== null) {
+        this.host.removeAttribute?.('data-theme-oled');
+      }
+    } else {
+      if (this.host.getAttribute('data-theme-sync') !== null) {
+        this.host.removeAttribute?.('data-theme-sync');
+      }
+      if (this.host.getAttribute('data-theme-oled') !== null) {
+        this.host.removeAttribute?.('data-theme-oled');
+      }
     }
     const meterFillEl = this.getShadowEl('#hud-meter-fill');
     if (meterFillEl && this.lastMetrics?.context?.hasUsageData) {
@@ -1746,7 +1766,7 @@ export class HudInstance {
         <div class="hud-popover-inner">
           <div class="hud-popover-header">
             <span class="hud-popover-title">
-              <span class="hud-status-dot" style="margin-right:2px" aria-hidden="true"></span>
+              <span class="hud-status-dot" aria-hidden="true"></span>
               <span id="pop-session-title">${this.t('popSessionTitle')}</span>
             </span>
             <span class="hud-popover-badge" id="pop-session-badge">${this.t('popSessionBadge', { turns: 0, steps: 0 })}</span>
@@ -2151,6 +2171,16 @@ export class HudInstance {
     return formatTurnDurationCompact(sec, resolved);
   }
 
+  formatBareCompactDuration(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0s';
+    const rounded = Math.max(0, Math.round(sec));
+    if (rounded < 60) return `${rounded}s`;
+    const hours = Math.floor(rounded / 3600);
+    const minutes = Math.floor((rounded % 3600) / 60);
+    if (hours > 0) return `${hours}h${minutes > 0 ? `${minutes}m` : ''}`;
+    return `${minutes}m`;
+  }
+
   stopTurnClock() {
     if (this.turnClockTimer) {
       clearInterval(this.turnClockTimer);
@@ -2511,7 +2541,7 @@ export class HudInstance {
     const compactTickDur = this.formatCompactTurnDuration(elapsedSec, this.locale);
     const tickTurnLabel =
       this.lastMetrics?.availability === 'remote_unbridged'
-        ? this.t('remoteObservedDur', { dur: compactTickDur })
+        ? this.t('remoteObservedDur', { dur: this.formatBareCompactDuration(elapsedSec) })
         : compactTickDur;
     this.setTurnDurationText(tickTurnLabel);
     const valTurnDurEl = this.getShadowEl('#val-turn-dur');
@@ -2682,6 +2712,7 @@ export class HudInstance {
     const isPendingTps =
       s.outputTpsPending === true ||
       s.outputTpsFormatted === '计算中...' ||
+      s.outputTpsFormatted === '计算中…' ||
       s.outputTpsFormatted === 'Calculating...' ||
       s.outputTpsFormatted === 'Measuring…' ||
       (isWorkingNow && !(Number(s.samples?.timed) > 0) && s.outputTpsFormatted === '—');
@@ -3308,7 +3339,7 @@ export class HudInstance {
           : 0;
       const hasObservedDur = isWorkingNow || observedSec > 0;
       const durText = hasObservedDur
-        ? this.t('remoteObservedDur', { dur: this.formatCompactTurnDuration(observedSec, locale) })
+        ? this.t('remoteObservedDur', { dur: this.formatBareCompactDuration(observedSec) })
         : this.t('statusRemoteUnbridged');
       const sep = locale === 'en' ? ': ' : '：';
       if (capSession) {
@@ -3614,6 +3645,14 @@ export class HudInstance {
           },
           { signal }
         );
+        const inner = popover.querySelector?.('.hud-popover-inner');
+        inner?.addEventListener?.(
+          'scroll',
+          () => {
+            this.syncPopoverScrollCue(popover, inner);
+          },
+          { signal, passive: true }
+        );
       });
     }
 
@@ -3663,11 +3702,11 @@ export class HudInstance {
     if (!container || !container.classList) return;
 
     let nextTier = 'full';
-    if (width > 0 && width < 260) {
+    if (width > 0 && width <= 260) {
       nextTier = 'micro';
       container.classList.add('is-ultra-compact', 'is-micro-compact');
       container.classList.remove('is-compact', 'is-mid-compact');
-    } else if (width >= 260 && width < 360) {
+    } else if (width > 260 && width < 360) {
       nextTier = 'ultra';
       container.classList.add('is-ultra-compact');
       container.classList.remove('is-compact', 'is-mid-compact', 'is-micro-compact');
@@ -3834,6 +3873,18 @@ export class HudInstance {
     return POPOVER_WIDTHS[id] || 296;
   }
 
+  syncPopoverScrollCue(popover, inner) {
+    if (!popover?.classList || !inner) return;
+    const scrollH = typeof inner.scrollHeight === 'number' ? inner.scrollHeight : 0;
+    const clientH = typeof inner.clientHeight === 'number' ? inner.clientHeight : 0;
+    const scrollTop = typeof inner.scrollTop === 'number' ? inner.scrollTop : 0;
+    if (scrollH > clientH + 2 && scrollTop + clientH < scrollH - 2) {
+      popover.classList.add('is-scrollable');
+    } else {
+      popover.classList.remove('is-scrollable');
+    }
+  }
+
   repositionActivePopover(force = false) {
     if (!this.shadow || !this.activePopoverId) return;
     const id = this.activePopoverId;
@@ -3853,7 +3904,7 @@ export class HudInstance {
         : globalThis.__GRAVITYBOX_HUD_POPOVER__?.applyPopoverGeometry;
 
     if (typeof calcFn === 'function') {
-      // 5-01: 先依据分栏约束计算实际目标宽度，再用该受限宽度测量内容高度，
+      // 5-01: 先依据分栏约束计算实际目标宽度并同步 .is-narrow，再用该受限宽度测量内容高度，
       // 避免先把 popover.style.width 覆写为 standardWidth 后又因命中几何缓存而残留溢出。
       const initialPos = calcFn(capsule, standardWidth, 195, 12, 8, 12);
       const targetWidth =
@@ -3863,6 +3914,11 @@ export class HudInstance {
       if (popover.style && popover.style.width !== `${targetWidth}px`) {
         popover.style.width = `${targetWidth}px`;
       }
+      if (targetWidth <= 230) {
+        popover.classList?.add?.('is-narrow');
+      } else {
+        popover.classList?.remove?.('is-narrow');
+      }
       const inner = this.getShadowEl(`#hud-popover-${id} .hud-popover-inner`);
       const innerHeight = typeof inner?.scrollHeight === 'number' && inner.scrollHeight > 40 ? inner.scrollHeight : 0;
       const rawHeight = innerHeight || (typeof popover.scrollHeight === 'number' && popover.scrollHeight > 40 ? popover.scrollHeight : 0);
@@ -3871,6 +3927,7 @@ export class HudInstance {
       if (typeof applyFn === 'function') {
         applyFn(popover, arrow, pos, { force });
       }
+      this.syncPopoverScrollCue(popover, inner);
     }
   }
 
@@ -3897,7 +3954,7 @@ export class HudInstance {
       if (typeof resetGeoFn === 'function') {
         resetGeoFn(pop);
       }
-      if (pop.classList) pop.classList.remove('is-visible');
+      if (pop.classList) pop.classList.remove('is-visible', 'is-scrollable');
       pop.setAttribute('hidden', '');
     });
   }

@@ -504,15 +504,26 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
         titleView = titleLabel
     }
     var labels: [NSView] = [titleView]
+    var subLabelRef: NSTextField?
     if !subtitle.isEmpty {
         let sub = text(subtitle, size: 11, color: Design.secondary, wrap: true)
-        sub.maximumNumberOfLines = 1
-        sub.lineBreakMode = .byTruncatingTail
+        sub.maximumNumberOfLines = 2
+        sub.lineBreakMode = .byWordWrapping
+        sub.usesSingleLineMode = false
+        sub.cell?.wraps = true
+        sub.cell?.truncatesLastVisibleLine = true
+        sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sub.setContentCompressionResistancePriority(.required, for: .vertical)
         labels.append(sub)
+        subLabelRef = sub
     }
     let captions = vertical(labels, spacing: 2)
     captions.alignment = .leading
+    captions.setContentHuggingPriority(.defaultLow, for: .horizontal)
     captions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    if let sub = subLabelRef {
+        fillWidth(sub, in: captions)
+    }
     control.setContentHuggingPriority(.required, for: .horizontal)
     control.setContentCompressionResistancePriority(.required, for: .horizontal)
     let iconBox = tintedIconBox(
@@ -544,7 +555,9 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
             iconView.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
         ])
     }
-    let row = horizontal([iconBox, captions, flexibleSpace(), control], spacing: 11)
+    let spacer = flexibleSpace()
+    spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+    let row = horizontal([iconBox, captions, spacer, control], spacing: 11)
     row.alignment = .centerY
     return row
 }

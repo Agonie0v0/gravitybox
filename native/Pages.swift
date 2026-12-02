@@ -286,12 +286,18 @@ final class DashboardPage: NSObject {
         debugPortTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         debugPortTitleLabel.lineBreakMode = .byTruncatingTail
         debugPortBodyLabel.font = .systemFont(ofSize: 11, weight: .regular)
-        debugPortBodyLabel.maximumNumberOfLines = 1
-        debugPortBodyLabel.lineBreakMode = .byTruncatingTail
+        debugPortBodyLabel.maximumNumberOfLines = 2
+        debugPortBodyLabel.lineBreakMode = .byWordWrapping
+        debugPortBodyLabel.usesSingleLineMode = false
+        debugPortBodyLabel.cell?.wraps = true
+        debugPortBodyLabel.cell?.truncatesLastVisibleLine = true
         debugPortBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        debugPortBodyLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         let debugCopyCol = vertical([debugPortTitleLabel, debugPortBodyLabel], spacing: 2)
         debugCopyCol.alignment = .leading
+        debugCopyCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         debugCopyCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(debugPortBodyLabel, in: debugCopyCol)
         safeRelaunchButton.controlSize = .small
         safeRelaunchButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         safeRelaunchButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
@@ -299,7 +305,9 @@ final class DashboardPage: NSObject {
         safeRelaunchButton.setContentHuggingPriority(.required, for: .horizontal)
         safeRelaunchButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         safeRelaunchButton.toolTip = nil
-        let debugRow = horizontal([debugIconBox, debugCopyCol, flexibleSpace(), safeRelaunchButton], spacing: 10)
+        let debugSpacer = flexibleSpace()
+        debugSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let debugRow = horizontal([debugIconBox, debugCopyCol, debugSpacer, safeRelaunchButton], spacing: 10)
         debugRow.alignment = .centerY
         debugRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
         let debugBanner = group([debugRow], inset: 14)

@@ -121,7 +121,7 @@ export function AboutPage() {
                 </>
               )}
               {updateCheck.status === 'available' && (
-                <span style={{ color: 'var(--blue)', fontWeight: 600 }}>
+                <span style={{ color: 'var(--blue-text)', fontWeight: 600 }}>
                   {t('about.status.available', {
                     tag: updateCheck.latestVersion
                       ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)

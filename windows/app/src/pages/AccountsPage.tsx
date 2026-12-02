@@ -496,7 +496,7 @@ export function AccountsPage() {
           </div>
         </div>
 
-        {autoSwitchConfig.enabled && autoSwitchPreview && (
+        {accounts.length > 0 && autoSwitchConfig.enabled && autoSwitchPreview && (
           <>
             <div className="gb-divider" />
             <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
@@ -657,7 +657,9 @@ export function AccountsPage() {
                           className={`gb-pill gb-pill-truncate ${sshStatePillClass(matchedHost.state)}`}
                           title={`${matchedHost.hostLabel} · ${t(sshStateI18nKey(matchedHost.state))}`}
                         >
-                          {t('ssh.context.remote', { host: matchedHost.hostLabel })}
+                          <span className="gb-ellipsis-text">
+                            {t('ssh.context.remote', { host: matchedHost.hostLabel })}
+                          </span>
                         </span>
                       ))}
                     </div>
@@ -911,7 +913,9 @@ export function AccountsPage() {
                         className={`gb-pill gb-pill-truncate ${sshStatePillClass(host.state)}`}
                         title={host.hostLabel}
                       >
-                        {t('accounts.ssh.used_on_host', { host: host.hostLabel })} · {t(sshStateI18nKey(host.state))}
+                        <span className="gb-ellipsis-text">
+                          {t('accounts.ssh.used_on_host', { host: host.hostLabel })} · {t(sshStateI18nKey(host.state))}
+                        </span>
                       </span>
                       <span className="gb-pill gb-pill-neutral">{t('accounts.ssh.remote_section_readonly_note')}</span>
                     </div>

@@ -325,7 +325,7 @@ export function OverviewPage() {
             disabled={!reachable}
             style={
               translationOn
-                ? { background: 'var(--blue-soft)', color: 'var(--blue)', borderColor: 'var(--blue-border)' }
+                ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', borderColor: 'var(--blue-border)' }
                 : undefined
             }
             onClick={() => void toggleLocalization(!translationOn)}
@@ -341,7 +341,7 @@ export function OverviewPage() {
             disabled={!reachable}
             style={
               hudOn
-                ? { background: 'var(--blue-soft)', color: 'var(--blue)', borderColor: 'var(--blue-border)' }
+                ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', borderColor: 'var(--blue-border)' }
                 : undefined
             }
             onClick={() => void toggleHud(!hudOn)}
@@ -379,111 +379,105 @@ export function OverviewPage() {
         />
       )}
 
-      {/* SSH Remote Companion & Environment Switcher Strip (VC-P2-33) */}
-      {normalizedSshHosts.length > 0 && (
-        <div
-          className="gb-card"
-          style={{
-            padding: '10px 14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
-            <div
-              className="gb-icon-badge gb-icon-badge-sm"
-              style={{
-                background: onlineSshHosts.length > 0 ? 'var(--success-soft)' : 'var(--subcard)',
-                border: `0.5px solid ${onlineSshHosts.length > 0 ? 'var(--success-border)' : 'var(--border-strong)'}`,
-                color: onlineSshHosts.length > 0 ? 'var(--success)' : 'var(--text-secondary)',
-              }}
-            >
-              <Server size={11.5} />
-            </div>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
-              {selectedSshHost
-                ? t('overview.ssh.remote_summary', { host: selectedSshHost.hostLabel })
-                : selectedEnvId === 'local'
-                ? t('overview.ssh.local_only_summary')
-                : onlineSshHosts.length > 0
-                ? t('overview.ssh.companion_summary', { online: onlineSshHosts.length })
-                : t('overview.ssh.local_only_summary')}
-              {selectedEnvId === 'all' && offlineSshCount > 0
-                ? t('overview.ssh.companion_offline_suffix', { count: offlineSshCount })
-                : ''}
-            </span>
-            <div className="gb-segmented" role="tablist" aria-label={t('ssh.scope.a11y')}>
-              <button
-                type="button"
-                className={`gb-segmented-btn ${selectedEnvId === 'all' ? 'active' : ''}`}
-                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                onClick={() => handleSelectEnv('all')}
-              >
-                {t('ssh.scope.all')}
-              </button>
-              <button
-                type="button"
-                className={`gb-segmented-btn ${selectedEnvId === 'local' ? 'active' : ''}`}
-                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                onClick={() => handleSelectEnv('local')}
-              >
-                {t('ssh.scope.local')}
-              </button>
-              {normalizedSshHosts.slice(0, 3).map((host) => (
-                <button
-                  key={host.id || host.hostLabel}
-                  type="button"
-                  title={`${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`}
-                  className={`gb-segmented-btn ${selectedEnvId === host.id ? 'active' : ''}`}
-                  style={{ height: 22, padding: '0 8px', fontSize: 11, maxWidth: 140, minWidth: 0 }}
-                  onClick={() => handleSelectEnv(host.id)}
-                >
-                  <span className="gb-ellipsis-text">{host.hostLabel}</span>
-                </button>
-              ))}
-            </div>
-            {normalizedSshHosts.length > 3 && (
-              <select
-                className="gb-select"
-                style={{ height: 24, fontSize: 11, maxWidth: 130 }}
-                aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 3 })}
-                value={normalizedSshHosts.slice(3).some((h) => h.id === selectedEnvId) ? selectedEnvId : ''}
-                onChange={(e) => {
-                  if (e.target.value) handleSelectEnv(e.target.value);
+      {/* SSH Remote Companion & Compact Environment Picker Strip */}
+      {normalizedSshHosts.length > 0 && (() => {
+        const offlineSshHosts = normalizedSshHosts.filter((h) => h.state !== 'online' && h.state !== 'auth_expired');
+        const envSummaryText = `${
+          selectedSshHost
+            ? t('overview.ssh.remote_summary', { host: selectedSshHost.hostLabel })
+            : selectedEnvId === 'local'
+            ? t('overview.ssh.local_only_summary')
+            : onlineSshHosts.length > 0
+            ? t('overview.ssh.companion_summary', { online: onlineSshHosts.length })
+            : t('overview.ssh.local_only_summary')
+        }${
+          selectedEnvId === 'all' && offlineSshCount > 0
+            ? t('overview.ssh.companion_offline_suffix', { count: offlineSshCount })
+            : ''
+        }`;
+        return (
+          <div
+            className="gb-card"
+            data-testid="win-overview-ssh-strip"
+            style={{
+              padding: '8px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+              <div
+                className="gb-icon-badge gb-icon-badge-sm"
+                style={{
+                  background: onlineSshHosts.length > 0 ? 'var(--success-soft)' : 'var(--subcard)',
+                  border: `0.5px solid ${onlineSshHosts.length > 0 ? 'var(--success-border)' : 'var(--border-strong)'}`,
+                  color: onlineSshHosts.length > 0 ? 'var(--success)' : 'var(--text-secondary)',
                 }}
               >
-                <option value="">{t('overview.ssh.more_hosts_menu', { count: normalizedSshHosts.length - 3 })}</option>
-                {normalizedSshHosts.slice(3).map((host) => (
-                  <option key={host.id} value={host.id}>
-                    {host.hostLabel}
-                  </option>
-                ))}
+                <Server size={11.5} />
+              </div>
+              <select
+                className="gb-select"
+                data-testid="win-overview-env-select"
+                aria-label={t('ssh.picker.a11y')}
+                style={{ height: 26, fontSize: 11.5, maxWidth: 196, minWidth: 108, flexShrink: 0 }}
+                value={selectedEnvId}
+                onChange={(e) => handleSelectEnv(e.target.value)}
+              >
+                <option value="all">{t('usage.env.all')}</option>
+                <option value="local">{t('ssh.scope.local')}</option>
+                {onlineSshHosts.length > 0 && (
+                  <optgroup label={t('ssh.picker.group.online')}>
+                    {onlineSshHosts.map((host) => (
+                      <option key={host.id} value={host.id}>
+                        {host.state === 'auth_expired'
+                          ? `${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`
+                          : host.hostLabel}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {offlineSshHosts.length > 0 && (
+                  <optgroup label={t('ssh.picker.group.offline')}>
+                    {offlineSshHosts.map((host) => (
+                      <option key={host.id} value={host.id}>
+                        {host.hostLabel} · {t(sshStateI18nKey(host.state))}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
               </select>
-            )}
+              <span
+                className="gb-ellipsis-text"
+                title={envSummaryText}
+                style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', flex: 1, minWidth: 0 }}
+              >
+                {envSummaryText}
+              </span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={!reachable || remoteSyncing}
+                onClick={() => void refreshRemoteEnvironments(selectedSshHost?.id)}
+              >
+                <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
+                <span>{t('common.refresh')}</span>
+              </button>
+              <button
+                type="button"
+                className="gb-btn gb-btn-ghost gb-btn-sm"
+                onClick={() => setActivePage('usage')}
+              >
+                <span>{t('overview.ssh.view_btn')}</span>
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!reachable || remoteSyncing}
-              onClick={() => void refreshRemoteEnvironments(selectedSshHost?.id)}
-            >
-              <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
-              <span>{t('common.refresh')}</span>
-            </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-ghost gb-btn-sm"
-              onClick={() => setActivePage('usage')}
-            >
-              <span>{t('overview.ssh.view_btn')}</span>
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Hero Account & Quota Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -509,7 +503,9 @@ export function OverviewPage() {
                   className={`gb-pill gb-pill-truncate ${sshStatePillClass(selectedSshHost.state)}`}
                   title={selectedSshHost.hostLabel}
                 >
-                  {t('ssh.context.remote', { host: selectedSshHost.hostLabel })} · {t(sshStateI18nKey(selectedSshHost.state))}
+                  <span className="gb-ellipsis-text">
+                    {t('ssh.context.remote', { host: selectedSshHost.hostLabel })} · {t(sshStateI18nKey(selectedSshHost.state))}
+                  </span>
                 </span>
               )}
               {rawActiveEmail && (
@@ -532,20 +528,22 @@ export function OverviewPage() {
                 </button>
               )}
             </div>
-            <div
-              key={`email-${masked ? 'm' : 'p'}`}
-              className="selectable gb-privacy-text-fade"
-              style={{
-                fontSize: 12,
-                color: 'var(--text-secondary)',
-                marginTop: 2,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {activeEmail || (selectedSshHost ? t('ssh.context.remote_readonly_badge') : t('overview.account.add_hint'))}
-            </div>
+            {(activeEmail || selectedSshHost || contract.displayGroups.length > 0 || Boolean(dashboard?.accountsError) || !reachable) && (
+              <div
+                key={`email-${masked ? 'm' : 'p'}`}
+                className="selectable gb-privacy-text-fade"
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  marginTop: 2,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {activeEmail || (selectedSshHost ? t('ssh.context.remote_readonly_badge') : t('overview.account.add_hint'))}
+              </div>
+            )}
           </div>
           <button
             type="button"

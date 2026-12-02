@@ -8458,6 +8458,351 @@ import Cocoa
             check(pref2b.proxyManualContainer.isHidden, "VC-P3-07: abandoned empty manual draft must reset to effective mode")
         }
 
+        // Visual audit Batch 1-3 regression assertions (P1-8..P1-13, P2-7..P2-11)
+        do {
+            let savedLocale = L10n.shared.currentLocale
+            defer { _ = L10n.shared.setLanguage(savedLocale, notify: false) }
+
+            let vaDir = state.appendingPathComponent("visual-audit-regression")
+            try? FileManager.default.removeItem(at: vaDir)
+            try FileManager.default.createDirectory(at: vaDir, withIntermediateDirectories: true)
+            let vaHost = Assistant(state: vaDir)
+            vaHost.configuration = try ConfigurationStore(state: vaDir)
+            vaHost.bridge = BackendBridge(resources: state, state: vaDir)
+            vaHost.reachable = true
+            let nowVa = Date().timeIntervalSince1970
+            let vaIso3h = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 3 * 3600 + 660))
+            let vaIso4d = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 4 * 86400 + 36000))
+            let vaIso1h39m = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 1 * 3600 + 2340))
+            let vaIso2d7h = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 2 * 86400 + 25200))
+            let vaLongName = "Extremely Long Enterprise Developer Display Name For Overflow Stress Testing 2026"
+            vaHost.cachedAccounts = [
+                [
+                    "id": "va-acc-1",
+                    "name": vaLongName,
+                    "email": "enterprise.platform.engineering.superlong.alias@example.invalid",
+                    "subscription_tier": "ULTRA",
+                    "quota_updated_at": Int(nowVa),
+                    "quotaGroups": [
+                        [
+                            "key": "gemini",
+                            "displayName": "Gemini",
+                            "summaryLabel": "Gemini",
+                            "isStandalone": false,
+                            "windows": [
+                                ["period": "5h", "label": "5h", "known": true, "remaining": 0.84, "stale": false, "resetTime": vaIso3h],
+                                ["period": "weekly", "label": "weekly", "known": true, "remaining": 0.42, "stale": false, "resetTime": vaIso4d]
+                            ]
+                        ],
+                        [
+                            "key": "claude",
+                            "displayName": "Claude/GPT",
+                            "summaryLabel": "Claude/GPT",
+                            "isStandalone": false,
+                            "windows": [
+                                ["period": "5h", "label": "5h", "known": true, "remaining": 0.18, "stale": false, "resetTime": vaIso1h39m],
+                                ["period": "weekly", "label": "weekly", "known": true, "remaining": 0.56, "stale": false, "resetTime": vaIso2d7h]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+            vaHost.activeAccountId = "va-acc-1"
+            vaHost.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_events" {
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "today",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "snapshot_id": "va-snap",
+                        "generated_at": Int(nowVa),
+                        "total": 1,
+                        "rows": [[
+                            "model": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                            "model_id": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                            "thinking_effort": "high",
+                            "environment_kind": "ssh",
+                            "environment_id": "ssh:gpu-cluster-east-01.internal",
+                            "environment_label": "gpu-cluster-east-01.internal",
+                            "account_email": "enterprise.platform@example.invalid",
+                            "input_tokens": 12420,
+                            "output_tokens": 2428,
+                            "cached_tokens": 283720,
+                            "cache_write_tokens": 8500,
+                            "output_tps": 89.5,
+                            "timestamp_seconds": nowVa
+                        ]]
+                    ]
+                }
+                if cmd == "cache_status" {
+                    return [
+                        "ok": true,
+                        "running": false,
+                        "reclaimableBytes": 128_000_000,
+                        "safeBytes": 96_000_000,
+                        "historyBytes": 32_000_000,
+                        "protectedBytes": 64_000_000,
+                        "runtimeTargets": [],
+                        "historyTargets": [],
+                        "snapshots": [[
+                            "id": "va-snap-1",
+                            "totalBytes": 96_000_000,
+                            "fileCount": 14,
+                            "timestamp": Int(nowVa - 300),
+                            "items": ["GPUCache", "DawnGraphiteCache"]
+                        ]]
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let vaWin = makeHeadlessHostWindow(width: 880, height: 580)
+            vaHost.window = vaWin
+            defer {
+                vaWin.contentView = nil
+                vaHost.window = nil
+                vaWin.orderOut(nil)
+            }
+
+            // 1) P1-8: UsageLogController search field icon does not overlap placeholder/text rect
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let vaLog = UsageLogController(app: vaHost, period: "today")
+            vaLog.show(in: vaWin, onDismiss: {})
+            pump(0.05)
+            vaLog.sheet.contentView?.layoutSubtreeIfNeeded()
+            if let searchCell = vaLog.search.cell as? NSSearchFieldCell {
+                let sBounds = vaLog.search.bounds
+                let btnRect = searchCell.searchButtonRect(forBounds: sBounds)
+                let txtRect = searchCell.searchTextRect(forBounds: sBounds)
+                check(
+                    sBounds.width > 0 && txtRect.minX >= btnRect.maxX + 2.0,
+                    "VA-P1-8: UsageLogController searchTextRect.minX (\(txtRect.minX)) must be >= searchButtonRect.maxX + 2 (\(btnRect.maxX + 2))"
+                )
+            } else {
+                check(false, "VA-P1-8: UsageLogController search must use NSSearchFieldCell")
+            }
+            vaLog.closeSheet()
+            waitForSheetDetach(on: vaWin, description: "vaLog detach")
+
+            // 2) P1-9: MenuFloatingPanel Tab 2 stays locked to panelWidth with 65+ char account display name
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let vaMenuCtrl = vaHost.ensureMenuPanelController()
+            let vaMenuPanel = vaHost.ensureMenuPanel(hosting: vaMenuCtrl)
+            vaMenuPanel.setFrameOrigin(NSPoint(x: -24000, y: -24000))
+            vaMenuCtrl.panelWillOpen()
+            vaMenuCtrl.selectTab(2, persist: false)
+            pump(0.05)
+            vaMenuCtrl.view.layoutSubtreeIfNeeded()
+            check(
+                vaMenuPanel.frame.width <= MenuPanelController.panelWidth + 0.5,
+                "VA-P1-9: MenuFloatingPanel Tab 2 width (\(vaMenuPanel.frame.width)) must stay <= \(MenuPanelController.panelWidth + 0.5)"
+            )
+            vaMenuPanel.orderOut(nil)
+
+            // 3) P1-10: UsageEventCard attributed model string carries truncating lineBreakMode & non-empty accountLabel width >= 80
+            let vaCardHost = NSView(frame: NSRect(x: 0, y: 0, width: 656, height: 64))
+            let vaCard = UsageEventCard(frame: NSRect(x: 0, y: 0, width: 656, height: 64))
+            vaCard.translatesAutoresizingMaskIntoConstraints = false
+            vaCardHost.addSubview(vaCard)
+            NSLayoutConstraint.activate([
+                vaCard.leadingAnchor.constraint(equalTo: vaCardHost.leadingAnchor),
+                vaCard.trailingAnchor.constraint(equalTo: vaCardHost.trailingAnchor),
+                vaCard.topAnchor.constraint(equalTo: vaCardHost.topAnchor),
+                vaCard.bottomAnchor.constraint(equalTo: vaCardHost.bottomAnchor)
+            ])
+            vaCard.configure([
+                "model": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                "model_id": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                "thinking_effort": "high",
+                "environment_kind": "ssh",
+                "environment_id": "ssh:gpu-cluster-east-01.internal",
+                "environment_label": "gpu-cluster-east-01.internal",
+                "account_email": "enterprise.platform@example.invalid",
+                "input_tokens": 12420,
+                "output_tokens": 2428,
+                "cached_tokens": 283720,
+                "cache_write_tokens": 8500,
+                "output_tps": 89.5,
+                "timestamp_seconds": nowVa
+            ])
+            vaCardHost.layoutSubtreeIfNeeded()
+            let vaModelAttr = vaCard.modelLabel.attributedStringValue
+            let vaPara = vaModelAttr.length > 0 ? (vaModelAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle) : nil
+            let hasTruncatingBreak = vaPara?.lineBreakMode == .byTruncatingMiddle
+                || vaPara?.lineBreakMode == .byTruncatingTail
+                || vaPara?.lineBreakMode == .byTruncatingHead
+            check(hasTruncatingBreak, "VA-P1-10: UsageEventCard modelLabel attributedStringValue must specify truncating lineBreakMode")
+            check(
+                !vaCard.accountLabel.isHidden && vaCard.accountLabel.bounds.width >= 80.0,
+                "VA-P1-10: UsageEventCard non-empty accountLabel width (\(vaCard.accountLabel.bounds.width)) must be >= 80pt"
+            )
+
+            // 4) P1-11: UsageCustomRangePopoverController subtitles do not truncate in both zh-Hans and en
+            for locale in ["zh-Hans", "en"] {
+                _ = L10n.shared.setLanguage(locale, notify: false)
+                let opts = UsageQuotaCycleCatalog.buildOptions(
+                    contract: QuotaPresentation.contract(vaHost.cachedAccounts[0]),
+                    targetAccountId: "va-acc-1",
+                    now: Date(timeIntervalSince1970: nowVa)
+                )
+                let popVC = UsageCustomRangePopoverController(
+                    startDate: "2026-11-26",
+                    endDate: "2026-12-02",
+                    cycleOptions: opts,
+                    activeCycleId: opts.first(where: { $0.isAvailable })?.id,
+                    activeCalendarPreset: nil
+                )
+                let popWin = makeHeadlessHostWindow(width: 534, height: 390)
+                popWin.contentViewController = popVC
+                popVC.view.layoutSubtreeIfNeeded()
+                let fit = popVC.view.fittingSize
+                popWin.setContentSize(NSSize(width: max(534, fit.width), height: max(376, fit.height)))
+                popVC.view.layoutSubtreeIfNeeded()
+                let expectedSubtitles = Set(opts.map(\.subtitle).filter { !$0.isEmpty })
+                var checkedSubs = 0
+                func walkPopover(_ v: NSView) {
+                    if let tf = v as? NSTextField, !tf.isHidden, expectedSubtitles.contains(tf.stringValue) {
+                        checkedSubs += 1
+                        let measuredW = ceil((tf.stringValue as NSString).size(withAttributes: [.font: tf.font ?? NSFont.systemFont(ofSize: 10)]).width)
+                        check(
+                            measuredW <= tf.bounds.width + 1.0,
+                            "VA-P1-11 (\(locale)): popover subtitle '\(tf.stringValue)' truncated (measured=\(measuredW) > bounds=\(tf.bounds.width))"
+                        )
+                    }
+                    for child in v.subviews { walkPopover(child) }
+                }
+                walkPopover(popVC.view)
+                check(checkedSubs >= 4, "VA-P1-11 (\(locale)): expected >= 4 cycle subtitles checked, got \(checkedSubs)")
+                popWin.orderOut(nil)
+            }
+
+            // 5) P1-12 + P2-11: English 880x580 critical subtitles wrap up to 2 lines without clipping & QuotaBarView overdue+stale fits
+            _ = L10n.shared.setLanguage("en", notify: false)
+            func assertMultilineNoClip(_ label: NSTextField, name: String) {
+                check(label.maximumNumberOfLines == 2, "VA-P1-12: \(name) must allow 2 lines (got \(label.maximumNumberOfLines))")
+                let neededH = ceil(label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, label.bounds.width), height: 10000)).height ?? 0)
+                check(
+                    label.bounds.width > 0 && neededH <= label.bounds.height + 2.5,
+                    "VA-P1-12: \(name) clipped at 880x580 EN (neededH=\(neededH) > boundsH=\(label.bounds.height), boundsW=\(label.bounds.width))"
+                )
+            }
+
+            // 5a) Overview debug port warning banner
+            let vaOverview = DashboardPage(app: vaHost)
+            let overviewSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaOverview.view.translatesAutoresizingMaskIntoConstraints = false
+            overviewSplitHost.addSubview(vaOverview.view)
+            pin(vaOverview.view, to: overviewSplitHost)
+            vaWin.contentView = overviewSplitHost
+            vaOverview.debugPortBannerBox.isHidden = false
+            vaOverview.debugPortBodyLabel.stringValue = L10n.t("debug_port_missing.banner_body")
+            overviewSplitHost.layoutSubtreeIfNeeded()
+            assertMultilineNoClip(vaOverview.debugPortBodyLabel, name: "Overview.debugPortBodyLabel")
+
+            // 5b) Accounts standby advisor subtitle
+            let vaAccounts = AccountsPage(app: vaHost)
+            let accSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaAccounts.view.translatesAutoresizingMaskIntoConstraints = false
+            accSplitHost.addSubview(vaAccounts.view)
+            pin(vaAccounts.view, to: accSplitHost)
+            vaWin.contentView = accSplitHost
+            vaAccounts.policySubtitleLabel.stringValue = "Monitor All Available Models · Recommend at ≤ 15% (≥ 35%, confirm to switch) · Local only"
+            accSplitHost.layoutSubtreeIfNeeded()
+            assertMultilineNoClip(vaAccounts.policySubtitleLabel, name: "Accounts.policySubtitleLabel")
+
+            // 5c) Settings refresh interval subtitle
+            let vaPrefs = PreferencesController(app: vaHost)
+            let prefSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaPrefs.view.translatesAutoresizingMaskIntoConstraints = false
+            prefSplitHost.addSubview(vaPrefs.view)
+            pin(vaPrefs.view, to: prefSplitHost)
+            vaWin.contentView = prefSplitHost
+            prefSplitHost.layoutSubtreeIfNeeded()
+            var foundRefreshSubtitle: NSTextField?
+            func findRefreshSub(_ v: NSView) {
+                if let tf = v as? NSTextField, tf.stringValue.contains("Manual Only") {
+                    foundRefreshSubtitle = tf
+                    return
+                }
+                for child in v.subviews where foundRefreshSubtitle == nil { findRefreshSub(child) }
+            }
+            findRefreshSub(vaPrefs.view)
+            if let refreshSub = foundRefreshSubtitle {
+                assertMultilineNoClip(refreshSub, name: "Settings.refreshSubtitle")
+            } else {
+                check(false, "VA-P1-12: failed to locate Settings refresh interval English subtitle")
+            }
+
+            // P2-11 quick guard: QuotaBarView at 880x580 column width (~276pt) fits overdue+stale reset text
+            let vaBarHost = NSView(frame: NSRect(x: 0, y: 0, width: 276, height: 36))
+            let vaBar = QuotaBarView(title: "Claude/GPT · 5 Hours", percentage: 18, resetText: "Reset overdue · Stale data", stale: true)
+            vaBar.translatesAutoresizingMaskIntoConstraints = false
+            vaBarHost.addSubview(vaBar)
+            pin(vaBar, to: vaBarHost)
+            vaBarHost.layoutSubtreeIfNeeded()
+            let vaResetMeasured = ceil((vaBar.resetLabel.stringValue as NSString).size(withAttributes: [.font: vaBar.resetLabel.font ?? NSFont.systemFont(ofSize: 10)]).width)
+            check(
+                vaResetMeasured <= vaBar.resetLabel.bounds.width + 1.0,
+                "VA-P2-11: QuotaBarView overdue+stale text '\(vaBar.resetLabel.stringValue)' must not truncate at 276pt (measured=\(vaResetMeasured) > bounds=\(vaBar.resetLabel.bounds.width))"
+            )
+
+            // 6) P1-13: UpdateSheetController downloading state has zero hasAmbiguousLayout and percentLabel right-aligned with progressBar
+            let vaRelease = AppReleaseInfo(
+                version: "1.4.0",
+                tagName: "v1.4.0",
+                title: "GravityBox v1.4.0",
+                changelog: "- Regression verification release",
+                publishedDate: "2026-12-02",
+                htmlURL: URL(string: "https://github.com/example/gravitybox/releases/tag/v1.4.0")!,
+                dmgURL: URL(string: "https://example.invalid/GravityBox-1.4.0-arm64.dmg"),
+                sha256URL: URL(string: "https://example.invalid/GravityBox-1.4.0-arm64.dmg.sha256")
+            )
+            vaHost.updateManager.simulateRelease(vaRelease)
+            vaHost.presentUpdateSheet()
+            pump(0.04)
+            if let upd = vaHost.updateSheetController, let root = upd.sheet.contentView {
+                vaHost.updateManager.simulateDownloading(vaRelease, progressPercent: 64, completedBytes: 26_843_545, totalBytes: 41_943_040)
+                pump(0.04)
+                root.layoutSubtreeIfNeeded()
+                var ambiguousViews: [String] = []
+                func walkAmbiguous(_ v: NSView) {
+                    if v.isHidden { return }
+                    if v.hasAmbiguousLayout {
+                        ambiguousViews.append(String(describing: type(of: v)))
+                    }
+                    for child in v.subviews { walkAmbiguous(child) }
+                }
+                walkAmbiguous(root)
+                check(ambiguousViews.isEmpty, "VA-P1-13: UpdateSheetController downloading must have zero ambiguous layout (found \(ambiguousViews))")
+                let pctMaxX = upd.progressPercentLabel.convert(upd.progressPercentLabel.bounds, to: root).maxX
+                let barMaxX = upd.progressBarView.convert(upd.progressBarView.bounds, to: root).maxX
+                check(
+                    abs(pctMaxX - barMaxX) <= 1.0,
+                    "VA-P1-13: UpdateSheetController percentLabel.maxX (\(pctMaxX)) must align with progressBar.maxX (\(barMaxX))"
+                )
+                upd.closeSheet()
+                waitForSheetDetach(on: vaWin, description: "vaUpdate detach")
+            } else {
+                check(false, "VA-P1-13: failed to present UpdateSheetController")
+            }
+
+            // 7) P2-8: MaintenanceSheetController English stays within sheetWidth + 0.5
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let vaMaint = MaintenanceSheetController(app: vaHost)
+            vaMaint.show(in: vaWin)
+            pump(0.06)
+            vaMaint.sheet.contentView?.layoutSubtreeIfNeeded()
+            let maintW = vaMaint.sheet.contentView?.bounds.width ?? 0
+            check(
+                maintW > 0 && maintW <= MaintenanceSheetController.sheetWidth + 0.5,
+                "VA-P2-8: MaintenanceSheetController EN width (\(maintW)) must stay <= \(MaintenanceSheetController.sheetWidth + 0.5)"
+            )
+            vaMaint.closeSheet()
+            waitForSheetDetach(on: vaWin, description: "vaMaint detach")
+        }
+
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]
         window.orderOut(nil)
         assertNoVisibleWindowsOnScreen("after-main-window-orderOut")
