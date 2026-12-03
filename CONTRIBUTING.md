@@ -114,7 +114,7 @@ npm run test:win        # 编译后端并运行快速测试、Win32 Helper 与 T
 npm run package:win     # 构建 Windows 自包含 .zip（附加 --installer 生成用户级 NSIS .exe）
 npm run smoke:win       # 校验已打包 Windows 便携包/安装器与 Named Pipe IPC 闭环
 ```
-Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package-windows.yml`（`windows-latest`）独立承载，不阻塞 macOS CI 与正式版发布门禁。
+Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package-windows.yml`（`windows-latest`）独立承载，不阻塞日常 macOS PR/CI 与草稿 DMG 构建；正式公开双端 Release 前须通过同提交双端 CI（`ci.yml` + `ci-windows.yml`）与 Windows 安装器冒烟（详见第 7 节）。
 
 ---
 

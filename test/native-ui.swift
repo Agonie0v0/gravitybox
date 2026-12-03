@@ -5975,6 +5975,11 @@ import Cocoa
             check(prefs.proxyRelaunchBtn.isHidden, "Active + overriddenByShell must hide proxyRelaunchBtn")
             check(prefs.proxySubtitleLabel.stringValue.contains("Shell") && prefs.proxySubtitleLabel.stringValue.contains("9999"), "Active + overriddenByShell must explain shell override")
 
+            SystemProxyResolver.testRunningProxyStateOverride = .unknown
+            prefs.update()
+            check(prefs.proxyRelaunchBtn.isHidden, "Active + unknown must conservatively hide proxyRelaunchBtn")
+            check(prefs.proxySubtitleLabel.stringValue.contains("7891"), "Active + unknown must display target proxy URL")
+
             // Switch to manual mode (empty field -> shows manual input container without snapping back)
             autoreleasepool {
                 let prefsHostWin = makeHeadlessHostWindow(width: 780, height: 640)
@@ -6060,14 +6065,15 @@ import Cocoa
                 ("matched", httpHttpsRaw, .matched(activeUrl: "http://127.0.0.1:7891")),
                 ("missing", httpHttpsRaw, .missing),
                 ("mismatch", httpHttpsRaw, .mismatch(actualUrl: "http://127.0.0.1:1087", expectedUrl: "http://127.0.0.1:7891")),
-                ("overriddenByShell", httpHttpsRaw, .overriddenByShell(lsActualUrl: "http://127.0.0.1:9999", appInjectedUrl: "http://127.0.0.1:7891", expectedUrl: "http://127.0.0.1:7891"))
+                ("overriddenByShell", httpHttpsRaw, .overriddenByShell(lsActualUrl: "http://127.0.0.1:9999", appInjectedUrl: "http://127.0.0.1:7891", expectedUrl: "http://127.0.0.1:7891")),
+                ("unknown", httpHttpsRaw, .unknown)
             ] {
                 SystemProxyResolver.testSystemProxySettingsOverride = rawMap
                 SystemProxyResolver.testRunningProxyStateOverride = runState
                 enPrefs.update()
                 assertNoHan(enPrefs.proxySubtitleLabel.stringValue, "state=\(label)")
             }
-            check(enPrefs.proxyRelaunchBtn.isHidden, "English overriddenByShell must hide relaunch button")
+            check(enPrefs.proxyRelaunchBtn.isHidden, "English unknown must hide relaunch button")
             enPrefs.proxyModePopup.selectItem(at: 2)
             enPrefs.proxyModeChanged()
             assertNoHan(enPrefs.proxySubtitleLabel.stringValue, "manual prompt")
@@ -7200,6 +7206,99 @@ import Cocoa
             } else {
                 check(false, "P0-6: expected .overriddenByShell state (got \(overrideState))")
             }
+
+            // [8-01] SystemProxy aggregation & unreadable env distinction
+            let expectedProxy = "http://127.0.0.1:7890"
+            let unreadableAppOnly = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: []
+            )
+            check(unreadableAppOnly == .unknown, "8-01: app=nil(unreadable) with no ls must classify as .unknown (got \(unreadableAppOnly))")
+
+            let unreadableAppWithMatchedLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(unreadableAppWithMatchedLs == .unknown, "8-01: app=nil(unreadable) + ls=.matched must classify as .unknown (got \(unreadableAppWithMatchedLs))")
+
+            let matchedAppWithUnreadableLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": expectedProxy],
+                languageServerEnvs: [nil]
+            )
+            check(matchedAppWithUnreadableLs == .unknown, "8-01: app=.matched + ls=nil(unreadable) must classify as .unknown (got \(matchedAppWithUnreadableLs))")
+
+            let missingAppWithMatchedLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: [:],
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(missingAppWithMatchedLs == .missing, "8-01: app=.missing + ls=.matched must classify as .missing (got \(missingAppWithMatchedLs))")
+
+            let mismatchAppWithMissingLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": "http://127.0.0.1:1087"],
+                languageServerEnvs: [[:]]
+            )
+            check(
+                mismatchAppWithMissingLs == .mismatch(actualUrl: "http://127.0.0.1:1087", expectedUrl: expectedProxy),
+                "8-01: app=.mismatch + ls=.missing must classify as .mismatch (got \(mismatchAppWithMissingLs))"
+            )
+
+            let bothMatched = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": expectedProxy],
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(bothMatched == .matched(activeUrl: expectedProxy), "8-01: app=.matched + ls=.matched must classify as .matched (got \(bothMatched))")
+
+            let noProcesses = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: [],
+                hasMainProcess: false
+            )
+            check(noProcesses == .notRunning, "8-01: no main process and no ls must classify as .notRunning (got \(noProcesses))")
+            check(SystemProxyResolver.parseProcArgs2Environment([]) == nil, "8-01: empty procargs2 buffer must return nil instead of empty env")
+
+            // [3-01] DashboardPage dashboard_summary must pass skipLiveQuotaProbe aligned with quotaRefreshMinutes
+            let dashManualState = state.appendingPathComponent("dash-skip-live-probe-state")
+            try FileManager.default.createDirectory(at: dashManualState, withIntermediateDirectories: true)
+            let dashManualHost = Assistant(state: dashManualState)
+            dashManualHost.configuration = try ConfigurationStore(state: dashManualState)
+            dashManualHost.bridge = BackendBridge(resources: state, state: dashManualState)
+            dashManualHost.reachable = true
+            var dashSummaryPayloads: [[String: Any]] = []
+            dashManualHost.bridge.fixtureReply = { payload in
+                if (payload["command"] as? String) == "dashboard_summary" {
+                    dashSummaryPayloads.append(payload)
+                }
+                return ["ok": true]
+            }
+            let dashManualPage = DashboardPage(app: dashManualHost)
+            dashManualHost.configuration.value.quotaRefreshMinutes = 0
+            dashManualPage.update(force: true)
+            pump()
+            check(
+                (dashSummaryPayloads.last?["skipLiveQuotaProbe"] as? Bool) == true,
+                "3-01: dashboard_summary must pass skipLiveQuotaProbe=true when quotaRefreshMinutes == 0"
+            )
+            dashManualHost.configuration.value.quotaRefreshMinutes = 15
+            dashManualPage.update(force: true)
+            pump()
+            check(
+                (dashSummaryPayloads.last?["skipLiveQuotaProbe"] as? Bool) == false,
+                "3-01: dashboard_summary must pass skipLiveQuotaProbe=false when quotaRefreshMinutes > 0"
+            )
         }
 
         // MARK: - P1-16 ~ P1-29 Regression Guards (Menu Consistency, Focus Rings, Accessibility, Error States & Update State)

@@ -17,4 +17,4 @@ macOS 官方预构建包目前面向 Apple Silicon（`arm64`）；Intel（`x86_6
 
 ## 双端架构与发布指纹解耦
 - **macOS 原生主线（作者主导并实机验收）**：通过 `native/`（Swift 6 / AppKit）与内置 Node 22 通信（Unix Domain Socket IPC），官方预构建面向 `arm64`，同时通过 `tools/native-target.mjs` 支持宿主架构 `x86_64` 本地源码构建与更新架构保护；由 `tools/release-integrity.mjs` 的 `sourceDigest` 严格守卫，Windows 端代码（`windows/` 与 `tools/*win*` 等）**不计入** `sourceDigest`。
-- **Windows x64 社区共建端（`@Agonie0v0` 贡献，社区跟进各版本真机验收）**：通过 `src/platform/` 统一收口平台路径/文件系统/Named Pipe IPC/Win32 助手调用，结合 `windows/win-helper` 与 `windows/app` 运行；使用独立 `windowsSourceDigest`、非阻塞 `.github/workflows/ci-windows.yml` 及手动 `package-windows.yml`（生成自包含 `.zip` 与用户级 NSIS `-setup.exe`），绝不阻塞 macOS 门禁与发版。
+- **Windows x64 社区共建端（`@Agonie0v0` 贡献，社区跟进各版本真机验收）**：通过 `src/platform/` 统一收口平台路径/文件系统/Named Pipe IPC/Win32 助手调用，结合 `windows/win-helper` 与 `windows/app` 运行；使用独立 `windowsSourceDigest`、独立 `.github/workflows/ci-windows.yml` 及手动 `package-windows.yml`（生成自包含 `.zip` 与用户级 NSIS `-setup.exe`）——不阻塞日常 macOS PR/CI 与草稿 DMG 构建，正式公开双端 Release 前须通过双端 CI 与 Windows 安装器冒烟。

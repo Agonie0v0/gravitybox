@@ -80,7 +80,7 @@ export async function loadRawPricingTable(
   const merged: Record<string, ApiPricingEntry> = Object.assign(Object.create(null), DEFAULT_API_PRICES);
   const publicKeys = new Set<string>(FEED_MODEL_KEYS);
 
-  // 1. 尝试合并本地远程缓存（禁止早于内置目录日期的旧远端缓存降级覆盖较新的官方目录）
+  // 1. 尝试合并本地远程缓存（禁止缺失合法日期或早于内置目录日期的旧远端缓存降级覆盖较新的官方目录）
   resetAndRegisterRemoteModelMetadata({});
   try {
     const rawRemote = await readFile(remotePricingCachePath, 'utf8');
@@ -94,7 +94,7 @@ export async function loadRawPricingTable(
       { version: remoteVer, updatedAt: remoteUpdatedAt },
       { version: PRICING_METADATA.version, updatedAt: PRICING_METADATA.updatedAt }
     );
-    const isOlderDatedFeed = cmpToBuiltin !== null && cmpToBuiltin < 0;
+    const isOlderDatedFeed = cmpToBuiltin === null || cmpToBuiltin < 0;
     resetAndRegisterRemoteModelMetadata(parsedRemote, {
       onlyNewEntries: isOlderDatedFeed,
       authoritativeSnapshot: !isOlderDatedFeed,

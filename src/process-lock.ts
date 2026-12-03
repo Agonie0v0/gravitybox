@@ -55,9 +55,25 @@ export async function cleanupStaleOrphanLocks(
   return removed;
 }
 
+const MAX_ENOENT_SPINS = 16;
+const MAX_RECLAIM_RECURSION_DEPTH = 2;
+
 /** Same-user exclusive lease. Only a provably dead owner may be reclaimed. */
 export async function acquireProcessLease(path: string, timeoutMs = 15000, busyMessage = bt('lock.busy')): Promise<ProcessLease> {
-  const deadline = Date.now() + timeoutMs, nonce = randomUUID();
+  return acquireProcessLeaseInternal(path, timeoutMs, busyMessage, 0);
+}
+
+async function acquireProcessLeaseInternal(
+  path: string,
+  timeoutMs: number,
+  busyMessage: string,
+  reclaimDepth: number,
+): Promise<ProcessLease> {
+  const safeTimeoutMs = Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : 0);
+  const deadline = Date.now() + safeTimeoutMs, nonce = randomUUID();
+  let enoentSpins = 0;
+  let postReclaimCreateRetryUsed = false;
+  let reclaimedLockRetryUsed = false;
   while (true) {
     try {
       if (isWindows()) {
@@ -122,7 +138,15 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
         throw error;
       }
       const info = await statLockFile(path).catch(() => null);
-      if (!info) continue;
+      if (!info) {
+        enoentSpins++;
+        if (Date.now() < deadline) {
+          if (enoentSpins > MAX_ENOENT_SPINS) await delay(10);
+          continue;
+        }
+        if (enoentSpins <= 2) continue;
+        throw new Error(busyMessage);
+      }
       if (!info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser({ uid: Number(info.uid) })) throw new Error(bt('lock.identity_mismatch'));
       const text = await readFile(path, 'utf8').catch(() => '');
       let pid = 0;
@@ -139,6 +163,10 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
             try {
               await atomicRenameWithRetry(path, path + '.orphan-' + Date.now() + '-' + nonce, { maxRetries: 1, baseDelayMs: 15 });
               if (Date.now() < deadline) continue;
+              if (!postReclaimCreateRetryUsed) {
+                postReclaimCreateRetryUsed = true;
+                continue;
+              }
             } catch {
               // 仍被占用或已被其它进程回收，按正常退避重试
             }
@@ -153,6 +181,10 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
             try {
               await rename(path,path+'.orphan-'+Date.now()+'-'+nonce);
               if (Date.now() < deadline) continue;
+              if (!postReclaimCreateRetryUsed) {
+                postReclaimCreateRetryUsed = true;
+                continue;
+              }
             } catch {}
           }
         }
@@ -181,10 +213,22 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
             if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure;
             // Acquire/release the recovery lease through the same stale-owner protocol.
             const remainingMs = deadline - Date.now();
-            if (remainingMs <= 0) throw new Error(busyMessage);
-            const cleanup = await acquireProcessLease(reclaimPath, remainingMs);
+            if (remainingMs <= 0) {
+              if (reclaimDepth >= MAX_RECLAIM_RECURSION_DEPTH || reclaimedLockRetryUsed) {
+                throw new Error(busyMessage);
+              }
+              const cleanup = await acquireProcessLeaseInternal(reclaimPath, 0, busyMessage, reclaimDepth + 1);
+              await cleanup.release();
+              reclaimedLockRetryUsed = true;
+              continue;
+            }
+            const cleanup = await acquireProcessLeaseInternal(reclaimPath, remainingMs, busyMessage, reclaimDepth + 1);
             await cleanup.release();
             if (Date.now() < deadline) continue;
+            if (!reclaimedLockRetryUsed) {
+              reclaimedLockRetryUsed = true;
+              continue;
+            }
           }
           if (reclaim) {
             let reclaimed = false;
@@ -209,7 +253,13 @@ export async function acquireProcessLease(path: string, timeoutMs = 15000, busyM
               await reclaim.close().catch(() => {});
               await unlinkWithRetry(reclaimPath).catch(() => {});
             }
-            if (reclaimed && Date.now() < deadline) continue;
+            if (reclaimed) {
+              if (Date.now() < deadline) continue;
+              if (!postReclaimCreateRetryUsed) {
+                postReclaimCreateRetryUsed = true;
+                continue;
+              }
+            }
           }
         }
       }

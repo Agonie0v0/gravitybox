@@ -181,7 +181,7 @@ extension Assistant {
         switch currentRunningProxyState(resolution: resolution) {
         case .missing, .mismatch:
             return true
-        case .notRunning, .matched, .overriddenByShell:
+        case .notRunning, .matched, .overriddenByShell, .unknown:
             return false
         }
     }
@@ -1203,7 +1203,7 @@ extension Assistant {
                 switch SystemProxyResolver.inspectRunningAntigravity(expected: proxyResolution, appPath: appPath) {
                 case .missing, .mismatch:
                     needsProxy = true
-                case .notRunning, .matched, .overriddenByShell:
+                case .notRunning, .matched, .overriddenByShell, .unknown:
                     needsProxy = false
                 }
             } else {

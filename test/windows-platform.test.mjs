@@ -1797,3 +1797,89 @@ test('Windows 便捷安装脚本与 Scoop manifest 契约及 macOS sourceDigest 
   const verified = await updateScoopManifest({ projectRoot: dir, templatePath, outPath, sidecarPath, check: true });
   assert.equal(verified.changed, false);
 });
+
+test('10-01: NSIS 升级脚本保留残留备份、严格核验三处回滚错误并搬运顶层许可文件', async () => {
+  const nsiText = await readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8');
+
+  // 1. 安装入口段（SecCore 到展开 stage 前）只清理 .gb-upgrade-stage，严禁无条件删除 .gb-upgrade-backup
+  const entrySlice = nsiText.match(/Section "\$\(SEC_CoreTitle\)" SecCore([\s\S]*?)File \/r "\$\{STAGE_DIR\}\\\*"/)?.[1] ?? '';
+  assert.ok(entrySlice.length > 0, '必须匹配到 SecCore 安装入口段');
+  assert.equal(
+    entrySlice.includes('RMDir /r "$INSTDIR\\.gb-upgrade-stage"'),
+    true,
+    '入口段必须清理临时 .gb-upgrade-stage 目录',
+  );
+  assert.equal(
+    entrySlice.includes('RMDir /r "$INSTDIR\\.gb-upgrade-backup"'),
+    false,
+    '入口段严禁无条件删除上次中断遗留的 .gb-upgrade-backup 备份',
+  );
+  // 存在残留备份而目标残缺时保留旧备份（OldBackupPreserved / $R3）
+  assert.match(
+    nsiText,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-backup\\\$\{APP_EXE\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-backup\\resources\\\*\.?\*"[\s\S]*?StrCpy \$R3 "1"/,
+    '目标目录残缺且存在残留备份时必须保留 .gb-upgrade-backup 并标记 $R3',
+  );
+
+  // 2. 失败恢复标记宏与双语告警文案必须明确写入 recovery-required.txt 且提示保留 .gb-upgrade-backup
+  assert.match(
+    nsiText,
+    /!macro WriteBackupRecoveryMarker[\s\S]*?FileOpen \$0 "\$INSTDIR\\\.gb-upgrade-backup\\recovery-required\.txt" w[\s\S]*?!macroend/,
+    '必须定义 WriteBackupRecoveryMarker 宏写入 recovery-required.txt',
+  );
+  assert.match(nsiText, /LangString ERR_UpgradeRollbackFailed \$\{LANG_ENGLISH\} "[^"]*\.gb-upgrade-backup[^"]*"/);
+  assert.match(nsiText, /LangString ERR_UpgradeRollbackFailed \$\{LANG_SIMPCHINESE\} "[^"]*\.gb-upgrade-backup[^"]*"/);
+
+  // 3. 三处回滚分支均须检查 ClearErrors + ${If} ${Errors}，仅 0 错误且旧主程序就位时删除备份，失败路径保留备份并写 recovery-required
+  const rollbackBlocks = [
+    nsiText.match(/; Rollback branch 1:[\s\S]*?StrCpy \$R2 "1"/)?.[0] ?? '',
+    nsiText.match(/; Rollback branch 2:[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\\$\{APP_EXE\}"/)?.[0] ?? '',
+    nsiText.match(/; Rollback branch 3:[\s\S]*?; Move top-level license files/)?.[0] ?? '',
+  ];
+  rollbackBlocks.forEach((block, idx) => {
+    const label = `Rollback branch ${idx + 1}`;
+    assert.ok(block.length > 0, `缺少 ${label}`);
+    assert.match(block, /ClearErrors[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-backup\\[\s\S]*?\$\{If\} \$\{Errors\}/, `${label} 必须在回滚 Rename 前后使用 ClearErrors 与 \${If} \${Errors} 核验`);
+    assert.match(
+      block,
+      /\$\{If\} \$R4 == "0"[\s\S]*?\$\{AndIf\} \$\{FileExists\} "\$INSTDIR\\\$\{APP_EXE\}"[\s\S]*?RMDir \/r "\$INSTDIR\\\.gb-upgrade-backup"[\s\S]*?\$\{Else\}[\s\S]*?!insertmacro WriteBackupRecoveryMarker[\s\S]*?Abort "\$\(ERR_UpgradeRollbackFailed\)"/,
+      `${label} 仅可在 0 错误且旧主程序已恢复时清理备份，失败路径必须保留 .gb-upgrade-backup 并写 recovery-required`,
+    );
+    const elseBranch = block.match(/Abort "\$\(ERR_UpgradeRolledBack\)"[\s\S]*?\$\{Else\}([\s\S]*?)Abort "\$\(ERR_UpgradeRollbackFailed\)"/)?.[1] ?? '';
+    assert.ok(elseBranch.includes('!insertmacro WriteBackupRecoveryMarker'), `${label} 失败分支必须调用 WriteBackupRecoveryMarker`);
+    assert.equal(
+      elseBranch.includes('RMDir /r "$INSTDIR\\.gb-upgrade-backup"'),
+      false,
+      `${label} 失败分支严禁删除 .gb-upgrade-backup`,
+    );
+  });
+
+  // 切入新版 ${APP_EXE} 失败分支（branch 3）在 RMDir /r "$INSTDIR\resources" 后必须先检查残留目录再决定是否回滚 Rename
+  assert.match(
+    rollbackBlocks[2],
+    /RMDir \/r "\$INSTDIR\\resources"[\s\S]*?\$\{If\} \$\{FileExists\} "\$INSTDIR\\resources\\\*\.?\*"[\s\S]*?StrCpy \$R4 "1"/,
+    'Rollback branch 3 清理新 resources 后必须校验目录是否仍残留再执行回滚',
+  );
+
+  // 4. 新版提交成功段必须覆盖搬运 LICENSE 与 THIRD_PARTY_NOTICES.md（与卸载段和 package-win.mjs 闭环）
+  const commitSlice = nsiText.match(/; Move top-level license files([\s\S]*?)WriteUninstaller/)?.[1] ?? '';
+  assert.ok(commitSlice.length > 0, '缺少新版提交后顶层许可文件搬运段');
+  assert.match(
+    commitSlice,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-stage\\LICENSE"[\s\S]*?Delete "\$INSTDIR\\LICENSE"[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\LICENSE" "\$INSTDIR\\LICENSE"/,
+    '新版提交段必须覆盖搬运 LICENSE',
+  );
+  assert.match(
+    commitSlice,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES\.md"[\s\S]*?Delete "\$INSTDIR\\THIRD_PARTY_NOTICES\.md"[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES\.md" "\$INSTDIR\\THIRD_PARTY_NOTICES\.md"/,
+    '新版提交段必须覆盖搬运 THIRD_PARTY_NOTICES.md',
+  );
+  const licenseIdx = commitSlice.indexOf('Rename "$INSTDIR\\.gb-upgrade-stage\\LICENSE"');
+  const noticesIdx = commitSlice.indexOf('Rename "$INSTDIR\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES.md"');
+  const stageCleanIdx = commitSlice.indexOf('RMDir /r "$INSTDIR\\.gb-upgrade-stage"');
+  const backupCleanIdx = commitSlice.indexOf('RMDir /r "$INSTDIR\\.gb-upgrade-backup"');
+  assert.ok(
+    licenseIdx > 0 && noticesIdx > licenseIdx && stageCleanIdx > noticesIdx && backupCleanIdx > stageCleanIdx,
+    '顶层许可文件必须在清理 .gb-upgrade-stage 与 .gb-upgrade-backup 之前搬运完成',
+  );
+});

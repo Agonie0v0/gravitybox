@@ -26,6 +26,9 @@ import { scanDatabaseEvents } from '../dist/usage-scanner.js';
 const execFileAsync = promisify(execFile);
 import { parseLocalDateRange } from '../dist/usage-speed.js';
 import { Controller } from '../dist/controller.js';
+import { AccountsManager } from '../dist/accounts.js';
+import { isManualOnlyQuotaRefreshConfiguredFor } from '../dist/main.js';
+import { SshRemoteRpcClient } from '../dist/ssh-remote-rpc.js';
 import { dictionaryFromEntries } from '../dist/dictionary.js';
 import { CdpHudBridge } from '../dist/hud/hud-bridge.js';
 import { EnvironmentRegistry } from '../dist/ipc-projections.js';
@@ -2382,6 +2385,126 @@ test('[07] 仅手动 SSH 初次失败只探测一次，明确刷新可恢复', a
   controller.pages.get(targetId).url = 'https://127.0.0.1:44140/';
   await controller.probeRemoteSessions({ onlyUnobserved: true });
   assert.equal(calls, 3);
+});
+
+test('[3-01] 仅手动模式口径统一（缺配置默认手动、5->0 零滞后）且新 SSH 首次被动探测零 RetrieveUserQuotaSummary', async t => {
+  const vm = await import('node:vm');
+  const dir = await createSandbox(t, 'gb-closure-301-');
+  const accountsManager = new AccountsManager(dir);
+
+  // ① 无 config.json 与缺失 quotaRefreshMinutes 字段时均默认返回 true（仅手动）
+  assert.equal(isManualOnlyQuotaRefreshConfiguredFor(accountsManager), true, '无 config.json 时必须默认仅手动');
+  const cfgPath = join(dir, 'config.json');
+  await writeFile(cfgPath, JSON.stringify({ hudEnabled: true }));
+  assert.equal(isManualOnlyQuotaRefreshConfiguredFor(accountsManager), true, '缺少 quotaRefreshMinutes 字段时必须默认仅手动');
+
+  // ② 5 -> 0 切换立即生效（无 2000ms 时间缓存滞后）
+  await writeFile(cfgPath, JSON.stringify({ quotaRefreshMinutes: 5 }));
+  assert.equal(isManualOnlyQuotaRefreshConfiguredFor(accountsManager), false, 'quotaRefreshMinutes=5 时应启用自动刷新');
+  await writeFile(cfgPath, JSON.stringify({ quotaRefreshMinutes: 0 }));
+  assert.equal(isManualOnlyQuotaRefreshConfiguredFor(accountsManager), true, '5 -> 0 切换必须立即生效，不得有 2s 缓存滞后');
+
+  // ③ 0 模式下新 SSH 首次被动探测仅发 GetUserStatus、RetrieveUserQuotaSummary=0，且显式手动刷新可正常拉配额
+  const invokedMethods = [];
+  const fakeWindow = {
+    localStorage: { getItem: () => 'csrf-301' },
+    fetch: async (url) => {
+      const urlStr = String(url);
+      if (urlStr.includes('GetUserStatus')) {
+        invokedMethods.push('GetUserStatus');
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              userStatus: {
+                email: 'ssh-301@example.invalid',
+                name: 'SSH 301',
+                userTier: { name: 'Google AI Pro' },
+                cascadeModelConfigData: {
+                  clientModelConfigs: [
+                    {
+                      modelOrAlias: { model: 'gemini-4-neon' },
+                      label: 'Gemini 4 Neon',
+                      quotaInfo: { remainingFraction: 0.75, resetTime: '2026-12-03T12:00:00Z' },
+                    },
+                  ],
+                },
+              },
+            };
+          },
+        };
+      }
+      if (urlStr.includes('RetrieveUserQuotaSummary')) {
+        invokedMethods.push('RetrieveUserQuotaSummary');
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              groups: [
+                {
+                  displayName: 'Gemini Models',
+                  buckets: [{ window: 'WINDOW_5_HOUR', remainingFraction: 0.75, resetTime: '2026-12-03T12:00:00Z' }],
+                },
+              ],
+            };
+          },
+        };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    },
+    AbortController, Date, Object, Array, Number, String, Boolean, JSON, Math, setTimeout, clearTimeout,
+  };
+  const rpcClient = new SshRemoteRpcClient({
+    cdp: { evaluate: async (expr) => vm.runInNewContext(expr, fakeWindow) },
+    getContextId: () => 1,
+  });
+
+  const controller = new Controller({
+    appPath: join(dir, 'fixture.app'),
+    profile: join(dir, 'profile'),
+    dictionary: dictionaryFromEntries({}),
+    hudEnabled: false,
+    onStatus: () => {},
+  });
+  const targetId = 'ssh-301-target';
+  controller.pages.set(targetId, {
+    targetId,
+    sourceKind: 'remote',
+    remoteKey: targetId,
+    environmentId: 'ssh:box301',
+    hostLabel: 'box301',
+    url: 'https://127.0.0.1:44301/',
+    contextId: 1,
+    rpcClient,
+  });
+
+  // 首次被动探测（仅身份）：只发 GetUserStatus，绝不发 RetrieveUserQuotaSummary，不伪造 observedAt/quota
+  const [first] = await controller.probeRemoteSessions({ onlyUnobserved: true, includeQuota: false });
+  assert.equal(first.email, 'ssh-301@example.invalid');
+  assert.equal(first.initialProbeAttempted, true);
+  assert.equal(first.observedAt, null, '仅身份探测不得伪造配额 observedAt');
+  assert.equal(first.quota, null);
+  assert.deepEqual(invokedMethods, ['GetUserStatus']);
+
+  // 重复被动探测（仅手动模式后续轮询）：不再发任何 RPC
+  await controller.probeRemoteSessions({ onlyUnobserved: true, includeQuota: false });
+  assert.deepEqual(invokedMethods, ['GetUserStatus']);
+
+  // 显式手动刷新（force: true, includeQuota: true）：正常发 GetUserStatus + RetrieveUserQuotaSummary 并更新配额
+  const [manual] = await controller.probeRemoteSessions({ force: true, includeQuota: true });
+  assert.ok(manual.observedAt, '显式手动刷新后应记录 observedAt');
+  assert.ok(manual.quota?.models?.length > 0, '显式手动刷新后应填充远端配额模型');
+  assert.equal(invokedMethods.filter(m => m === 'RetrieveUserQuotaSummary').length, 1);
+
+  // 重连（origin 变化）后在仅手动模式下做仅身份探测：不得清空既有配额快照，且 RetrieveUserQuotaSummary 仍为 1
+  const savedQuotaCount = manual.quota.models.length;
+  controller.pages.get(targetId).url = 'https://127.0.0.1:44302/';
+  const [reconnected] = await controller.probeRemoteSessions({ onlyUnobserved: true, includeQuota: false });
+  assert.equal(reconnected.email, 'ssh-301@example.invalid');
+  assert.equal(reconnected.quota?.models?.length, savedQuotaCount, '重连仅身份探测绝不得清空既有配额快照');
+  assert.equal(invokedMethods.filter(m => m === 'RetrieveUserQuotaSummary').length, 1);
 });
 
 test('[08] 收口回归：purge-forked-clones 连带清理旧别名行、deleteSelfAlias 补写索引且空库与整万行同步建索引就绪', async t => {

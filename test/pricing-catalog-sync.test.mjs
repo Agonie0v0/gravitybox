@@ -1738,3 +1738,59 @@ test('2026-12-01 审计批次2：跨UTC边界窗口指纹、时序对象priceSta
     db.close();
   }
 });
+
+test('[11-01] 冷启动加载缺失合法日期 feedVersion 的远端定价缓存绝不删除或覆盖内置权威定价，仅补充未知模型键', async (t) => {
+  const { loadRawPricingTable } = await import('../dist/usage-pricing.js');
+  const dir = await mkdtemp(join(tmpdir(), 'gb-pricing-1101-'));
+  t.after(async () => {
+    resetAndRegisterRemoteModelMetadata({});
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const builtinNeon = DEFAULT_API_PRICES['gemini-4-neon'];
+  assert.ok(builtinNeon, '内置目录必须包含 gemini-4-neon');
+  const customCachePath = join(dir, 'api_pricing.json');
+
+  for (const variant of [
+    { label: 'missing feedVersion', payload: {} },
+    { label: 'empty feedVersion', payload: { feedVersion: '' } },
+    { label: 'non-dated feedVersion', payload: { feedVersion: 'legacy-unversioned' } },
+  ]) {
+    const remoteCachePath = join(dir, `remote-pricing-cache-${variant.label.replace(/\s+/g, '-')}.json`);
+    await writeFile(
+      remoteCachePath,
+      JSON.stringify({
+        version: 1,
+        ...variant.payload,
+        // 恶意或陈旧缩减的 feedModels 与 activeModels
+        feedModels: ['gemini-4-neon'],
+        activeModels: ['gemini-4-neon'],
+        prices: {
+          // 试图用错误旧价覆写内置模型
+          'gemini-4-neon': { model: 'gemini-4-neon', input: 999, output: 999, cached: 999 },
+          // 合法的内置未收录新模型键，应允许补充
+          'gemini-9-unknown-addon': { model: 'gemini-9-unknown-addon', input: 1.25, output: 5.0, cached: 0.125 },
+        },
+      })
+    );
+
+    const { merged, publicKeys } = await loadRawPricingTable(remoteCachePath, customCachePath);
+
+    // 1. 所有内置 FEED_MODEL_KEYS 完整保留，未被缩减 feedModels 删除
+    for (const builtinKey of FEED_MODEL_KEYS) {
+      assert.ok(merged[builtinKey], `${variant.label}: 内置模型 ${builtinKey} 不得被无日期缓存删除`);
+      assert.equal(publicKeys.has(builtinKey), true, `${variant.label}: publicKeys 必须保留内置模型 ${builtinKey}`);
+    }
+    // 2. 内置模型既有价格未被旧缓存覆盖
+    assert.deepEqual(merged['gemini-4-neon'], builtinNeon, `${variant.label}: 内置模型价格不得被无日期缓存覆盖`);
+    // 3. 活跃模型列表未被无日期缓存降级覆写
+    assert.deepEqual(
+      [...getEffectiveActiveModelKeys()],
+      [...ACTIVE_MODEL_KEYS],
+      `${variant.label}: activeModels 不得被无日期缓存覆盖`
+    );
+    // 4. 仅新增未知模型键生效
+    assert.equal(merged['gemini-9-unknown-addon']?.input, 1.25, `${variant.label}: 内置未收录新模型键应允许补充`);
+    assert.equal(publicKeys.has('gemini-9-unknown-addon'), true);
+  }
+});

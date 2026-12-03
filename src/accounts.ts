@@ -193,7 +193,7 @@ export class AccountsManager {
   private inFlightForceProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private probeLiveOnceOverride?: typeof probeLiveLanguageServerOnce;
   private indexCache: { mtimeMs: number; size: number; index: AccountIndex } | null = null;
-  private configStaleCache: { mtimeMs: number; size: number; refreshMinutes: number; staleSeconds: number } | null = null;
+  private configStaleCache: { mtimeNs: bigint; ctimeNs: bigint; size: bigint; ino: bigint; refreshMinutes: number; staleSeconds: number } | null = null;
   private accountCache = new Map<string, { mtimeMs: number; size: number; account: Account; digest: string; revision: string }>();
   private accountFileDigests = new WeakMap<Account, string>();
   private refreshSaveMeta = new WeakMap<Account, { expectedRefreshToken: string; isRefreshUpdate: boolean }>();
@@ -238,8 +238,14 @@ export class AccountsManager {
   private readConfiguredQuotaRefreshSettings(): { refreshMinutes: number; staleSeconds: number } {
     const configPath = join(this.stateDir, 'config.json');
     try {
-      const st = statSync(configPath);
-      if (this.configStaleCache && this.configStaleCache.mtimeMs === st.mtimeMs && this.configStaleCache.size === st.size) {
+      const st = statSync(configPath, { bigint: true });
+      if (
+        this.configStaleCache &&
+        this.configStaleCache.mtimeNs === st.mtimeNs &&
+        this.configStaleCache.ctimeNs === st.ctimeNs &&
+        this.configStaleCache.size === st.size &&
+        this.configStaleCache.ino === st.ino
+      ) {
         return this.configStaleCache;
       }
       const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
@@ -247,7 +253,7 @@ export class AccountsManager {
         ? Math.floor(parsed.quotaRefreshMinutes)
         : 0;
       const staleSeconds = resolveQuotaStaleSeconds(rawMins);
-      const next = { mtimeMs: st.mtimeMs, size: st.size, refreshMinutes: rawMins, staleSeconds };
+      const next = { mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size, ino: st.ino, refreshMinutes: rawMins, staleSeconds };
       this.configStaleCache = next;
       return next;
     } catch {

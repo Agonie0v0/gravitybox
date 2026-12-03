@@ -205,7 +205,7 @@ export class Controller {
   private pendingRemoteTargets = new Map<string, { url: string; tries: number; exhausted: boolean }>();
   private localBrowserContextIds = new Set<string>();
   private remoteSessions = new Map<string, RemoteSessionState>();
-  private remoteProbeInFlight = new Map<string, Promise<void>>();
+  private remoteProbeInFlight = new Map<string, { promise: Promise<void>; includeQuota: boolean }>();
   private remoteObservedVersion = 0;
   private localFocusedAt = 0;
   private readonly REMOTE_SESSION_CACHE_TTL_MS = 30_000;
@@ -1534,6 +1534,7 @@ export class Controller {
   public async probeRemoteSessions(options?: {
     force?: boolean;
     onlyUnobserved?: boolean;
+    includeQuota?: boolean;
     remoteKey?: string;
     environmentId?: string;
     nowMs?: number;
@@ -1541,6 +1542,7 @@ export class Controller {
     getQuotaOverview?: (quota: QuotaData, nowMs: number) => any;
   }): Promise<RemoteSessionState[]> {
     const nowMs = options?.nowMs ?? Date.now();
+    const includeQuota = options?.includeQuota !== false;
     this.pruneExpiredRemoteSessions(nowMs);
     for (const session of this.pages.values()) {
       if (!session.detaching && session.sourceKind === 'remote') {
@@ -1577,8 +1579,9 @@ export class Controller {
           entry.state === 'connected' &&
           !entry.probing &&
           Boolean(entry.email) &&
-          entry.observedAt !== null &&
-          nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS;
+          (includeQuota
+            ? entry.observedAt !== null && nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS
+            : entry.lastIdentityVerifiedAt !== null && entry.lastIdentityVerifiedAt > 0 && nowMs - entry.lastIdentityVerifiedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
             entry.matchedLocalAccountId = options.matchAccountId(entry.email);
@@ -1591,8 +1594,10 @@ export class Controller {
 
         const existingInFlight = this.remoteProbeInFlight.get(entry.remoteKey);
         if (existingInFlight) {
-          await existingInFlight;
-          return;
+          await existingInFlight.promise;
+          if (!includeQuota || existingInFlight.includeQuota) {
+            return;
+          }
         }
 
         const probeOrigin = entry.origin;
@@ -1602,10 +1607,11 @@ export class Controller {
             current.state !== 'disconnected' && this.pages.get(livePage.targetId) === livePage && !livePage.detaching
             ? current : undefined;
         };
+        if (!currentConnection()) return;
         const probeTask = (async () => {
           try {
             const probeNowMs = options?.nowMs ?? Date.now();
-            const res = await livePage.rpcClient!.probeUserAndQuota();
+            const res = await livePage.rpcClient!.probeUserAndQuota({ includeQuota });
             const current = currentConnection();
             if (!current) return;
             if (res.ok || res.reason !== 'context_unavailable') current.initialProbeAttempted = true;
@@ -1616,18 +1622,22 @@ export class Controller {
               current.lastError = '';
               current.email = res.data.email;
               current.name = res.data.name ?? null;
-              current.tier = res.data.tier || '';
-              current.accountType = res.data.accountType ?? 'unknown';
-              current.quota = mergeLiveQuotaWithSaved(current.quota, res.data.quota, probeNowMs) ?? res.data.quota ?? null;
-              current.observedAt = probeNowMs;
+              current.tier = res.data.tier || current.tier || '';
+              current.accountType = res.data.accountType ?? current.accountType ?? 'unknown';
+              if (includeQuota) {
+                current.quota = mergeLiveQuotaWithSaved(current.quota, res.data.quota, probeNowMs) ?? res.data.quota ?? current.quota;
+                current.observedAt = probeNowMs;
+              }
               current.lastIdentityVerifiedAt = probeNowMs;
               current.needsIdentityVerify = false;
               current.matchedLocalAccountId = options?.matchAccountId
                 ? options.matchAccountId(current.email)
                 : current.matchedLocalAccountId;
-              current.quotaOverview = current.quota && options?.getQuotaOverview
-                ? options.getQuotaOverview(current.quota, probeNowMs)
-                : current.quotaOverview;
+              if (includeQuota) {
+                current.quotaOverview = current.quota && options?.getQuotaOverview
+                  ? options.getQuotaOverview(current.quota, probeNowMs)
+                  : current.quotaOverview;
+              }
               this.remoteObservedVersion++;
               return;
             }
@@ -1655,10 +1665,12 @@ export class Controller {
           if (current && current.probing && current.lastError) {
             current.probing = false;
           }
-          this.remoteProbeInFlight.delete(entry.remoteKey);
+          if (this.remoteProbeInFlight.get(entry.remoteKey)?.promise === probeTask) {
+            this.remoteProbeInFlight.delete(entry.remoteKey);
+          }
         });
 
-        this.remoteProbeInFlight.set(entry.remoteKey, probeTask);
+        this.remoteProbeInFlight.set(entry.remoteKey, { promise: probeTask, includeQuota });
         await probeTask;
       })
     );

@@ -983,12 +983,35 @@ export class DictionaryFeedManager {
         const finalizeCommit = async (): Promise<DictionarySyncCheckResult> => {
           if (matchesBuiltinExactly) {
             const wasActive = this.active;
-            await unlink(this.cachePath).catch(err => {
-              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-            });
+            const prevRemoteBundles = this.sanitizeCachedRemoteBundles(
+              existingCache?.bundles ?? (this.active ? this.lastSyncedBundles : null),
+            );
+            const restorePreviousFingerprints = () => {
+              if (Object.keys(prevRemoteBundles).length > 0) {
+                setRemoteBundleFingerprints(prevRemoteBundles);
+              } else {
+                clearRemoteBundleFingerprints();
+              }
+            };
             clearRemoteBundleFingerprints();
             if (wasActive) {
-              await this.onApplied(null);
+              try {
+                await this.onApplied(null);
+              } catch (error) {
+                restorePreviousFingerprints();
+                throw error;
+              }
+            }
+            try {
+              await unlink(this.cachePath).catch(err => {
+                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+              });
+            } catch (error) {
+              restorePreviousFingerprints();
+              if (wasActive && existingCache?.entries) {
+                await this.onApplied(existingCache.entries).catch(() => {});
+              }
+              throw error;
             }
             this.active = false;
             this.lastSyncedBundles = Object.create(null);
@@ -1146,12 +1169,38 @@ export class DictionaryFeedManager {
     return this.enqueueOperation(async () => {
       const baseline = await this.readBuiltinBaseline();
       const feedDirExists = await this.assertSafeFeedDir(true);
-      if (feedDirExists) {
-        await unlink(this.cachePath).catch(err => {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        });
-      }
+      const prevCache = feedDirExists ? await this.loadValidRemoteCache(baseline) : null;
+      const prevRemoteBundles = this.sanitizeCachedRemoteBundles(
+        prevCache?.bundles ?? (this.active ? this.lastSyncedBundles : null),
+      );
+      const wasActive = this.active;
+      const restorePreviousFingerprints = () => {
+        if (Object.keys(prevRemoteBundles).length > 0) {
+          setRemoteBundleFingerprints(prevRemoteBundles);
+        } else {
+          clearRemoteBundleFingerprints();
+        }
+      };
       clearRemoteBundleFingerprints();
+      try {
+        await this.onApplied(null);
+      } catch (error) {
+        restorePreviousFingerprints();
+        throw error;
+      }
+      if (feedDirExists) {
+        try {
+          await unlink(this.cachePath).catch(err => {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          });
+        } catch (error) {
+          restorePreviousFingerprints();
+          if (wasActive && prevCache?.entries) {
+            await this.onApplied(prevCache.entries).catch(() => {});
+          }
+          throw error;
+        }
+      }
       this.active = false;
       this.lastSyncedBundles = Object.create(null);
       this.lastSyncedManifestVersion = baseline.latestVersion;
@@ -1161,7 +1210,6 @@ export class DictionaryFeedManager {
       this.lastSyncedBaseEtag = '';
       this.lastSyncedEntryCount = baseline.entryCount;
       this.lastSyncError = null;
-      await this.onApplied(null);
       await this.persistSyncState();
       return this.getStatus();
     });

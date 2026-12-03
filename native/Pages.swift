@@ -1503,7 +1503,10 @@ final class DashboardPage: NSObject {
         requestGeneration += 1
         let gen = requestGeneration
 
-        var payload: [String: Any] = ["command": "dashboard_summary"]
+        var payload: [String: Any] = [
+            "command": "dashboard_summary",
+            "skipLiveQuotaProbe": (app.configuration?.value.quotaRefreshMinutes ?? 0) == 0
+        ]
         if requestedEnvId != "all" {
             payload["environmentId"] = requestedEnvId
         }

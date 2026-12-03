@@ -37,6 +37,14 @@ import {
   type EnvironmentRegistryLocalAccountInput,
   type RemoteQuotaCandidate,
 } from './ipc-projections.js';
+export function isAutoQuotaRefreshMinutes(minutes: number): boolean {
+  return [5, 10, 15, 30, 60].includes(minutes);
+}
+export function isManualOnlyQuotaRefreshConfiguredFor(
+  accountsManager: Pick<AccountsManager, 'getConfiguredQuotaRefreshMinutes'>
+): boolean {
+  return !isAutoQuotaRefreshMinutes(accountsManager.getConfiguredQuotaRefreshMinutes());
+}
 export { mergeLiveQuotaWithSaved, normalizeSubscriptionTier, projectQuotaContract };
 import { CacheMaintenance } from './maintenance.js';
 import { mkdir, lstat, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
@@ -802,19 +810,10 @@ async function run() {
       .catch(() => {});
     await liveSnapshotWriteChain;
   }
-  let cachedConfigQuotaManual: { checkedAt: number; manualOnly: boolean } | null = null;
-  async function isManualOnlyQuotaRefreshConfigured(): Promise<boolean> {
-    const now = Date.now();
-    if (cachedConfigQuotaManual && now - cachedConfigQuotaManual.checkedAt < 2000) {
-      return cachedConfigQuotaManual.manualOnly;
-    }
-    const cfg = await readOptionalJson<{ quotaRefreshMinutes?: unknown }>(join(stateDir, 'config.json'), 'config.json').catch(() => null);
-    const manualOnly = typeof cfg?.quotaRefreshMinutes === 'number' && cfg.quotaRefreshMinutes === 0;
-    cachedConfigQuotaManual = { checkedAt: now, manualOnly };
-    return manualOnly;
-  }
+  const isAutoQuotaRefreshEnabled = () => isAutoQuotaRefreshMinutes(accountsManager.getConfiguredQuotaRefreshMinutes());
+  const isManualOnlyQuotaRefreshConfigured = () => isManualOnlyQuotaRefreshConfiguredFor(accountsManager);
   async function probeLiveCached(options?: { identityOnly?: boolean }) {
-    const identityOnly = options?.identityOnly === true || await isManualOnlyQuotaRefreshConfigured();
+    const identityOnly = options?.identityOnly === true || isManualOnlyQuotaRefreshConfigured();
     const live = await accountsManager.probeLiveLanguageServer(globalThis.fetch, identityOnly ? { identityOnly: true } : {});
     if (!identityOnly) {
       await persistLiveIdeModelsIfPresent(live);
@@ -1022,8 +1021,8 @@ async function run() {
     baseDir,
     testBaseUrl: process.env.GRAVITYBOX_DICTIONARY_FEED_TEST_BASE_URL,
     onApplied: async (entries) => {
-      latestRemoteDictEntries = entries;
       await store.setRemoteLayer(store.baseDir === baseDir ? entries : null);
+      latestRemoteDictEntries = entries;
       await applyChain;
       await controllerHandle?.refreshBundleVerification();
       await writeChain.catch(() => {});
@@ -1097,7 +1096,6 @@ async function run() {
     if (!Number.isInteger(port) || !origin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error(bt('main.fixture_invalid'));
     fixture = { port, origin };
   }
-  const isAutoQuotaRefreshEnabled = () => [5, 10, 15, 30, 60].includes(accountsManager.getConfiguredQuotaRefreshMinutes());
   const expiredWindowRefreshAt = new Map<string, number>();
   function scheduleExpiredQuotaCorrection(targetId: string | null, quota: QuotaData | null | undefined, nowMs: number = Date.now()): void {
     if (stopping || fixture || !isAutoQuotaRefreshEnabled()) return;
@@ -1428,6 +1426,7 @@ async function run() {
 
     const nowMs = options?.nowMs ?? Date.now();
     const autoRefreshEnabled = isAutoQuotaRefreshEnabled();
+    const includeQuota = options?.force === true || autoRefreshEnabled;
     let sessions: RemoteSessionState[];
     if (options?.nonBlocking) {
       sessions = controller.getRemoteSessionsSnapshot(nowMs);
@@ -1439,9 +1438,11 @@ async function run() {
       if (needsBgProbe) {
         void controller.probeRemoteSessions({
           onlyUnobserved: !autoRefreshEnabled,
+          includeQuota: autoRefreshEnabled,
           matchAccountId,
           getQuotaOverview,
         }).then(probed => {
+          if (!autoRefreshEnabled) return;
           for (const s of probed) {
             if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
               void accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
@@ -1453,14 +1454,17 @@ async function run() {
       sessions = await controller.probeRemoteSessions({
         force: options?.force,
         onlyUnobserved: !options?.force && !autoRefreshEnabled,
+        includeQuota,
         remoteKey: options?.remoteKey,
         environmentId: options?.environmentId,
         matchAccountId,
         getQuotaOverview,
       });
-      for (const s of sessions) {
-        if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
-          await accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
+      if (includeQuota) {
+        for (const s of sessions) {
+          if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
+            await accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
+          }
         }
       }
     }

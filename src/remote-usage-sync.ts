@@ -1207,7 +1207,9 @@ export async function syncRemoteSessionUsage(
     const { summary, trajectoryId, remoteSourceId, prevReceipt, lastModifiedSec, stepCount } = item;
     const prevCursor = prevReceipt?.cursor_offset ?? 0;
     const prevStepOffset = prevReceipt?.step_offset ?? 0;
-    const genFetchOffset = Math.max(0, prevCursor - 1);
+    const trajectoryShortened = Boolean(prevReceipt && stepCount < prevReceipt.step_count);
+    let genFetchOffset = trajectoryShortened ? 0 : Math.max(0, prevCursor - 1);
+    let rescannedFromZero = trajectoryShortened;
     const sideQuestion = isSideQuestionTrajectory(summary);
     const forkCutoff = resolveRemoteForkCutoff(summary);
     const parentCascadeIds = sideQuestion
@@ -1215,7 +1217,7 @@ export async function syncRemoteSessionUsage(
       : [];
     const cascadeIdLower = summary.cascadeId.trim().toLowerCase();
 
-    const genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset);
+    let genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset);
     if (finalized || abortedByBudget || options.signal?.aborted) return;
     if (!genRes.ok) {
       if (isAuthExpiredResult(genRes)) {
@@ -1228,8 +1230,37 @@ export async function syncRemoteSessionUsage(
       return;
     }
 
-    const genRecords = Array.isArray(genRes.data) ? genRes.data : [];
-    const genComplete = genRes.complete !== false;
+    let genRecords = Array.isArray(genRes.data) ? genRes.data : [];
+    let genComplete = genRes.complete !== false;
+    if (
+      genFetchOffset > 0 &&
+      prevReceipt &&
+      genComplete &&
+      !genRes.authExpired &&
+      genRecords.length === 0 &&
+      (stepCount < prevReceipt.step_count || lastModifiedSec > prevReceipt.last_modified_sec)
+    ) {
+      if (Date.now() >= deadlineAt) {
+        abortedByBudget = true;
+        return;
+      }
+      genFetchOffset = 0;
+      rescannedFromZero = true;
+      genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, 0);
+      if (finalized || abortedByBudget || options.signal?.aborted) return;
+      if (!genRes.ok) {
+        if (isAuthExpiredResult(genRes)) {
+          authExpired = true;
+          firstError = firstError ?? 'auth_expired';
+        } else {
+          trajectoriesFailed++;
+          firstError = firstError ?? genRes.reason;
+        }
+        return;
+      }
+      genRecords = Array.isArray(genRes.data) ? genRes.data : [];
+      genComplete = genRes.complete !== false;
+    }
     if (genRes.authExpired) {
       authExpired = true;
       firstError = firstError ?? 'auth_expired';
@@ -1264,8 +1295,9 @@ export async function syncRemoteSessionUsage(
       }
     }
 
-    const stepFetchOffset =
-      minReferencedStepIdx !== undefined && minReferencedStepIdx < prevStepOffset
+    const stepFetchOffset = rescannedFromZero
+      ? 0
+      : minReferencedStepIdx !== undefined && minReferencedStepIdx < prevStepOffset
         ? Math.max(0, minReferencedStepIdx)
         : Math.max(0, prevStepOffset - 1);
 
@@ -1427,21 +1459,30 @@ export async function syncRemoteSessionUsage(
       firstUnresolvedTsGenIdx !== undefined
         ? Math.min(confirmedGenEnd, firstUnresolvedTsGenIdx)
         : confirmedGenEnd;
-    const nextCursorOffset = Math.max(prevCursor, boundedGenEnd);
-    const nextStepOffset = isComplete
-      ? Math.max(prevStepOffset, stepCount, maxFetchedStepOffset)
-      : Math.max(prevStepOffset, maxFetchedStepOffset);
+    const resetWatermarkOnShortened = rescannedFromZero && isComplete;
+    const nextCursorOffset = resetWatermarkOnShortened
+      ? boundedGenEnd
+      : Math.max(prevCursor, boundedGenEnd);
+    const nextStepOffset = resetWatermarkOnShortened
+      ? Math.max(stepCount, maxFetchedStepOffset)
+      : isComplete
+        ? Math.max(prevStepOffset, stepCount, maxFetchedStepOffset)
+        : Math.max(prevStepOffset, maxFetchedStepOffset);
     const nextReceipt: RemoteUsageSyncReceipt = {
       source_id: remoteSourceId,
       environment_id: environmentId,
       cursor_offset: nextCursorOffset,
       step_offset: nextStepOffset,
-      last_modified_sec: isComplete
-        ? Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec)
-        : (prevReceipt?.last_modified_sec ?? 0),
-      step_count: isComplete
-        ? Math.max(prevReceipt?.step_count ?? 0, stepCount)
-        : (prevReceipt?.step_count ?? 0),
+      last_modified_sec: resetWatermarkOnShortened
+        ? (lastModifiedSec > 0 ? lastModifiedSec : (prevReceipt?.last_modified_sec ?? 0))
+        : isComplete
+          ? Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec)
+          : (prevReceipt?.last_modified_sec ?? 0),
+      step_count: resetWatermarkOnShortened
+        ? stepCount
+        : isComplete
+          ? Math.max(prevReceipt?.step_count ?? 0, stepCount)
+          : (prevReceipt?.step_count ?? 0),
       committed_at: nowSec,
       ...(isComplete ? {} : { incomplete: true }),
     };

@@ -49,6 +49,7 @@ enum RunningAntigravityProxyState: Equatable {
     case missing
     case mismatch(actualUrl: String, expectedUrl: String)
     case overriddenByShell(lsActualUrl: String, appInjectedUrl: String, expectedUrl: String)
+    case unknown
 }
 
 enum SystemProxyResolver {
@@ -336,36 +337,36 @@ enum SystemProxyResolver {
         ]
     }
 
-    static func processEnvironment(for pid: pid_t) -> [String: String] {
-        guard pid > 0 else { return [:] }
+    static func processEnvironment(for pid: pid_t) -> [String: String]? {
+        guard pid > 0 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return [:]
+            return nil
         }
-        guard size <= 4 * 1024 * 1024 else { return [:] }
+        guard size <= 4 * 1024 * 1024 else { return nil }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return [:]
+            return nil
         }
         return parseProcArgs2Environment(buffer, length: size)
     }
 
-    static func parseProcArgs2Environment(_ buffer: [UInt8], length: Int? = nil) -> [String: String] {
+    static func parseProcArgs2Environment(_ buffer: [UInt8], length: Int? = nil) -> [String: String]? {
         let size = min(length ?? buffer.count, buffer.count)
-        guard size > MemoryLayout<Int32>.size else { return [:] }
+        guard size > MemoryLayout<Int32>.size else { return nil }
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             guard raw.count >= MemoryLayout<Int32>.size else { return -1 }
             return raw.loadUnaligned(as: Int32.self)
         }
-        guard argc >= 0, argc < 65_536 else { return [:] }
+        guard argc >= 0, argc < 65_536 else { return nil }
 
         var index = MemoryLayout<Int32>.size
         while index < size && buffer[index] != 0 { index += 1 }
         while index < size && buffer[index] == 0 { index += 1 }
 
         for _ in 0..<Int(argc) {
-            guard index < size else { return [:] }
+            guard index < size else { return nil }
             while index < size && buffer[index] != 0 { index += 1 }
             index += 1
         }
@@ -402,19 +403,22 @@ enum SystemProxyResolver {
             return .notRunning
         }
 
-        let psOutput = readPsPidAndArgs()
+        guard let psOutput = readPsPidAndArgs() else {
+            return .unknown
+        }
         let pids = findAntigravityPids(inPsOutput: psOutput, appPath: appPath)
         guard pids.mainPid != nil || !pids.languageServerPids.isEmpty else {
             return .notRunning
         }
 
-        let appEnv = pids.mainPid.map { processEnvironment(for: $0) }
+        let appEnv = pids.mainPid.flatMap { processEnvironment(for: $0) }
         let lsEnvs = pids.languageServerPids.map { processEnvironment(for: $0) }
         return classifyRunningProxyState(
             expectedHttp: expectedHttp,
             expectedHttps: expectedHttps,
             appEnv: appEnv,
-            languageServerEnvs: lsEnvs
+            languageServerEnvs: lsEnvs,
+            hasMainProcess: pids.mainPid != nil
         )
     }
 
@@ -438,13 +442,17 @@ enum SystemProxyResolver {
         case matched(observedUrl: String)
         case mismatch(actualUrl: String)
         case missing
+        case unreadable
     }
 
     private static func evaluateEnvProxy(
-        _ env: [String: String],
+        _ env: [String: String]?,
         expectedHttp: String,
         expectedHttps: String
     ) -> EnvProxyEvaluation {
+        guard let env else {
+            return .unreadable
+        }
         let actualHttps = firstNonEmpty(env, keys: ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
         let actualHttp = firstNonEmpty(env, keys: ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
         let normExpHttps = normalizeForComparison(expectedHttps)
@@ -500,22 +508,38 @@ enum SystemProxyResolver {
         expectedHttp: String,
         expectedHttps: String,
         appEnv: [String: String]?,
-        languageServerEnvs: [[String: String]]
+        languageServerEnvs: [[String: String]?],
+        hasMainProcess: Bool = true
     ) -> RunningAntigravityProxyState {
-        guard appEnv != nil || !languageServerEnvs.isEmpty else {
+        guard hasMainProcess || !languageServerEnvs.isEmpty else {
             return .notRunning
         }
 
-        let appEval = appEnv.map { evaluateEnvProxy($0, expectedHttp: expectedHttp, expectedHttps: expectedHttps) }
-        let appObservedMatch: String? = {
-            if case .matched(let url) = appEval { return url }
-            return nil
-        }()
+        let appEval: EnvProxyEvaluation? = hasMainProcess
+            ? evaluateEnvProxy(appEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps)
+            : nil
+        var appObservedMatch: String?
+        var appMismatch: String?
+        var appMissing = false
+        var appUnreadable = false
+        if let appEval {
+            switch appEval {
+            case .matched(let url):
+                appObservedMatch = url
+            case .mismatch(let actualUrl):
+                appMismatch = actualUrl
+            case .missing:
+                appMissing = true
+            case .unreadable:
+                appUnreadable = true
+            }
+        }
 
         if !languageServerEnvs.isEmpty {
             var firstMismatch: String?
             var firstMatched: String?
             var hasMissing = false
+            var hasUnreadable = false
             for lsEnv in languageServerEnvs {
                 switch evaluateEnvProxy(lsEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
                 case .matched(let url):
@@ -524,6 +548,8 @@ enum SystemProxyResolver {
                     if firstMismatch == nil { firstMismatch = actualUrl }
                 case .missing:
                     hasMissing = true
+                case .unreadable:
+                    hasUnreadable = true
                 }
             }
             if let lsMismatch = firstMismatch {
@@ -536,17 +562,23 @@ enum SystemProxyResolver {
                 }
                 return .mismatch(actualUrl: redactProxyUrl(lsMismatch), expectedUrl: redactProxyUrl(expectedHttps))
             }
-            if hasMissing {
-                return .missing
-            }
-            if case .mismatch(let appMismatch) = appEval {
+            if let appMismatch {
                 return .mismatch(actualUrl: redactProxyUrl(appMismatch), expectedUrl: redactProxyUrl(expectedHttps))
             }
-            return .matched(activeUrl: redactProxyUrl(firstMatched ?? expectedHttps))
+            if hasMissing || appMissing {
+                return .missing
+            }
+            if hasUnreadable || appUnreadable {
+                return .unknown
+            }
+            if let observed = firstMatched ?? appObservedMatch {
+                return .matched(activeUrl: redactProxyUrl(observed))
+            }
+            return .unknown
         }
 
         guard let appEval else {
-            return .missing
+            return .unknown
         }
         switch appEval {
         case .matched(let observedUrl):
@@ -555,6 +587,8 @@ enum SystemProxyResolver {
             return .mismatch(actualUrl: redactProxyUrl(actualUrl), expectedUrl: redactProxyUrl(expectedHttps))
         case .missing:
             return .missing
+        case .unreadable:
+            return .unknown
         }
     }
 
@@ -593,7 +627,7 @@ enum SystemProxyResolver {
         return (preferredMainPid ?? fallbackMainPid, languageServerPids)
     }
 
-    private static func readPsPidAndArgs() -> String {
+    private static func readPsPidAndArgs() -> String? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
         task.arguments = ["-ax", "-ww", "-o", "pid=,args="]
@@ -605,9 +639,12 @@ enum SystemProxyResolver {
             try task.run()
             let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
             task.waitUntilExit()
-            return String(data: data, encoding: .utf8) ?? ""
+            guard task.terminationStatus == 0 else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
         } catch {
-            return ""
+            return nil
         }
     }
 
