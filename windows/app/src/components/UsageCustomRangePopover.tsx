@@ -179,9 +179,11 @@ export function UsageCustomRangePopover({
   }, [draftStart, draftEnd]);
 
   const presets: Array<[CustomDatePreset, string]> = [
+    ['this_week', t('usage.custom.preset.this_week')],
+    ['last_week', t('usage.custom.preset.last_week')],
     ['this_month', t('usage.custom.preset.this_month')],
     ['last_month', t('usage.custom.preset.last_month')],
-    ['last_90d', t('usage.custom.preset.last_90d')],
+    ['this_year', t('usage.custom.preset.this_year')],
   ];
 
   if (typeof document === 'undefined') return null;
@@ -248,7 +250,7 @@ export function UsageCustomRangePopover({
         </div>
         {presets.map(([key, label]) => {
           const isSelected = activeCycleId === null && activeCalendarPreset === key;
-          const previewRange = getCustomDatePresetRange(key);
+          const previewRange = getCustomDatePresetRange(key, undefined, locale);
           return (
             <button
               key={key}
@@ -346,14 +348,7 @@ export function UsageCustomRangePopover({
         )}
 
         {/* Shared DatePicker connected-pill calendar */}
-        <div
-          style={{
-            background: 'var(--surface-muted)',
-            border: '0.75px solid var(--border)',
-            borderRadius: 9,
-            padding: '8px 10px 6px',
-          }}
-        >
+        <div className="gb-custom-range-calendar-box">
           <CalendarMonthGrid
             viewYear={viewYM.year}
             viewMonth0={viewYM.month0}

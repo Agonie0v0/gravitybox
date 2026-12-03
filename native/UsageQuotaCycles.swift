@@ -665,22 +665,22 @@ private final class UsageDatePillButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let rect = bounds.insetBy(dx: 0.75, dy: 0.75)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
 
         if isFocusedEnd && !isDimmedByCycle {
-            Design.blue.withAlphaComponent(isDark ? 0.16 : 0.06).setFill()
+            Design.blue.withAlphaComponent(isDark ? 0.18 : 0.08).setFill()
             path.fill()
-            Design.activeBlue.withAlphaComponent(isDark ? 0.85 : 0.72).setStroke()
+            Design.activeBlue.withAlphaComponent(isDark ? 0.85 : 0.75).setStroke()
             path.lineWidth = 1.2
             path.stroke()
         } else {
             let bg = hovered
-                ? (isDark ? NSColor.white.withAlphaComponent(0.09) : NSColor.black.withAlphaComponent(0.04))
-                : (isDark ? NSColor.white.withAlphaComponent(0.045) : NSColor.black.withAlphaComponent(0.025))
+                ? (isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor.white.withAlphaComponent(0.84))
+                : (isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor.white.withAlphaComponent(0.58))
             bg.setFill()
             path.fill()
-            (isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.10)).setStroke()
-            path.lineWidth = 0.7
+            (isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.08)).setStroke()
+            path.lineWidth = 0.65
             path.stroke()
         }
 
@@ -804,7 +804,11 @@ final class UsageCustomRangePopoverController: NSViewController {
         let vDivider = NSBox()
         vDivider.boxType = .custom
         vDivider.borderWidth = 0
-        vDivider.fillColor = Design.border
+        vDivider.fillColor = NSColor(name: nil) { app in
+            app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor.white.withAlphaComponent(0.08)
+                : NSColor.black.withAlphaComponent(0.07)
+        }
         vDivider.translatesAutoresizingMaskIntoConstraints = false
         vDivider.widthAnchor.constraint(equalToConstant: 0.75).isActive = true
 
@@ -896,18 +900,26 @@ final class UsageCustomRangePopoverController: NSViewController {
 
         let calBox = DesignCardBox()
         calBox.boxType = .custom
-        calBox.cornerRadius = 8
-        calBox.borderWidth = 0.5
-        calBox.borderColor = Design.border
-        calBox.fillColor = Design.subcard
+        calBox.cornerRadius = 10
+        calBox.borderWidth = 0.6
+        calBox.borderColor = NSColor(name: nil) { app in
+            app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor.white.withAlphaComponent(0.10)
+                : NSColor.black.withAlphaComponent(0.06)
+        }
+        calBox.fillColor = NSColor(name: nil) { app in
+            app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor.white.withAlphaComponent(0.055)
+                : NSColor.white.withAlphaComponent(0.62)
+        }
         calBox.enablesHoverHighlight = false
         calBox.addSubview(calContainer)
         calContainer.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            calContainer.leadingAnchor.constraint(equalTo: calBox.leadingAnchor, constant: 8),
-            calContainer.trailingAnchor.constraint(equalTo: calBox.trailingAnchor, constant: -8),
-            calContainer.topAnchor.constraint(equalTo: calBox.topAnchor, constant: 7),
-            calContainer.bottomAnchor.constraint(equalTo: calBox.bottomAnchor, constant: -6)
+            calContainer.leadingAnchor.constraint(equalTo: calBox.leadingAnchor, constant: 9),
+            calContainer.trailingAnchor.constraint(equalTo: calBox.trailingAnchor, constant: -9),
+            calContainer.topAnchor.constraint(equalTo: calBox.topAnchor, constant: 8),
+            calContainer.bottomAnchor.constraint(equalTo: calBox.bottomAnchor, constant: -7)
         ])
 
         applyButton.target = self
@@ -1016,9 +1028,11 @@ final class UsageCustomRangePopoverController: NSViewController {
         fillWidth(presetHeaderWrap, in: leftStack)
 
         let presetSpecs: [(UsagePage.CustomDatePreset, String)] = [
+            (.thisWeek, L10n.t("usage.custom.preset.this_week")),
+            (.lastWeek, L10n.t("usage.custom.preset.last_week")),
             (.thisMonth, L10n.t("usage.custom.preset.this_month")),
             (.lastMonth, L10n.t("usage.custom.preset.last_month")),
-            (.last90Days, L10n.t("usage.custom.preset.last_90d"))
+            (.thisYear, L10n.t("usage.custom.preset.this_year"))
         ]
         for (preset, label) in presetSpecs {
             let isSel = (activeCycleId == nil && activeCalendarPreset == preset)
@@ -1038,26 +1052,9 @@ final class UsageCustomRangePopoverController: NSViewController {
     }
 
     private static func presetRangePreview(for preset: UsagePage.CustomDatePreset, calendar: Calendar) -> String {
-        let today = Date()
-        let start: Date
-        let end: Date
-        switch preset {
-        case .thisMonth:
-            let comps = calendar.dateComponents([.year, .month], from: today)
-            start = calendar.date(from: comps) ?? today
-            end = today
-        case .lastMonth:
-            let comps = calendar.dateComponents([.year, .month], from: today)
-            let thisStart = calendar.date(from: comps) ?? today
-            end = calendar.date(byAdding: .day, value: -1, to: thisStart) ?? today
-            let prevComps = calendar.dateComponents([.year, .month], from: end)
-            start = calendar.date(from: prevComps) ?? end
-        case .last90Days:
-            start = calendar.date(byAdding: .day, value: -89, to: today) ?? today
-            end = today
-        }
-        let s = UsagePage.isoDayString(from: start)
-        let e = UsagePage.isoDayString(from: end)
+        let range = UsagePage.presetDateRange(preset, firstWeekday: calendar.firstWeekday)
+        let s = range.start
+        let e = range.end
         let sShort = s.count >= 10 ? String(s.suffix(5)) : s
         let eShort = e.count >= 10 ? String(e.suffix(5)) : e
         return "\(sShort)–\(eShort)"

@@ -106,16 +106,24 @@ import Foundation
     assert(csv.contains(",TOTAL,TOTAL,,3,1000,500,100,400,2000,31.2,42.5,0.123456,ready"))
     assert(!csv.contains("alice@example.invalid"), "隐私遮挡开启时 CSV 不得明文包含邮箱")
 
-    // 3. 自定义日期快捷预设（固定日期 2026-03-15 验证本月/上月闰平年/近 90 天）
+    // 3. 自定义日期快捷预设（固定日期 2026-03-15 周日验证本周/上周中英首日、本月、上月闰平年、今年）
     var cal = Calendar(identifier: .gregorian)
     cal.timeZone = .current
     let refDate = cal.date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 12))!
+    let thisWZh = UsagePage.presetDateRange(.thisWeek, now: refDate, firstWeekday: 2)
+    assert(thisWZh.start == "2026-03-09" && thisWZh.end == "2026-03-15")
+    let lastWZh = UsagePage.presetDateRange(.lastWeek, now: refDate, firstWeekday: 2)
+    assert(lastWZh.start == "2026-03-02" && lastWZh.end == "2026-03-08")
+    let thisWEn = UsagePage.presetDateRange(.thisWeek, now: refDate, firstWeekday: 1)
+    assert(thisWEn.start == "2026-03-15" && thisWEn.end == "2026-03-15")
+    let lastWEn = UsagePage.presetDateRange(.lastWeek, now: refDate, firstWeekday: 1)
+    assert(lastWEn.start == "2026-03-08" && lastWEn.end == "2026-03-14")
     let thisM = UsagePage.presetDateRange(.thisMonth, now: refDate)
     assert(thisM.start == "2026-03-01" && thisM.end == "2026-03-15")
     let lastM = UsagePage.presetDateRange(.lastMonth, now: refDate)
     assert(lastM.start == "2026-02-01" && lastM.end == "2026-02-28")
-    let last90 = UsagePage.presetDateRange(.last90Days, now: refDate)
-    assert(last90.start == "2025-12-16" && last90.end == "2026-03-15")
+    let thisY = UsagePage.presetDateRange(.thisYear, now: refDate)
+    assert(thisY.start == "2026-01-01" && thisY.end == "2026-03-15")
     let fm = FileManager.default
     let fixture = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
     let state = fixture.appendingPathComponent("state")

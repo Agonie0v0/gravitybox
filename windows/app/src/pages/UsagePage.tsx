@@ -5,7 +5,7 @@ import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { UsageCustomRangePopover } from '../components/UsageCustomRangePopover';
 import { useApp } from '../context/AppContext';
-import { countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
+import { CUSTOM_DATE_PRESETS, countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
 import { buildUsageSummaryCsv, createUsageExportMask, redactUsageExport } from '../lib/csv';
 import {
   bucketDailyTrends,
@@ -210,12 +210,12 @@ export function UsagePage() {
 
   const matchedCalendarPreset = useMemo<CustomDatePreset | null>(() => {
     if (activeQuotaCycle) return null;
-    for (const preset of ['this_month', 'last_month', 'last_90d'] as const) {
-      const r = getCustomDatePresetRange(preset);
+    for (const preset of CUSTOM_DATE_PRESETS) {
+      const r = getCustomDatePresetRange(preset, undefined, locale);
       if (customStartDate === r.start && customEndDate === r.end) return preset;
     }
     return null;
-  }, [activeQuotaCycle, customStartDate, customEndDate]);
+  }, [activeQuotaCycle, customStartDate, customEndDate, locale]);
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -722,7 +722,7 @@ export function UsagePage() {
   };
 
   const applyCustomDatePreset = (preset: CustomDatePreset) => {
-    const range = getCustomDatePresetRange(preset);
+    const range = getCustomDatePresetRange(preset, undefined, locale);
     setCustomPopoverOpen(false);
     setActiveQuotaCycle(null);
     setCustomStartDate(range.start);

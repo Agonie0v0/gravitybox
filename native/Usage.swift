@@ -1366,16 +1366,33 @@ final class UsagePage: NSObject, NSPopoverDelegate {
     }
 
     enum CustomDatePreset: Int, CaseIterable {
-        case thisMonth = 0
-        case lastMonth = 1
-        case last90Days = 2
+        case thisWeek = 0
+        case lastWeek = 1
+        case thisMonth = 2
+        case lastMonth = 3
+        case thisYear = 4
     }
 
-    static func presetDateRange(_ preset: CustomDatePreset, now: Date = Date()) -> (start: String, end: String) {
+    static func presetDateRange(
+        _ preset: CustomDatePreset,
+        now: Date = Date(),
+        firstWeekday: Int = L10n.shared.isEnglish ? 1 : 2
+    ) -> (start: String, end: String) {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = .current
+        cal.firstWeekday = firstWeekday
         let today = cal.startOfDay(for: now)
+        let weekday = cal.component(.weekday, from: today)
+        let weekOffset = (weekday - firstWeekday + 7) % 7
         switch preset {
+        case .thisWeek:
+            let start = cal.date(byAdding: .day, value: -weekOffset, to: today) ?? today
+            return (isoDayString(from: start), isoDayString(from: today))
+        case .lastWeek:
+            let thisWeekStart = cal.date(byAdding: .day, value: -weekOffset, to: today) ?? today
+            let start = cal.date(byAdding: .day, value: -7, to: thisWeekStart) ?? thisWeekStart
+            let end = cal.date(byAdding: .day, value: -1, to: thisWeekStart) ?? thisWeekStart
+            return (isoDayString(from: start), isoDayString(from: end))
         case .thisMonth:
             let comps = cal.dateComponents([.year, .month], from: today)
             let firstOfMonth = cal.date(from: comps) ?? today
@@ -1387,9 +1404,10 @@ final class UsagePage: NSObject, NSPopoverDelegate {
             let prevComps = cal.dateComponents([.year, .month], from: lastOfPrev)
             let firstOfPrev = cal.date(from: prevComps) ?? lastOfPrev
             return (isoDayString(from: firstOfPrev), isoDayString(from: lastOfPrev))
-        case .last90Days:
-            let start = cal.date(byAdding: .day, value: -89, to: today) ?? today
-            return (isoDayString(from: start), isoDayString(from: today))
+        case .thisYear:
+            let comps = cal.dateComponents([.year], from: today)
+            let firstOfYear = cal.date(from: DateComponents(year: comps.year, month: 1, day: 1)) ?? today
+            return (isoDayString(from: firstOfYear), isoDayString(from: today))
         }
     }
 
@@ -1406,9 +1424,11 @@ final class UsagePage: NSObject, NSPopoverDelegate {
 
     private func presetShortTitle(_ preset: CustomDatePreset) -> String {
         switch preset {
+        case .thisWeek: return L10n.t("usage.custom.preset.this_week")
+        case .lastWeek: return L10n.t("usage.custom.preset.last_week")
         case .thisMonth: return L10n.t("usage.custom.preset.this_month")
         case .lastMonth: return L10n.t("usage.custom.preset.last_month")
-        case .last90Days: return L10n.t("usage.custom.preset.last_90d")
+        case .thisYear: return L10n.t("usage.custom.preset.this_year")
         }
     }
 
