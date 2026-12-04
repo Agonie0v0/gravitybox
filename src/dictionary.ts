@@ -701,14 +701,19 @@ export class DictionaryStore extends EventEmitter {
     this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
   }
   async setRemoteLayer(entries: Record<string, string> | null | undefined): Promise<void> {
-    const prevRemoteLayer = this.remoteLayer;
-    this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
-    try {
-      await this.reloadStrict();
-    } catch (error) {
-      this.remoteLayer = prevRemoteLayer;
-      throw error;
-    }
+    const run = this.chain.then(async (): Promise<void> => {
+      const prevRemoteLayer = this.remoteLayer;
+      this.remoteLayer = entries && Object.keys(entries).length > 0 ? { ...entries } : undefined;
+      await this.reloadInternal();
+      if (this.lastError) {
+        const errorMessage = this.lastError;
+        this.remoteLayer = prevRemoteLayer;
+        await this.reloadInternal();
+        throw new Error(bt('dictionary.err.reload_failed', { error: errorMessage }));
+      }
+    });
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
   }
   private setupWatchers(): void {
     for (const watcher of this.watchers) {
@@ -726,19 +731,23 @@ export class DictionaryStore extends EventEmitter {
     }
   }
   async setBaseDir(nextBaseDir: string, remoteLayer?: Record<string, string> | null): Promise<void> {
-    const activeLocale = getActiveLocale();
-    const dirChanged = nextBaseDir !== this.baseDir;
-    const remoteChanged = remoteLayer !== undefined;
-    if (!dirChanged && !remoteChanged && activeLocale === this.sourceLocale) return;
-    this.baseDir = nextBaseDir;
-    this.sourceLocale = activeLocale;
-    if (remoteLayer !== undefined) {
-      this.remoteLayer = remoteLayer && Object.keys(remoteLayer).length > 0 ? { ...remoteLayer } : undefined;
-    }
-    if (dirChanged && this.started && !this.closed) {
-      this.setupWatchers();
-    }
-    await this.reload();
+    const run = this.chain.then(async (): Promise<void> => {
+      const activeLocale = getActiveLocale();
+      const dirChanged = nextBaseDir !== this.baseDir;
+      const remoteChanged = remoteLayer !== undefined;
+      if (!dirChanged && !remoteChanged && activeLocale === this.sourceLocale) return;
+      this.baseDir = nextBaseDir;
+      this.sourceLocale = activeLocale;
+      if (remoteLayer !== undefined) {
+        this.remoteLayer = remoteLayer && Object.keys(remoteLayer).length > 0 ? { ...remoteLayer } : undefined;
+      }
+      if (dirChanged && this.started && !this.closed) {
+        this.setupWatchers();
+      }
+      await this.reloadInternal();
+    });
+    this.chain = run.then(() => undefined, () => undefined);
+    return run;
   }
   async start(fallback?: Dictionary) {
     if (this.userDir) await migrateLegacyIncrementalDictionaries(this.userDir);

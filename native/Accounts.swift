@@ -90,7 +90,7 @@ final class AccountsPage: NSObject {
     let autoSwitchBadgeBox = NSBox()
     let autoSwitchBadgeIcon = symbol("arrow.left.arrow.right", size: 13.5, color: Design.blue)
     let autoSwitchStatusBadge = pillBadge(L10n.t("accounts.smart_switch.disabled"), color: Design.inactivePill)
-    let policySubtitleLabel = text("", size: 11, color: Design.secondary)
+    let policySubtitleLabel = text("", size: 11, color: Design.secondary, wrap: true)
     let configButton = button(L10n.t("accounts.smart_switch.config_btn"), target: nil, action: #selector(showPolicySettings))
     let privacyEyeButton = makePrivacyEyeButton(target: nil, action: #selector(togglePrivacyMask), symbolSize: 14, buttonSize: 26)
     let toggleCollapseAllButton = button(L10n.t("accounts.collapse_all"), target: nil, action: #selector(toggleCollapseAllAccounts))
@@ -217,6 +217,39 @@ final class AccountsPage: NSObject {
     }
     private var cardViewsById: [String: AccountCardViews] = [:]
 
+    private final class RemoteStatusDotView: NSView {
+        var state: SshHostState = .online { didSet { if oldValue != state { needsDisplay = true } } }
+        override var allowsVibrancy: Bool { false }
+        override var intrinsicContentSize: NSSize { NSSize(width: 6, height: 6) }
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                widthAnchor.constraint(equalToConstant: 6),
+                heightAnchor.constraint(equalToConstant: 6)
+            ])
+            setAccessibilityElement(false)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            needsDisplay = true
+        }
+        override func draw(_ dirtyRect: NSRect) {
+            let dotColor = SshEnvironmentVisuals.statusDotColor(for: state, appearance: effectiveAppearance)
+            let dotRect = bounds.insetBy(dx: 0.25, dy: 0.25)
+            let path = NSBezierPath(ovalIn: dotRect)
+            if state.isOfflineLike {
+                dotColor.setStroke()
+                path.lineWidth = 1.1
+                path.stroke()
+            } else {
+                dotColor.setFill()
+                path.fill()
+            }
+        }
+    }
+
     private final class RemoteAccountCardViews {
         let environmentId: String
         var primaryRemoteKey: String
@@ -224,6 +257,7 @@ final class AccountsPage: NSObject {
         let titleLbl: NSTextField
         let tierPill: TierBadge
         let hostTagBadge: SshHostTagBadge
+        let statusDotView: RemoteStatusDotView
         let emailLbl: NSTextField
         let subRow: NSStackView
         let collapsedSummaryLabel: NSTextField
@@ -243,6 +277,7 @@ final class AccountsPage: NSObject {
             titleLbl: NSTextField,
             tierPill: TierBadge,
             hostTagBadge: SshHostTagBadge,
+            statusDotView: RemoteStatusDotView,
             emailLbl: NSTextField,
             subRow: NSStackView,
             collapsedSummaryLabel: NSTextField,
@@ -261,6 +296,7 @@ final class AccountsPage: NSObject {
             self.titleLbl = titleLbl
             self.tierPill = tierPill
             self.hostTagBadge = hostTagBadge
+            self.statusDotView = statusDotView
             self.emailLbl = emailLbl
             self.subRow = subRow
             self.collapsedSummaryLabel = collapsedSummaryLabel
@@ -355,13 +391,19 @@ final class AccountsPage: NSObject {
         titleRow.alignment = .centerY
         titleRow.detachesHiddenViews = true
 
-        policySubtitleLabel.lineBreakMode = .byTruncatingTail
-        policySubtitleLabel.maximumNumberOfLines = 1
+        policySubtitleLabel.lineBreakMode = .byWordWrapping
+        policySubtitleLabel.maximumNumberOfLines = 2
+        policySubtitleLabel.usesSingleLineMode = false
+        policySubtitleLabel.cell?.wraps = true
+        policySubtitleLabel.cell?.truncatesLastVisibleLine = true
         policySubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        policySubtitleLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let typographyColumn = vertical([titleRow, policySubtitleLabel], spacing: 2)
         typographyColumn.alignment = .leading
+        typographyColumn.setContentHuggingPriority(.defaultLow, for: .horizontal)
         typographyColumn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(policySubtitleLabel, in: typographyColumn)
 
         configButton.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)?.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .medium))
         configButton.image?.isTemplate = true
@@ -372,6 +414,7 @@ final class AccountsPage: NSObject {
         configButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
         configButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         configButton.setContentHuggingPriority(.required, for: .horizontal)
+        configButton.setAccessibilityLabel(L10n.t("accounts.smart_switch.config_a11y"))
 
         autoSwitchToggle.controlSize = .small
         autoSwitchToggle.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -382,7 +425,9 @@ final class AccountsPage: NSObject {
         rightControlGroup.setContentHuggingPriority(.required, for: .horizontal)
         rightControlGroup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let policyRow = horizontal([autoSwitchBadgeBox, typographyColumn, flexibleSpace(), rightControlGroup], spacing: 10)
+        let policySpacer = flexibleSpace()
+        policySpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let policyRow = horizontal([autoSwitchBadgeBox, typographyColumn, policySpacer, rightControlGroup], spacing: 10)
         policyRow.alignment = .centerY
         policyRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
 
@@ -468,12 +513,14 @@ final class AccountsPage: NSObject {
             forName: Assistant.remoteSessionsDidChangeNotification,
             object: app,
             queue: nil
-        ) { [weak self] _ in
+        ) { [weak self, weak app] _ in
             if Thread.isMainThread {
-                self?.syncRemoteSessionsUI()
+                guard let self, app != nil else { return }
+                self.syncRemoteSessionsUI()
             } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.syncRemoteSessionsUI()
+                DispatchQueue.main.async { [weak self, weak app] in
+                    guard let self, app != nil else { return }
+                    self.syncRemoteSessionsUI()
                 }
             }
         }
@@ -1113,12 +1160,16 @@ final class AccountsPage: NSObject {
         titleRow.alignment = .centerY
         titleRow.detachesHiddenViews = true
 
+        let statusDotView = RemoteStatusDotView(frame: .zero)
+        statusDotView.state = host.state
+        statusDotView.isHidden = true
+
         let emailLbl = text(AccountIdentity.displayEmail(host.email, masked: masked), size: 11.5, color: .secondaryLabelColor)
         emailLbl.lineBreakMode = .byTruncatingMiddle
         emailLbl.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(242), for: .horizontal)
         emailLbl.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
-        let subRow = horizontal([emailLbl, flexibleSpace()], spacing: 5)
+        let subRow = horizontal([statusDotView, emailLbl, flexibleSpace()], spacing: 5)
         subRow.alignment = .centerY
         subRow.detachesHiddenViews = true
 
@@ -1201,6 +1252,7 @@ final class AccountsPage: NSObject {
             titleLbl: titleLbl,
             tierPill: tierPill,
             hostTagBadge: hostTagBadge,
+            statusDotView: statusDotView,
             emailLbl: emailLbl,
             subRow: subRow,
             collapsedSummaryLabel: collapsedSummaryLabel,
@@ -1236,6 +1288,11 @@ final class AccountsPage: NSObject {
             showStatusDot: true
         )
         card.hostTagBadge.setAccessibilityHelp(Self.hostSummaryLine(for: host))
+        let duplicateHostTag = remoteDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(host.cleanHostLabel.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame
+        card.hostTagBadge.isHidden = duplicateHostTag
+        card.statusDotView.state = host.state
+        card.statusDotView.isHidden = !(duplicateHostTag && host.email.isEmpty)
 
         if !host.email.isEmpty {
             let shownRemoteEmail = AccountIdentity.displayEmail(host.email, masked: masked)
@@ -2190,8 +2247,13 @@ final class AccountsPage: NSObject {
         let subLabel = text(shownEmail, size: 11.5, color: Design.secondary)
         subLabel.lineBreakMode = .byTruncatingMiddle
 
-        let field = NSTextField(string: oldName)
-        field.placeholderString = L10n.t("accounts.rename.placeholder")
+        let maskedPlaceholderForCurrent: () -> String = {
+            let maskedName = AccountIdentity.displayName(name: oldName, email: email, masked: true)
+            return maskedName.isEmpty ? L10n.t("accounts.rename.placeholder") : maskedName
+        }
+        let initiallyMasked = app.privacyMaskAccounts
+        let field = NSTextField(string: initiallyMasked ? "" : oldName)
+        field.placeholderString = initiallyMasked ? maskedPlaceholderForCurrent() : L10n.t("accounts.rename.placeholder")
         field.font = .systemFont(ofSize: 12.5)
         field.setAccessibilityLabel(L10n.t("accounts.rename.a11y"))
         Design.applyControls(field)
@@ -2201,11 +2263,13 @@ final class AccountsPage: NSObject {
             let parent: NSWindow
             let field: NSTextField
             let oldName: String
+            var isDirty: Bool = false
             var observer: NSObjectProtocol?
             init(sheet: NSWindow, parent: NSWindow, field: NSTextField, oldName: String) {
                 self.sheet = sheet; self.parent = parent; self.field = field; self.oldName = oldName
             }
             @objc func savePressed() {
+                guard isDirty || !AccountIdentity.isPrivacyMaskEnabled else { return }
                 let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard name.count <= 80 && name != oldName else { return }
                 parent.endSheet(sheet, returnCode: .OK)
@@ -2226,6 +2290,7 @@ final class AccountsPage: NSObject {
         let limitHint = text("", size: 11, color: accessibleWarningColor())
         limitHint.isHidden = true
         handler.observer = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+            handler.isDirty = true
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let tooLong = name.count > 80
             limitHint.stringValue = tooLong ? "\(name.count) / 80" : ""
@@ -2238,7 +2303,13 @@ final class AccountsPage: NSObject {
             queue: .main
         ) { [weak app = self.app] _ in
             guard let app else { return }
-            subLabel.stringValue = AccountIdentity.displayEmail(email, masked: app.privacyMaskAccounts)
+            let maskedNow = app.privacyMaskAccounts
+            subLabel.stringValue = AccountIdentity.displayEmail(email, masked: maskedNow)
+            if !handler.isDirty {
+                field.stringValue = maskedNow ? "" : oldName
+                field.placeholderString = maskedNow ? maskedPlaceholderForCurrent() : L10n.t("accounts.rename.placeholder")
+                saveBtn.isEnabled = false
+            }
         }
 
         let sep = divider()

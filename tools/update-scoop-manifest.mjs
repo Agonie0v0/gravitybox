@@ -19,6 +19,24 @@ function normalizeVersion(raw) {
   return cleaned;
 }
 
+function compareSemver(a, b) {
+  const pa = normalizeVersion(a).split('.').map(Number);
+  const pb = normalizeVersion(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+function extractScoopVersion(content) {
+  try {
+    const parsed = JSON.parse(String(content ?? ''));
+    return typeof parsed?.version === 'string' ? normalizeVersion(parsed.version) : null;
+  } catch {
+    return null;
+  }
+}
+
 function normalizeSha256(raw) {
   const cleaned = String(raw ?? '').trim().toLowerCase();
   if (!SHA256_RE.test(cleaned)) {
@@ -58,22 +76,46 @@ export function renderScoopManifest({ template, version, sha256 }) {
   return rendered.endsWith('\n') ? rendered : `${rendered}\n`;
 }
 
-/** Resolve version and portable ZIP SHA-256 from explicit flags or `GravityBox-<ver>-win-x64.zip.sha256`. */
+/** Resolve version and portable ZIP SHA-256 from explicit flags, `release-manifest-win.json`, or `GravityBox-<ver>-win-x64.zip.sha256`. */
 export async function resolveScoopReleaseInputs({
   projectRoot = root,
   version: explicitVersion = null,
   sha256: explicitSha256 = null,
+  manifestPath = null,
   sidecarPath = null,
   allowVersionMismatch = false,
 } = {}) {
   const pkg = JSON.parse(await readFile(join(projectRoot, 'package.json'), 'utf8'));
   const pkgVersion = normalizeVersion(pkg.version);
-  const version = explicitVersion ? normalizeVersion(explicitVersion) : pkgVersion;
+
+  let manifest = null;
+  const defaultManifestPath = join(projectRoot, '成品', 'release-manifest-win.json');
+  const resolvedManifestPath = manifestPath
+    ? resolve(manifestPath)
+    : (!explicitSha256 && !sidecarPath && existsSync(defaultManifestPath) ? defaultManifestPath : null);
+  if (resolvedManifestPath) {
+    manifest = JSON.parse(await readFile(resolvedManifestPath, 'utf8'));
+    if (manifest?.schema !== 1 || typeof manifest?.version !== 'string' || typeof manifest?.assets?.zip?.sha256 !== 'string') {
+      throw new Error(`release-manifest-win.json 格式无效：${resolvedManifestPath}`);
+    }
+  }
+
+  const version = explicitVersion
+    ? normalizeVersion(explicitVersion)
+    : manifest
+      ? normalizeVersion(manifest.version)
+      : pkgVersion;
+  if (manifest && normalizeVersion(manifest.version) !== version) {
+    throw new Error(`版本号不匹配：传入 ${version}，但 manifest 记录为 ${manifest.version}`);
+  }
   if (!allowVersionMismatch && version !== pkgVersion) {
     throw new Error(`版本号 ${version} 与 package.json (${pkgVersion}) 不一致；如需生成历史版本请传入 --allow-version-mismatch`);
   }
 
   const expectedZipName = `GravityBox-${version}-win-x64.zip`;
+  if (manifest?.assets?.zip?.name && manifest.assets.zip.name !== expectedZipName) {
+    throw new Error(`release-manifest-win.json 记录的 ZIP 文件名不符：期望 ${expectedZipName}，实际 ${manifest.assets.zip.name}`);
+  }
   const defaultSidecarPath = join(projectRoot, '成品', `${expectedZipName}.sha256`);
   const resolvedSidecarPath = sidecarPath
     ? resolve(sidecarPath)
@@ -84,16 +126,18 @@ export async function resolveScoopReleaseInputs({
     const parsed = parseSha256Sidecar(await readFile(resolvedSidecarPath, 'utf8'), expectedZipName);
     sidecarHash = normalizeSha256(parsed.hash);
   }
+  const manifestHash = manifest ? normalizeSha256(manifest.assets.zip.sha256) : null;
   const flagHash = explicitSha256 ? normalizeSha256(explicitSha256) : null;
 
   const candidates = [
     ['--sha256', flagHash],
+    ['release-manifest-win.json', manifestHash],
     [`${expectedZipName}.sha256`, sidecarHash],
   ].filter(([, value]) => Boolean(value));
 
   if (candidates.length === 0) {
     throw new Error(
-      `未能解析 ${expectedZipName} 的 SHA-256：请先打包生成 成品/${expectedZipName}.sha256，或显式传入 --sidecar / --sha256`
+      `未能解析 ${expectedZipName} 的 SHA-256：请先打包生成 成品/${expectedZipName}.sha256 / release-manifest-win.json，或显式传入 --manifest / --sidecar / --sha256`
     );
   }
 
@@ -119,14 +163,17 @@ export async function updateScoopManifest({
   outPath = join(projectRoot, DEFAULT_SCOOP_OUTPUT_REL),
   version = null,
   sha256 = null,
+  manifestPath = null,
   sidecarPath = null,
   allowVersionMismatch = false,
+  allowDowngrade = false,
   check = false,
 } = {}) {
   const inputs = await resolveScoopReleaseInputs({
     projectRoot,
     version,
     sha256,
+    manifestPath,
     sidecarPath,
     allowVersionMismatch,
   });
@@ -151,6 +198,12 @@ export async function updateScoopManifest({
 
   await mkdir(dirname(resolvedOut), { recursive: true });
   const existing = existsSync(resolvedOut) ? await readFile(resolvedOut, 'utf8') : null;
+  if (existing !== null && !allowDowngrade) {
+    const existingVersion = extractScoopVersion(existing);
+    if (existingVersion && compareSemver(inputs.version, existingVersion) < 0) {
+      throw new Error(`拒绝将 Scoop manifest 从 v${existingVersion} 降级至 v${inputs.version}（如需强制回退请显式传入 --allow-downgrade）`);
+    }
+  }
   const changed = existing !== content;
   if (changed) {
     const tmpPath = `${resolvedOut}.tmp-${process.pid}-${Date.now()}`;
@@ -173,8 +226,9 @@ async function main() {
         '用法：node tools/update-scoop-manifest.mjs [选项]',
         '',
         '选项：',
-        '  --version <X.Y.Z>          指定版本号（默认读取 package.json）',
+        '  --version <X.Y.Z>          指定版本号（默认读取 release-manifest-win.json 或 package.json）',
         '  --sha256 <64-hex>          显式指定 win-x64 便携 ZIP 的 SHA-256',
+        '  --manifest <path>          指定 release-manifest-win.json 路径（参与交叉校验）',
         '  --sidecar <path>           指定 GravityBox-<ver>-win-x64.zip.sha256 路径',
         '  --template <path>          自定义模板路径（默认 tools/scoop/gravitybox.json.tmpl）',
         '  --out <path>               输出路径（默认 build/scoop/gravitybox.json）',
@@ -190,10 +244,12 @@ async function main() {
     projectRoot: root,
     version: cliFlagValue(argv, '--version'),
     sha256: cliFlagValue(argv, '--sha256'),
+    manifestPath: cliFlagValue(argv, '--manifest'),
     sidecarPath: cliFlagValue(argv, '--sidecar'),
     templatePath: cliFlagValue(argv, '--template') ?? join(root, DEFAULT_SCOOP_TEMPLATE_REL),
     outPath: cliFlagValue(argv, '--out') ?? join(root, DEFAULT_SCOOP_OUTPUT_REL),
     allowVersionMismatch: argv.includes('--allow-version-mismatch'),
+    allowDowngrade: argv.includes('--allow-downgrade'),
     check: argv.includes('--check'),
   });
 

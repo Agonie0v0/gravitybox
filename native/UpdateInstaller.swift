@@ -284,10 +284,14 @@ enum UpdateInstaller {
                 else { try fm.moveItem(at: backup, to: target) }
                 exchanged = true
             }
+            let readyFile = receiptURL.deletingLastPathComponent().appendingPathComponent("ready")
+            try? fm.removeItem(at: readyFile)
+            let attemptToken = UUID().uuidString
+            receipt.token = attemptToken
             receipt.phase = "installed"; try receipt.save(to: receiptURL)
             try validate(target, receipt.expectedVersion, receipt.newAppHash)
-            try openApp(target, receiptURL, receipt.token)
-            guard awaitReady(receiptURL, receipt.token) else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backend_not_ready", fallback: "新版本后台未能就绪。")) }
+            try openApp(target, receiptURL, attemptToken)
+            guard awaitReady(receiptURL, attemptToken) else { throw UpdatePackageIntegrity.failure(L10n.t("update.error.backend_not_ready", fallback: "新版本后台未能就绪。")) }
             receipt.phase = "confirmed"; try receipt.save(to: receiptURL)
             // Keep the old app and receipt as a recovery point. Startup cleanup must not remove them.
         } catch {
@@ -307,6 +311,16 @@ enum UpdateInstaller {
                     receipt.phase = "recovery-required"; try? receipt.save(to: receiptURL)
                     throw UpdatePackageIntegrity.failure(L10n.t("update.error.rollback_blocked", ["dir": receiptURL.deletingLastPathComponent().path], fallback: "更新未完成，自动恢复受阻；旧版本及恢复记录已保留在 \(receiptURL.deletingLastPathComponent().path)。"))
                 }
+            } else if let oldHash = receipt.oldAppHash, currentHash(target) == oldHash {
+                // 8-02 / Mac-P1-1: 交换前校验失败或原子交换本身失败，且磁盘旧版仍完好时，
+                // 先安全移除未交换的新版本临时备份副本，再重新拉起旧版应用，避免孤立备份残留。
+                let backupIsSymlink = (try? backup.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                if !backupIsSymlink,
+                   backup.resolvingSymlinksInPath().standardizedFileURL.path != target.resolvingSymlinksInPath().standardizedFileURL.path,
+                   fm.fileExists(atPath: backup.path) {
+                    try? fm.removeItem(at: backup)
+                }
+                try? openApp(target, nil, "")
             }
             throw error
         }

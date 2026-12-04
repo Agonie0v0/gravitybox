@@ -71,7 +71,7 @@ jobs:
           while IFS= read -r file; do
             [ -z "$file" ] && continue
             case "$file" in
-              README.md|README_ZH.md|README.zh-CN.md|README_EN.md|CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|PROJECT.md|SECURITY.md|docs/*|assets/screenshots/*|assets/model-icons/sources.json|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|windows/*|tools/package-win.mjs|tools/gravitybox-win.nsi|tools/dev-win.mjs|tools/smoke-test-win-package.mjs|tools/install-win.ps1|tools/scoop/*|tools/update-scoop-manifest.mjs|test/windows-platform.test.mjs|.github/workflows/ci-windows.yml|.github/workflows/package-windows.yml|.github/workflows/dictionary-cdn-purge.yml|.github/workflows/pricing-watch.yml)
+              README.md|README_ZH.md|README.zh-CN.md|README_EN.md|CHANGELOG.md|CODE_OF_CONDUCT.md|CONTRIBUTING.md|PROJECT.md|SECURITY.md|AGENTS.md|docs/*|assets/screenshots/*|assets/model-icons/sources.json|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|windows/*|tools/package-win.mjs|tools/gravitybox-win.nsi|tools/dev-win.mjs|tools/smoke-test-win-package.mjs|tools/install-win.ps1|tools/scoop/*|tools/update-scoop-manifest.mjs|test/windows-platform.test.mjs|.github/workflows/ci-windows.yml|.github/workflows/package-windows.yml|.github/workflows/sync-scoop-bucket.yml|.github/workflows/dictionary-cdn-purge.yml|.github/workflows/pricing-watch.yml)
                 continue
                 ;;
             esac
@@ -80,7 +80,7 @@ jobs:
             UNIT_DICT=true
 
             case "$file" in
-              native/*|test/native-*.test.mjs|test/native-ui.*|tools/native-build.mjs|tools/generate-screenshots.swift|tools/package-mac.mjs|tools/smoke-test-mac-package.mjs|tools/release-control.mjs|.github/workflows/release.yml|.github/workflows/publish-release.yml)
+              native/*|test/native-*.test.mjs|test/native-ui.*|tools/native-build.mjs|tools/generate-screenshots.swift|tools/package-mac.mjs|tools/smoke-test-mac-package.mjs|tools/release-control.mjs|tools/homebrew/*|tools/update-homebrew-cask.mjs|.github/workflows/release.yml|.github/workflows/publish-release.yml|.github/workflows/sync-homebrew-tap.yml)
                 ;;
               *)
                 BROWSER_E2E=true

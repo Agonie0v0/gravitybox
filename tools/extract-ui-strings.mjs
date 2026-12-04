@@ -3,7 +3,7 @@ import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
-import { join, dirname, resolve } from 'node:path';
+import { join, dirname, resolve, relative, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isEnglishSource, isFragmentLiteral, CODE_ONLY_WORDS, fetchBuffer, computeBundleSha256 } from '../dist/bundle.js';
 import { discover, allowedTarget, verifyPageService } from '../dist/discovery.js';
@@ -99,11 +99,11 @@ export async function extractFromRunningApp({ app = DEFAULT_APP, profile = DEFAU
   const bundleFile = join(projectRoot, bundleRelative);
   await mkdir(dirname(bundleFile), { recursive: true });
   await writeFile(bundleFile, source);
-  const strings = extractUiStrings(source, { includeJsxRuntime: true }), byKind = {};
+  const strings = extractUiStrings(source, { includeJsxRuntime: true, resolveLocalVars: true, allowPlusPrefix: true }), byKind = {};
   for (const entry of strings) for (const kind of entry.kinds) byKind[kind] = (byKind[kind] ?? 0) + 1;
   const bundleSha256 = computeBundleSha256(source);
   const value = {
-    schema: 1, extractor: 'typescript-ast-v2',
+    schema: 1, extractor: 'typescript-ast-v3',
     appVersion: version,
     source: bundleRelative,
     bundleSha256,
@@ -128,8 +128,10 @@ async function main() {
   const bundle = option('--bundle');
   let source, sourceName;
   if (bundle) {
-    /* 记录 source 用绝对路径：后续 coverage-report 的来源校验会按这个路径重算哈希。 */
-    const loaded = await readBundleFile(bundle); source = loaded.text; sourceName = loaded.source;
+    /* 若文件在项目根目录下则写相对路径，避免把本机用户目录绝对路径带入公开提取清单。 */
+    const loaded = await readBundleFile(bundle); source = loaded.text;
+    const rel = relative(root, loaded.source);
+    sourceName = rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel.replace(/\\/g, '/') : loaded.source;
   } else {
     const endpoint = await discover(APP, PROFILE);
     if (!endpoint || endpoint.appVersion !== version) throw new Error('应用未运行或版本不匹配；离线重跑请指定 --bundle');
@@ -143,11 +145,11 @@ async function main() {
     const bundleFile = join(root, bundleRelative); await mkdir(dirname(bundleFile), { recursive: true }); await writeFile(bundleFile, source);
     sourceName = bundleRelative;
   }
-  const strings = extractUiStrings(source, { includeJsxRuntime: true }), byKind = {};
+  const strings = extractUiStrings(source, { includeJsxRuntime: true, resolveLocalVars: true, allowPlusPrefix: true }), byKind = {};
   for (const entry of strings) for (const kind of entry.kinds) byKind[kind] = (byKind[kind] ?? 0) + 1;
   const bundleSha256 = computeBundleSha256(source);
   /* schema 保持不变；只保证 source 对 --bundle 路径是可回溯的绝对路径。 */
-  const value = { schema: 1, extractor: 'typescript-ast-v2', appVersion: version, source: sourceName, bundleSha256, bundleBytes: Buffer.byteLength(source), extractedAt: new Date().toISOString(), counts: { total: strings.length, ...byKind }, strings };
+  const value = { schema: 1, extractor: 'typescript-ast-v3', appVersion: version, source: sourceName, bundleSha256, bundleBytes: Buffer.byteLength(source), extractedAt: new Date().toISOString(), counts: { total: strings.length, ...byKind }, strings };
   if (args.includes('--stdout')) { process.stdout.write(JSON.stringify(value, null, 1) + '\n'); return; }
   const out = option('--out', join(root, 'ui-strings', `${version}.json`)); await mkdir(dirname(out), { recursive: true }); await writeFile(out, JSON.stringify(value, null, 1) + '\n');
   const shouldRegister = args.includes('--register-bundle');

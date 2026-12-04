@@ -42,9 +42,28 @@ export function validateCatalogMetadata(catalog) {
       errors.push(`计价模型展示名称退化为原始 ID：names[${key}] === "${key}"`);
     }
     const cap = capacities[key];
-    const hostCeiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 256_000;
+    const hostCeiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 512_000;
     if (!Number.isSafeInteger(cap) || cap < 4_096 || cap > hostCeiling) {
       errors.push(`计价模型容量缺失或越界 capacities[${key}]=${String(cap)}（允许 4096..${hostCeiling}）`);
+    }
+    const priceEntry = prices[key];
+    const intervals = Array.isArray(priceEntry) ? priceEntry : (Array.isArray(priceEntry?.intervals) ? priceEntry.intervals : null);
+    if (intervals) {
+      for (let i = 0; i < intervals.length; i += 1) {
+        const iv = intervals[i];
+        const fMs = iv?.validFrom ? Date.parse(iv.validFrom) : null;
+        const uMs = iv?.validUntil ? Date.parse(iv.validUntil) : null;
+        if (iv?.validFrom && !Number.isFinite(fMs)) errors.push(`无效区间起点 prices[${key}].intervals[${i}].validFrom`);
+        if (iv?.validUntil && !Number.isFinite(uMs)) errors.push(`无效区间终点 prices[${key}].intervals[${i}].validUntil`);
+        if (fMs !== null && uMs !== null && Number.isFinite(fMs) && Number.isFinite(uMs) && fMs > uMs) {
+          errors.push(`倒挂区间 prices[${key}].intervals[${i}]: validFrom > validUntil`);
+        }
+      }
+    }
+  }
+  for (const [aliasKey, target] of Object.entries(catalog?.aliases ?? {})) {
+    if (typeof target !== 'string' || (!Object.hasOwn(prices, target) && !Object.hasOwn(names, target))) {
+      errors.push(`别名指向不存在的目标模型：aliases[${aliasKey}] -> ${String(target)}`);
     }
   }
   for (const [key, name] of Object.entries(names)) {
@@ -68,8 +87,16 @@ export function buildPricingFeed(catalog) {
   for (const key of catalog.feedModels ?? []) {
     const price = catalog.prices[key];
     if (!price) throw Error('公开价格表引用了不存在的模型：' + key);
-    prices[key] = Array.isArray(price) ? price : price.intervals ?? [{ model: price.model, validFrom: price.provenance?.validFrom ?? null, validUntil: price.provenance?.validUntil ?? null,
-      input: price.input, output: price.output, cached: price.cached, ...(price.cacheWrite !== undefined ? { cacheWrite: price.cacheWrite } : {}), ...(Array.isArray(price.contextTiers) ? { contextTiers: price.contextTiers } : {}), provenance: price.provenance }];
+    prices[key] = Array.isArray(price)
+      ? price
+      : Array.isArray(price.intervals)
+        ? price.intervals.map((iv) => ({
+            ...iv,
+            ...(iv.cacheWrite === undefined && price.cacheWrite !== undefined ? { cacheWrite: price.cacheWrite } : {}),
+            ...(iv.contextTiers === undefined && Array.isArray(price.contextTiers) ? { contextTiers: price.contextTiers } : {}),
+          }))
+        : [{ model: price.model, validFrom: price.provenance?.validFrom ?? null, validUntil: price.provenance?.validUntil ?? null,
+            input: price.input, output: price.output, cached: price.cached, ...(price.cacheWrite !== undefined ? { cacheWrite: price.cacheWrite } : {}), ...(Array.isArray(price.contextTiers) ? { contextTiers: price.contextTiers } : {}), provenance: price.provenance }];
     const displayName = catalog.names?.[key];
     const capacityTokens = catalog.capacities?.[key];
     if ((typeof displayName === 'string' && displayName) || (Number.isSafeInteger(capacityTokens) && capacityTokens > 0)) {

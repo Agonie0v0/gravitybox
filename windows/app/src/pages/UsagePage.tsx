@@ -1,11 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, BarChart2, Download, FileText, RotateCw, Server, Tag, Users } from 'lucide-react';
-import { DatePicker } from '../components/DatePicker';
-import { DonutChart, getDonutPalette, type DonutSlice } from '../components/DonutChart';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart2,
+  Calendar,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
+  CircleUserRound,
+  Download,
+  FileText,
+  Gauge,
+  Layers,
+  RotateCw,
+  Tag,
+  Timer,
+} from 'lucide-react';
+import {
+  DonutChart,
+  allocateRoundedPercentages,
+  getDonutPalette,
+  type DonutSlice,
+} from '../components/DonutChart';
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
+import { UsageCustomRangePopover } from '../components/UsageCustomRangePopover';
 import { useApp } from '../context/AppContext';
-import { countInclusiveDays } from '../lib/date';
+import { CUSTOM_DATE_PRESETS, countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
+import { buildUsageSummaryCsv, createUsageExportMask, redactUsageExport } from '../lib/csv';
 import {
   bucketDailyTrends,
   defaultCustomDateRange,
@@ -24,20 +45,26 @@ import {
   thinkingEffortDisplayLabel,
   usageScopeText,
 } from '../lib/format';
+import { parseQuotaContract } from '../lib/quota';
 import {
   normalizeSshEnvironment,
+  sshStateI18nKey,
   sshStateSortOrder,
 } from '../lib/ssh';
-import { pickSaveJsonPath, saveJsonFile } from '../lib/tauri';
+import { pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
 import type {
   AvailableAccountUsageOption,
+  EnvironmentNode,
+  FixedUsagePeriodKey,
   UsagePeriodKey,
   UsageSummaryReply,
 } from '../lib/types';
+import { buildQuotaCycleOptions, type UsageQuotaCycleOption } from '../lib/usage-cycles';
 import { PricingSyncModal } from '../sheets/PricingSyncModal';
+import { QuotaEquivalenceModal } from '../sheets/QuotaEquivalenceModal';
 import { UsageLogModal } from '../sheets/UsageLogModal';
 
-const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all', 'custom'];
+const FIXED_PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 const SUPPRESSED_PRICING_WARNING_CODES = new Set([
   'legacy_json_migrated',
   'legacy_ledger_migrated',
@@ -55,6 +82,37 @@ function isLegacyWarningText(text: string): boolean {
   );
 }
 
+function clipScopeLabel(text: string, maxChars: number): string {
+  const chars = Array.from(text.trim());
+  if (chars.length <= maxChars) return chars.join('');
+  return `${chars.slice(0, Math.max(1, maxChars - 1)).join('')}…`;
+}
+
+function scopeAccountShortLabel(title: string, others: string[]): string {
+  const local = (t: string): string => {
+    const trimmed = t.trim();
+    const at = trimmed.indexOf('@');
+    return at >= 0 ? trimmed.slice(0, at) : trimmed;
+  };
+  const firstToken = (t: string): string => {
+    const parts = t.split(/[._-]+/).filter(Boolean);
+    return parts[0] ?? t;
+  };
+  const selfLocal = local(title);
+  if (!title.includes('@')) return clipScopeLabel(selfLocal, 10);
+  const token = firstToken(selfLocal);
+  const clash = others.some((other) => {
+    if (!other.includes('@')) return false;
+    const otherLocal = local(other);
+    return firstToken(otherLocal) === token && otherLocal !== selfLocal;
+  });
+  return clipScopeLabel(clash || !token ? selfLocal : token, 10);
+}
+
+function scopeEnvironmentShortLabel(title: string): string {
+  return clipScopeLabel(title, 12);
+}
+
 export function UsagePage() {
   const {
     t,
@@ -62,15 +120,21 @@ export function UsagePage() {
     isDark,
     config,
     reachable,
+    dashboard,
     accounts,
+    activeAccountId,
     usageByPeriod,
     usageLoading,
     usageErrors,
     sshEnvironments,
     remoteSyncing,
+    quotaRefreshing,
+    refreshingAccountIds,
     maskText,
     fetchUsage,
     refreshRemoteEnvironments,
+    refreshSingleAccountQuota,
+    refreshAllQuotas,
     showToast,
   } = useApp();
 
@@ -78,6 +142,11 @@ export function UsagePage() {
   const [{ startDate: defaultStart, endDate: defaultEnd }] = useState(() => defaultCustomDateRange());
   const [customStartDate, setCustomStartDate] = useState<string>(defaultStart);
   const [customEndDate, setCustomEndDate] = useState<string>(defaultEnd);
+  const [activeQuotaCycle, setActiveQuotaCycle] = useState<UsageQuotaCycleOption | null>(null);
+  const [selectedCalendarPreset, setSelectedCalendarPreset] = useState<CustomDatePreset | null>(null);
+  const accountBeforeCycleRef = useRef<string | null>(null);
+  const environmentBeforeCycleRef = useRef<string | null>(null);
+  const lastSuccessAtByKeyRef = useRef<Map<string, Date>>(new Map());
   const [effortSplit, setEffortSplit] = useState<boolean>(false);
   const [environmentId, setEnvironmentId] = useState<string>('all');
   const [accountId, setAccountId] = useState<string>('all');
@@ -87,10 +156,66 @@ export function UsagePage() {
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const [logOpen, setLogOpen] = useState(false);
   const [pricingOpen, setPricingOpen] = useState(false);
-  const [openDatePicker, setOpenDatePicker] = useState<'start' | 'end' | null>(null);
+  const [quotaEstOpen, setQuotaEstOpen] = useState(false);
+  const [customPopoverOpen, setCustomPopoverOpen] = useState(false);
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [isHeaderScrolled, setIsHeaderScrolled] = useState(false);
+  const [isPeriodSegmentFolded, setIsPeriodSegmentFolded] = useState(false);
   const fetchSeqRef = useRef(0);
+  const prevNonDateScopeRef = useRef<string>('');
   const stickyHeaderRef = useRef<HTMLDivElement>(null);
+  const headerRowRef = useRef<HTMLDivElement>(null);
+  const headerTitleRef = useRef<HTMLHeadingElement>(null);
+  const scopeMenuRef = useRef<HTMLDivElement>(null);
+  const scopeTriggerRef = useRef<HTMLButtonElement>(null);
+  const periodSegRef = useRef<HTMLDivElement>(null);
+  const customPopoverRef = useRef<HTMLDivElement>(null);
+  const customTriggerRef = useRef<HTMLButtonElement>(null);
+  const headerActionsRef = useRef<HTMLDivElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const measuredSegWidthRef = useRef<Record<string, number>>({});
+  const measuredMoreWidthRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!scopeMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (scopeMenuRef.current && !scopeMenuRef.current.contains(ev.target as Node)) {
+        setScopeMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setScopeMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [scopeMenuOpen]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     const scroller = stickyHeaderRef.current?.closest('.gb-page-scroll') as HTMLElement | null;
@@ -102,23 +227,302 @@ export function UsagePage() {
   }, []);
 
   const MAX_CUSTOM_DATE_RANGE_DAYS = 3660;
+  const hasExactCycle =
+    period === 'custom' &&
+    Boolean(activeQuotaCycle?.isAvailable) &&
+    typeof activeQuotaCycle?.startSec === 'number' &&
+    typeof activeQuotaCycle?.endExclusiveSec === 'number' &&
+    activeQuotaCycle!.endExclusiveSec! > activeQuotaCycle!.startSec!;
   const customRangeDays = useMemo(
-    () => (period === 'custom' ? countInclusiveDays(customStartDate, customEndDate) : null),
-    [period, customStartDate, customEndDate],
+    () => (period === 'custom' && !hasExactCycle ? countInclusiveDays(customStartDate, customEndDate) : null),
+    [period, hasExactCycle, customStartDate, customEndDate],
   );
   const isCustomReversed =
-    period === 'custom' && (!customStartDate || !customEndDate || customStartDate > customEndDate);
+    period === 'custom' && !hasExactCycle && (!customStartDate || !customEndDate || customStartDate > customEndDate);
   const isCustomTooLarge =
-    period === 'custom' && !isCustomReversed && customRangeDays !== null && customRangeDays > MAX_CUSTOM_DATE_RANGE_DAYS;
+    period === 'custom' && !hasExactCycle && !isCustomReversed && customRangeDays !== null && customRangeDays > MAX_CUSTOM_DATE_RANGE_DAYS;
   const isCustomInvalid = isCustomReversed || isCustomTooLarge;
 
   useEffect(() => {
     if (period !== 'custom') {
-      setOpenDatePicker(null);
+      setCustomPopoverOpen(false);
     }
   }, [period]);
   const isScoped = period === 'custom' || environmentId !== 'all' || accountId !== 'all';
-  const currentQueryKey = `${period}|${environmentId}|${accountId}|${period === 'custom' ? `${customStartDate}:${customEndDate}` : ''}`;
+  const currentQueryKey = `${period}|${environmentId}|${accountId}|${
+    period === 'custom'
+      ? hasExactCycle
+        ? `ts:${activeQuotaCycle!.startSec}:${activeQuotaCycle!.endExclusiveSec}`
+        : `${customStartDate}:${customEndDate}`
+      : ''
+  }`;
+
+  const quotaContext = useMemo<{
+    cycleOptions: UsageQuotaCycleOption[];
+    poolEstimateOptions: UsageQuotaCycleOption[];
+    targetAccountId: string | null;
+    sourceEnvironmentId: string | null;
+    accountName: string | null;
+    accountEmail: string | null;
+    subscriptionTier: string | null;
+  }>(() => {
+    const explicitAccountFilter = accountId !== 'all' ? accountId : null;
+    let targetAccId: string | null = explicitAccountFilter;
+    let sourceEnvId: string | null = null;
+    let rawQuota: Record<string, unknown> | null = null;
+    let resolvedName: string | null = null;
+    let resolvedEmail: string | null = null;
+    let resolvedTier: string | null = null;
+
+    const findMatchingSavedAccount = (idOrEmail: string) => {
+      const lower = idOrEmail.trim().toLowerCase();
+      return accounts.find((a) => a.id === idOrEmail || (a.email || '').trim().toLowerCase() === lower);
+    };
+
+    if (environmentId !== 'all' && environmentId !== 'local') {
+      const envNode = sshEnvironments.find((e) => (e.environmentId || e.id) === environmentId);
+      if (envNode?.quota && typeof envNode.quota === 'object') {
+        const sshEmail = String(envNode.accountEmail ?? envNode.account_email ?? envNode.email ?? '').trim();
+        const sshEmailLower = sshEmail.toLowerCase();
+        const sshMatchedSaved = sshEmail ? findMatchingSavedAccount(sshEmail) : undefined;
+        const explicitSaved = explicitAccountFilter ? findMatchingSavedAccount(explicitAccountFilter) : undefined;
+        const explicitEmailLower = (explicitSaved?.email || explicitAccountFilter || '').trim().toLowerCase();
+
+        // P1-2: Never pair SSH host B's quota percentage with a different explicitly selected account A.
+        const sshMatchesSelectedAccount =
+          !explicitAccountFilter ||
+          (Boolean(sshEmailLower) &&
+            (explicitAccountFilter === sshMatchedSaved?.id ||
+              explicitEmailLower === sshEmailLower));
+
+        if (sshMatchesSelectedAccount) {
+          rawQuota = envNode.quota as Record<string, unknown>;
+          sourceEnvId = environmentId;
+          const envName = String(envNode.accountName ?? envNode.account_name ?? envNode.name ?? '').trim();
+          const envTier = String(envNode.subscriptionTier ?? envNode.subscription_tier ?? envNode.tier ?? envNode.activeTier ?? '').trim();
+          if (sshEmail) resolvedEmail = sshEmail;
+          if (envName) resolvedName = envName;
+          if (envTier) resolvedTier = envTier;
+          if (!targetAccId && sshEmail) {
+            targetAccId = sshMatchedSaved?.id || sshEmail;
+            if (!resolvedName && sshMatchedSaved?.name) resolvedName = sshMatchedSaved.name;
+            if (!resolvedTier && sshMatchedSaved?.subscription_tier) resolvedTier = sshMatchedSaved.subscription_tier;
+          }
+        }
+      }
+    }
+
+    if (!rawQuota) {
+      if (targetAccId) {
+        const matched = findMatchingSavedAccount(targetAccId);
+        if (matched) {
+          rawQuota = matched as unknown as Record<string, unknown>;
+          resolvedName = matched.name ?? null;
+          resolvedEmail = matched.email ?? null;
+          resolvedTier = matched.subscription_tier ?? null;
+        } else {
+          // D3-1: When drilling into an unsaved SSH or live local account cycle switches environmentId to 'all',
+          // keep resolving its quota context from sshEnvironments (prioritizing environmentBeforeCycleRef) or dashboard.accounts.
+          const preferredEnvId = environmentBeforeCycleRef.current;
+          const targetLower = targetAccId.trim().toLowerCase();
+          const tryMatchSsh = (): boolean => {
+            const matchesSshNode = (envNode: EnvironmentNode) => {
+              if (!envNode?.quota || typeof envNode.quota !== 'object') return false;
+              const sshEmail = String(envNode.accountEmail ?? envNode.account_email ?? envNode.email ?? '')
+                .trim()
+                .toLowerCase();
+              const envId = String(envNode.environmentId || envNode.id || '').trim();
+              const matchedLocalId = String(
+                envNode.matchedLocalAccountId ?? (envNode as Record<string, unknown>).matched_local_account_id ?? '',
+              ).trim();
+              return (
+                (Boolean(sshEmail) && sshEmail === targetLower) ||
+                (Boolean(matchedLocalId) && matchedLocalId === targetAccId) ||
+                (Boolean(envId) && envId === targetAccId)
+              );
+            };
+            const preferredNode =
+              preferredEnvId && preferredEnvId !== 'all' && preferredEnvId !== 'local'
+                ? sshEnvironments.find((e) => (e.environmentId || e.id) === preferredEnvId && matchesSshNode(e))
+                : undefined;
+            const onlineNode = sshEnvironments.find(
+              (e) => (e.lifecycleState === 'online' || e.online === true) && matchesSshNode(e),
+            );
+            const sshNode = preferredNode ?? onlineNode ?? sshEnvironments.find(matchesSshNode);
+            if (!sshNode?.quota || typeof sshNode.quota !== 'object') return false;
+            rawQuota = sshNode.quota as Record<string, unknown>;
+            sourceEnvId = (sshNode.environmentId || sshNode.id) ?? null;
+            const sshEmail = String(sshNode.accountEmail ?? sshNode.account_email ?? sshNode.email ?? '').trim();
+            const envName = String(sshNode.accountName ?? sshNode.account_name ?? sshNode.name ?? '').trim();
+            const envTier = String(
+              sshNode.subscriptionTier ?? sshNode.subscription_tier ?? sshNode.tier ?? sshNode.activeTier ?? '',
+            ).trim();
+            if (sshEmail) resolvedEmail = sshEmail;
+            if (envName) resolvedName = envName;
+            if (envTier) resolvedTier = envTier;
+            return true;
+          };
+          const tryMatchLocalLive = (): boolean => {
+            const dashAccounts = dashboard?.accounts;
+            const dashHasLiveQuota = Boolean(
+              dashAccounts &&
+                (dashAccounts.familyWindows ||
+                  (Array.isArray(dashAccounts.quotaGroups) && dashAccounts.quotaGroups.length > 0) ||
+                  dashAccounts.quota ||
+                  (Array.isArray(dashAccounts.standaloneModels) && dashAccounts.standaloneModels.length > 0)),
+            );
+            if (!dashAccounts || !dashHasLiveQuota) return false;
+            const liveEmailLower = String(dashAccounts.liveAccountEmail ?? '').trim().toLowerCase();
+            const activeEmailLower = String(dashAccounts.activeEmail ?? dashAccounts.email ?? '').trim().toLowerCase();
+            const dashId = String(dashAccounts.currentAccountId ?? dashAccounts.id ?? '').trim();
+            const matchedLive =
+              (Boolean(liveEmailLower) && liveEmailLower === targetLower) ||
+              (Boolean(activeEmailLower) && activeEmailLower === targetLower) ||
+              (Boolean(dashId) && dashId === targetAccId);
+            if (!matchedLive) return false;
+            rawQuota = dashAccounts as unknown as Record<string, unknown>;
+            resolvedName = dashAccounts.activeName || dashAccounts.name || null;
+            resolvedEmail = dashAccounts.liveAccountEmail || dashAccounts.activeEmail || dashAccounts.email || null;
+            resolvedTier = dashAccounts.activeTier || dashAccounts.subscription_tier || null;
+            return true;
+          };
+
+          if (environmentId === 'all') {
+            if (preferredEnvId === 'local') {
+              if (!tryMatchLocalLive()) tryMatchSsh();
+            } else {
+              if (!tryMatchSsh()) tryMatchLocalLive();
+            }
+          } else if (environmentId === 'local') {
+            tryMatchLocalLive();
+          }
+        }
+      } else {
+        const dashAccounts = dashboard?.accounts;
+        const liveEmailLower = String(dashAccounts?.liveAccountEmail ?? '').trim().toLowerCase();
+        const matchedLiveSaved = liveEmailLower ? findMatchingSavedAccount(liveEmailLower) : undefined;
+        const activeRec =
+          matchedLiveSaved ??
+          (activeAccountId ? accounts.find((a) => a.id === activeAccountId) : undefined) ??
+          accounts[0];
+        const dashHasLiveQuota = Boolean(
+          dashAccounts &&
+            (dashAccounts.familyWindows ||
+              (Array.isArray(dashAccounts.quotaGroups) && dashAccounts.quotaGroups.length > 0) ||
+              dashAccounts.quota ||
+              (Array.isArray(dashAccounts.standaloneModels) && dashAccounts.standaloneModels.length > 0)),
+        );
+        const activeMatchesLive = Boolean(
+          activeRec &&
+            liveEmailLower &&
+            (activeRec.email || '').trim().toLowerCase() === liveEmailLower,
+        );
+        if (dashAccounts && dashHasLiveQuota && ((liveEmailLower && !matchedLiveSaved) || !activeRec || activeMatchesLive)) {
+          rawQuota = dashAccounts as unknown as Record<string, unknown>;
+          const matchedActive = activeMatchesLive ? activeRec : undefined;
+          targetAccId =
+            matchedActive?.id ||
+            dashAccounts.currentAccountId ||
+            dashAccounts.id ||
+            dashAccounts.liveAccountEmail ||
+            dashAccounts.activeEmail ||
+            null;
+          resolvedName = matchedActive?.name || dashAccounts.activeName || dashAccounts.name || null;
+          resolvedEmail =
+            dashAccounts.liveAccountEmail ||
+            matchedActive?.email ||
+            dashAccounts.activeEmail ||
+            dashAccounts.email ||
+            null;
+          resolvedTier = matchedActive?.subscription_tier || dashAccounts.activeTier || dashAccounts.subscription_tier || null;
+        } else if (activeRec && !(liveEmailLower && !matchedLiveSaved)) {
+          rawQuota = activeRec as unknown as Record<string, unknown>;
+          targetAccId = activeRec.id || activeRec.email || null;
+          resolvedName = activeRec.name || dashAccounts?.activeName || null;
+          resolvedEmail = activeRec.email || dashAccounts?.activeEmail || null;
+          resolvedTier = activeRec.subscription_tier || dashAccounts?.activeTier || null;
+        } else if (dashAccounts && typeof dashAccounts === 'object') {
+          rawQuota = dashAccounts as unknown as Record<string, unknown>;
+          targetAccId =
+            dashAccounts.currentAccountId ||
+            dashAccounts.id ||
+            dashAccounts.liveAccountEmail ||
+            dashAccounts.activeEmail ||
+            null;
+          resolvedName = dashAccounts.activeName || dashAccounts.name || null;
+          resolvedEmail = dashAccounts.liveAccountEmail || dashAccounts.activeEmail || dashAccounts.email || null;
+          resolvedTier = dashAccounts.activeTier || dashAccounts.subscription_tier || null;
+        }
+      }
+    }
+
+    const nowMs = Date.now();
+    const contract = rawQuota ? parseQuotaContract(rawQuota, locale, { compact: false, nowMs }) : null;
+    return {
+      cycleOptions: buildQuotaCycleOptions(contract, targetAccId, locale, nowMs),
+      poolEstimateOptions: buildQuotaCycleOptions(contract, targetAccId, locale, nowMs, {
+        separateFamilies: true,
+      }),
+      targetAccountId: targetAccId,
+      sourceEnvironmentId: sourceEnvId,
+      accountName: resolvedName,
+      accountEmail: resolvedEmail,
+      subscriptionTier: resolvedTier,
+    };
+  }, [accountId, environmentId, sshEnvironments, accounts, activeAccountId, dashboard, locale]);
+
+  const quotaCycleOptions = quotaContext.cycleOptions;
+
+  // P1-2: Keep activeQuotaCycle aligned when accountId or environmentId changes; exit if unavailable.
+  // Search poolEstimateOptions before cycleOptions so an exact per-pool window clicked from the
+  // equivalence modal (e.g. `claude:5h` ending at 12:00:30) is never overwritten by a merged cycle.
+  useEffect(() => {
+    if (!activeQuotaCycle) return;
+    if (accountId === 'all' && !quotaContext.sourceEnvironmentId) {
+      setActiveQuotaCycle(null);
+      return;
+    }
+    const desiredTarget = quotaContext.targetAccountId ?? null;
+    const sameAccount = (activeQuotaCycle.targetAccountId ?? null) === desiredTarget;
+    const exactMatch =
+      quotaContext.poolEstimateOptions.find((opt) => opt.isAvailable && opt.id === activeQuotaCycle.id) ??
+      quotaContext.cycleOptions.find((opt) => opt.isAvailable && opt.id === activeQuotaCycle.id);
+    const sameWindowMatch =
+      quotaContext.cycleOptions.find((opt) => opt.isAvailable && opt.window === activeQuotaCycle.window) ??
+      quotaContext.poolEstimateOptions.find((opt) => opt.isAvailable && opt.window === activeQuotaCycle.window);
+    const nextMatch = exactMatch ?? sameWindowMatch ?? null;
+    if (!nextMatch || (nextMatch.targetAccountId ?? null) !== desiredTarget) {
+      setActiveQuotaCycle(null);
+      return;
+    }
+    if (
+      !sameAccount ||
+      nextMatch.id !== activeQuotaCycle.id ||
+      nextMatch.startSec !== activeQuotaCycle.startSec ||
+      nextMatch.endExclusiveSec !== activeQuotaCycle.endExclusiveSec
+    ) {
+      setActiveQuotaCycle(nextMatch);
+      if (nextMatch.startSec !== null && nextMatch.endExclusiveSec !== null) {
+        setCustomStartDate(formatLocalIsoDate(new Date(nextMatch.startSec * 1000)));
+        setCustomEndDate(
+          formatLocalIsoDate(new Date(Math.max(nextMatch.startSec, nextMatch.endExclusiveSec - 1) * 1000)),
+        );
+      }
+    }
+  }, [accountId, environmentId, quotaContext, activeQuotaCycle]);
+
+  const matchedCalendarPreset = useMemo<CustomDatePreset | null>(() => {
+    if (activeQuotaCycle) return null;
+    if (selectedCalendarPreset) {
+      const r = getCustomDatePresetRange(selectedCalendarPreset, undefined, locale);
+      if (customStartDate === r.start && customEndDate === r.end) return selectedCalendarPreset;
+    }
+    for (const preset of CUSTOM_DATE_PRESETS) {
+      const r = getCustomDatePresetRange(preset, undefined, locale);
+      if (customStartDate === r.start && customEndDate === r.end) return preset;
+    }
+    return null;
+  }, [activeQuotaCycle, selectedCalendarPreset, customStartDate, customEndDate, locale]);
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -144,14 +548,22 @@ export function UsagePage() {
     if (!reachable) return;
     if (period === 'custom' && isCustomInvalid) return;
     const seq = ++fetchSeqRef.current;
+    const nonDateScope = `${period}|${environmentId}|${accountId}`;
+    const isCustomDateEditOnly = period === 'custom' && prevNonDateScopeRef.current === nonDateScope;
+    prevNonDateScopeRef.current = nonDateScope;
+
     if (!isScoped) {
       setScopedReport(null);
       setScopedQueryKey('');
       void fetchUsage(period, false);
-    } else {
-      setScopedReport(null);
-      setScopedQueryKey('');
-      const targetKey = currentQueryKey;
+      return;
+    }
+
+    setScopedReport(null);
+    setScopedQueryKey('');
+    const targetKey = currentQueryKey;
+    const runScopedFetch = () => {
+      if (fetchSeqRef.current !== seq) return;
       void fetchUsage(
         period,
         false,
@@ -159,19 +571,37 @@ export function UsagePage() {
         accountId,
         period === 'custom' ? customStartDate : undefined,
         period === 'custom' ? customEndDate : undefined,
+        hasExactCycle
+          ? {
+              startSec: activeQuotaCycle!.startSec!,
+              endExclusiveSec: activeQuotaCycle!.endExclusiveSec!,
+              cycleWindow: activeQuotaCycle!.window,
+              cycleFamily: activeQuotaCycle!.familyKey,
+              cycleResetTime: activeQuotaCycle!.resetTimeIso ?? undefined,
+            }
+          : undefined,
       ).then((res) => {
         if (fetchSeqRef.current === seq && res) {
           setScopedReport(res);
           setScopedQueryKey(targetKey);
         }
       });
+    };
+
+    if (isCustomDateEditOnly) {
+      const timer = window.setTimeout(runScopedFetch, 150);
+      return () => window.clearTimeout(timer);
     }
+    runScopedFetch();
+    return undefined;
   }, [
     period,
     environmentId,
     accountId,
     customStartDate,
     customEndDate,
+    hasExactCycle,
+    activeQuotaCycle,
     isCustomInvalid,
     isScoped,
     currentQueryKey,
@@ -190,6 +620,12 @@ export function UsagePage() {
   );
   const loading = Boolean(usageLoading[period]);
   const readError = usageErrors[period];
+  const lastSuccessAt = lastSuccessAtByKeyRef.current.get(currentQueryKey) ?? null;
+  useEffect(() => {
+    if (report && !readError) {
+      lastSuccessAtByKeyRef.current.set(currentQueryKey, new Date());
+    }
+  }, [report, readError, currentQueryKey]);
   const summary = report?.summary ?? {};
   const isUnavailable = summary.availability === 'unavailable';
 
@@ -352,11 +788,42 @@ export function UsagePage() {
         (customRange as { startDate?: string; start_date?: string } | undefined)?.start_date ??
         customStartDate
       ).trim();
+      const isExactTimestamp =
+        (customRange as { isExactTimestamp?: boolean; is_exact_timestamp?: boolean } | undefined)?.isExactTimestamp ??
+        (customRange as { isExactTimestamp?: boolean; is_exact_timestamp?: boolean } | undefined)?.is_exact_timestamp ??
+        hasExactCycle;
+      const useHourly =
+        (customRange as { useHourly?: boolean; use_hourly?: boolean } | undefined)?.useHourly ??
+        (customRange as { useHourly?: boolean; use_hourly?: boolean } | undefined)?.use_hourly ??
+        false;
       const isSingleDay =
         (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.isSingleDay ??
         (customRange as { isSingleDay?: boolean; is_single_day?: boolean } | undefined)?.is_single_day ??
         (Boolean(customStartDate) && customStartDate === customEndDate);
-      if (isSingleDay) {
+      if (isExactTimestamp && useHourly) {
+        const hourly = report?.todayHourly ?? [];
+        const nowFloorHourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+        return hourly.map((item) => {
+          const raw = String(item.hour ?? '').trim();
+          const parts = raw.split(/\s+/);
+          const datePart = parts.length >= 2 ? parts[0]! : '';
+          const timePart = parts[parts.length - 1] ?? raw;
+          const hh = timePart.slice(0, 2);
+          const tokensVal = Number(item.totalTokens ?? item.total_tokens ?? 0) || 0;
+          const reqVal = Number(item.requestCount ?? item.request_count ?? 0) || 0;
+          const val = chartMetric === 'requests' ? reqVal : tokensVal;
+          const parsedMs = datePart && timePart ? Date.parse(`${datePart}T${timePart}:00`) : Number.NaN;
+          const isFuture = val === 0 && Number.isFinite(parsedMs) && parsedMs > nowFloorHourMs;
+          const shortDate = datePart.length >= 10 ? datePart.slice(5) : datePart;
+          return {
+            label: locale === 'en' ? `${hh}h` : `${hh}时`,
+            tooltipLabel: shortDate ? `${shortDate} ${timePart}` : timePart,
+            value: val,
+            isFuture,
+          };
+        });
+      }
+      if (isSingleDay && !isExactTimestamp) {
         const hourly = report?.todayHourly ?? [];
         const map = new Map<number, { tokens: number; requests: number }>();
         for (const item of hourly) {
@@ -385,17 +852,25 @@ export function UsagePage() {
         });
       }
       const daily = report?.dailyTrends ?? [];
-      return bucketDailyTrends(daily, chartMetric);
+      const todayIso = formatLocalIsoDate(new Date());
+      const pts = bucketDailyTrends(daily, chartMetric);
+      if (isExactTimestamp) {
+        return pts.map((pt) => ({
+          ...pt,
+          isFuture: pt.value === 0 && pt.tooltipLabel > todayIso,
+        }));
+      }
+      return pts;
     }
 
     const daily = report?.dailyTrends ?? [];
     const sliced = period === '7d' ? daily.slice(-7) : period === '30d' ? daily.slice(-30) : daily;
     return bucketDailyTrends(sliced, chartMetric);
-  }, [period, report, chartMetric, customStartDate, customEndDate, locale, t]);
+  }, [period, report, chartMetric, customStartDate, customEndDate, hasExactCycle, locale, t]);
 
   // Donut slices (top 4 + Other) with theme-aware palette (VC-P2-38)
-  const { donutSlices, effectiveTotalUsd } = useMemo(() => {
-    if (isUnavailable) return { donutSlices: [] as DonutSlice[], effectiveTotalUsd: 0 };
+  const { donutSlices, donutPercentages, effectiveTotalUsd } = useMemo(() => {
+    if (isUnavailable) return { donutSlices: [] as DonutSlice[], donutPercentages: [] as number[], effectiveTotalUsd: 0 };
     const palette = getDonutPalette(isDark);
     const priced = modelRows
       .filter((m) => (m.priced || m.partiallyPriced) && m.estimatedUsd > 0)
@@ -422,12 +897,16 @@ export function UsagePage() {
     });
     if (otherCount > 0 && otherUsd > 0) {
       slices.push({
-        label: t('usage.donut.other_models', { count: otherCount }),
+        label: t(showEffortSplit ? 'usage.donut.other_efforts' : 'usage.donut.other_models', { count: otherCount }),
         usd: otherUsd,
         color: isDark ? '#98989f' : '#8e8e93',
       });
     }
-    return { donutSlices: slices, effectiveTotalUsd: effTotal };
+    const percentages = allocateRoundedPercentages(
+      slices.map((s) => s.usd),
+      effTotal,
+    );
+    return { donutSlices: slices, donutPercentages: percentages, effectiveTotalUsd: effTotal };
   }, [isUnavailable, isDark, modelRows, estimatedUsd, showEffortSplit, locale, t]);
 
   // VC-P1-23: Cost completeness & pricing warnings parity with macOS evaluateCost / updateReadStatus
@@ -474,8 +953,6 @@ export function UsagePage() {
     Boolean(envBreakdown?.hasSshData ?? envBreakdown?.has_ssh_data) ||
     envSshSharePct > 0 ||
     (Number(envBreakdown?.sshTokens ?? envBreakdown?.ssh_tokens ?? 0) || 0) > 0;
-  const envOfflineHosts =
-    envBreakdown?.offlineSshHosts ?? envBreakdown?.offline_ssh_hosts ?? [];
 
   const failedDbs = summary.failedDatabasesCount ?? summary.failed_databases_count ?? 0;
   const skippedRecs = summary.skippedLargeRecords ?? summary.skipped_large_records ?? 0;
@@ -485,7 +962,6 @@ export function UsagePage() {
   const hasScopeIssue =
     failedDbs > 0 || skippedRecs > 0 || unknownRecs > 0 || (discoveredDbs > 0 && scannedDbs < discoveredDbs);
   const hasFooterNotice =
-    Boolean(readError) ||
     isUnavailable ||
     summary.availability === 'cached' ||
     hasScopeIssue ||
@@ -501,26 +977,318 @@ export function UsagePage() {
     !isCustomInvalid &&
     (!isScoped || scopedQueryKey === currentQueryKey);
 
-  const handleExport = async () => {
+  const handleExport = async (format: 'json' | 'csv') => {
+    setExportMenuOpen(false);
     if (!canExport || !report) return;
     const periodSlug =
-      period === 'custom' && customStartDate && customEndDate
+      period === 'custom' && activeQuotaCycle
+        ? activeQuotaCycle.familyKey === 'all'
+          ? `cycle-${activeQuotaCycle.window}`
+          : `cycle-${activeQuotaCycle.familyKey}-${activeQuotaCycle.window}`
+        : period === 'custom' && customStartDate && customEndDate
         ? `custom-${customStartDate}-to-${customEndDate}`
         : period;
-    const defaultName = t('usage.models.export_filename', { period: periodSlug });
-    const path = await pickSaveJsonPath(t('usage.title'), defaultName);
-    if (!path) return;
+    const exportMask = config.privacyMaskAccounts
+      ? createUsageExportMask([...availableAccountOptions, ...accounts, ...sshEnvironments], accountId)
+      : undefined;
     try {
-      const payload =
-        period === 'custom' && !report.customRange && !report.custom_range
-          ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
-          : report;
-      await saveJsonFile(path, payload);
+      if (format === 'csv') {
+        const defaultName = t('usage.models.export_csv_filename', { period: periodSlug });
+        const path = await pickSaveCsvPath(t('usage.title'), defaultName);
+        if (!path) return;
+        const csv = buildUsageSummaryCsv({
+          report,
+          period,
+          startDate: period === 'custom' ? customStartDate : '',
+          endDate: period === 'custom' ? customEndDate : '',
+          environmentId,
+          accountId,
+          effortSplit: showEffortSplit,
+          maskAccountText: exportMask,
+        });
+        await saveCsvFile(path, csv);
+      } else {
+        const defaultName = t('usage.models.export_filename', { period: periodSlug });
+        const path = await pickSaveJsonPath(t('usage.title'), defaultName);
+        if (!path) return;
+        const payload =
+          period === 'custom' && !report.customRange && !report.custom_range
+            ? { ...report, customRange: { startDate: customStartDate, endDate: customEndDate } }
+            : report;
+        await saveJsonFile(path, redactUsageExport(payload, exportMask));
+      }
       showToast(t('usage_log.export.done'));
     } catch (err) {
       showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
     }
   };
+
+  const restoreScopeBeforeQuotaCycleIfNeeded = () => {
+    const prevAcc = accountBeforeCycleRef.current;
+    if (prevAcc !== null) {
+      accountBeforeCycleRef.current = null;
+      if (accountId !== prevAcc) {
+        setAccountId(prevAcc);
+      }
+    }
+    const prevEnv = environmentBeforeCycleRef.current;
+    if (prevEnv !== null) {
+      environmentBeforeCycleRef.current = null;
+      if (environmentId !== prevEnv) {
+        setEnvironmentId(prevEnv);
+      }
+    }
+  };
+
+  const handleSelectQuotaCycle = (opt: UsageQuotaCycleOption) => {
+    if (!opt.isAvailable || opt.startSec === null || opt.endExclusiveSec === null) return;
+    setCustomPopoverOpen(false);
+    if (environmentId !== 'all') {
+      if (environmentBeforeCycleRef.current === null) {
+        environmentBeforeCycleRef.current = environmentId;
+      }
+      setEnvironmentId('all');
+    }
+    if (accountId === 'all' && opt.targetAccountId) {
+      if (accountBeforeCycleRef.current === null) {
+        accountBeforeCycleRef.current = 'all';
+      }
+      setAccountId(opt.targetAccountId);
+    }
+    setActiveQuotaCycle(opt);
+    setSelectedCalendarPreset(null);
+    setCustomStartDate(formatLocalIsoDate(new Date(opt.startSec * 1000)));
+    setCustomEndDate(formatLocalIsoDate(new Date(Math.max(opt.startSec, opt.endExclusiveSec - 1) * 1000)));
+    setPeriod('custom');
+  };
+
+  const applyCustomDatePreset = (preset: CustomDatePreset) => {
+    const range = getCustomDatePresetRange(preset, undefined, locale);
+    setCustomPopoverOpen(false);
+    setActiveQuotaCycle(null);
+    setSelectedCalendarPreset(preset);
+    restoreScopeBeforeQuotaCycleIfNeeded();
+    setCustomStartDate(range.start);
+    setCustomEndDate(range.end);
+    setPeriod('custom');
+  };
+
+  const handleApplyCustomDates = (start: string, end: string) => {
+    setCustomPopoverOpen(false);
+    setActiveQuotaCycle(null);
+    setSelectedCalendarPreset(null);
+    restoreScopeBeforeQuotaCycleIfNeeded();
+    setCustomStartDate(start);
+    setCustomEndDate(end);
+    setPeriod('custom');
+  };
+
+  const handleRefreshUsage = () => {
+    if (isCustomInvalid) return;
+    const seq = ++fetchSeqRef.current;
+    if (!isScoped) {
+      void fetchUsage(period, true);
+    } else {
+      const targetKey = currentQueryKey;
+      void fetchUsage(
+        period,
+        true,
+        environmentId,
+        accountId,
+        period === 'custom' ? customStartDate : undefined,
+        period === 'custom' ? customEndDate : undefined,
+        hasExactCycle
+          ? {
+              startSec: activeQuotaCycle!.startSec!,
+              endExclusiveSec: activeQuotaCycle!.endExclusiveSec!,
+              cycleWindow: activeQuotaCycle!.window,
+              cycleFamily: activeQuotaCycle!.familyKey,
+              cycleResetTime: activeQuotaCycle!.resetTimeIso ?? undefined,
+            }
+          : undefined,
+      ).then((res) => {
+        if (fetchSeqRef.current === seq && res) {
+          setScopedReport(res);
+          setScopedQueryKey(targetKey);
+        }
+      });
+    }
+  };
+
+  const handleAccountSelectChange = (nextAcc: string) => {
+    accountBeforeCycleRef.current = null;
+    setAccountId(nextAcc);
+    if (nextAcc === 'all' && activeQuotaCycle) {
+      setActiveQuotaCycle(null);
+    }
+  };
+
+  const hasSshEnvs =
+    normalizedSshHosts.length > 0 || (environmentId !== 'all' && environmentId !== 'local');
+  const showAccountSection = availableAccountOptions.length > 1 || accountId !== 'all';
+  const showScopePill = hasSshEnvs || showAccountSection;
+
+  const formattedAccountItems = useMemo(
+    () =>
+      availableAccountOptions.map((opt) => ({
+        id: opt.id,
+        label:
+          opt.id === 'unattributed'
+            ? t('usage.account.unattributed')
+            : formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts)),
+      })),
+    [availableAccountOptions, config.privacyMaskAccounts, t],
+  );
+
+  const envShareTextById = useMemo(() => {
+    const map = new Map<string, string>();
+    const rawEnvs = [
+      ...(report?.availableEnvironments ?? report?.available_environments ?? []),
+      ...(period !== 'custom'
+        ? usageByPeriod[period]?.availableEnvironments ?? usageByPeriod[period]?.available_environments ?? []
+        : []),
+    ];
+    const tokenById = new Map<string, number>();
+    for (const item of rawEnvs) {
+      const id = String((item as Record<string, unknown>)?.id ?? (item as Record<string, unknown>)?.environmentId ?? '').trim();
+      if (!id || id === 'all' || tokenById.has(id)) continue;
+      const tok = Number((item as Record<string, unknown>)?.totalTokens ?? (item as Record<string, unknown>)?.total_tokens ?? 0) || 0;
+      if (tok > 0) tokenById.set(id, tok);
+    }
+    let sumTok = 0;
+    for (const v of tokenById.values()) sumTok += v;
+    if (sumTok > 0) {
+      for (const [id, tok] of tokenById.entries()) {
+        map.set(id, `${Math.round((tok / sumTok) * 100)}%`);
+      }
+    }
+    if (!map.has('local') && (envLocalSharePct > 0 || envHasSshData)) {
+      map.set('local', `${Math.round(envLocalSharePct)}%`);
+    }
+    if (normalizedSshHosts.length === 1 && envSshSharePct > 0) {
+      const onlyHost = normalizedSshHosts[0]!;
+      if (!map.has(onlyHost.id)) {
+        map.set(onlyHost.id, `${Math.round(envSshSharePct)}%`);
+      }
+    }
+    return map;
+  }, [envHasSshData, envLocalSharePct, envSshSharePct, normalizedSshHosts, period, report, usageByPeriod]);
+
+  const scopeTriggerState = useMemo(() => {
+    const selectedAccount =
+      accountId === 'all' ? null : formattedAccountItems.find((item) => item.id === accountId) ?? null;
+    const otherAccountLabels = formattedAccountItems
+      .filter((item) => item.id !== accountId)
+      .map((item) => item.label);
+    const accountShort = selectedAccount
+      ? scopeAccountShortLabel(selectedAccount.label, otherAccountLabels)
+      : null;
+
+    if (hasSshEnvs) {
+      const rawEnvLabel =
+        environmentId === 'all'
+          ? t('ssh.scope.all', undefined, '全部')
+          : environmentId === 'local'
+          ? t('ssh.scope.local', undefined, '本机')
+          : selectedSshHost?.hostLabel ?? environmentId.replace(/^(ssh|host):/i, '');
+      const envShort = scopeEnvironmentShortLabel(rawEnvLabel);
+      return {
+        label: accountShort ? `${envShort} · ${accountShort}` : envShort,
+        active: environmentId !== 'all' || accountId !== 'all',
+      };
+    }
+    return {
+      label: accountShort ?? t('usage.scope.all_accounts_short'),
+      active: accountId !== 'all',
+    };
+  }, [accountId, environmentId, formattedAccountItems, hasSshEnvs, selectedSshHost, t]);
+
+  const customButtonLabel =
+    period === 'custom'
+      ? activeQuotaCycle
+        ? activeQuotaCycle.buttonShortTitle
+        : matchedCalendarPreset
+        ? t(`usage.custom.preset.${matchedCalendarPreset}`)
+        : t('usage.period.custom')
+      : isPeriodSegmentFolded
+      ? t(`usage.period.${period}`)
+      : t('usage.period.more');
+
+  const commonPopoverPeriods = useMemo(
+    () =>
+      isPeriodSegmentFolded
+        ? FIXED_PERIODS.map((p) => ({
+            key: p,
+            label: t(`usage.custom.common.${p}`),
+          }))
+        : undefined,
+    [isPeriodSegmentFolded, t],
+  );
+
+  const evaluateHeaderFold = useCallback(() => {
+    const row = headerRowRef.current;
+    const titleEl = headerTitleRef.current;
+    const actionsEl = headerActionsRef.current;
+    if (!row || !titleEl || !actionsEl) return;
+    const avail = row.clientWidth;
+    if (avail <= 1) return;
+
+    if (!isPeriodSegmentFolded && periodSegRef.current && periodSegRef.current.offsetWidth > 0) {
+      measuredSegWidthRef.current[locale] = periodSegRef.current.offsetWidth;
+    }
+    if (!isPeriodSegmentFolded && period !== 'custom' && customTriggerRef.current && customTriggerRef.current.offsetWidth > 0) {
+      measuredMoreWidthRef.current[locale] = customTriggerRef.current.offsetWidth;
+    }
+
+    const titleW = titleEl.offsetWidth;
+    const scopeW = showScopePill && scopeTriggerRef.current ? scopeTriggerRef.current.offsetWidth + 8 : 0;
+    const segW =
+      measuredSegWidthRef.current[locale] ?? (locale === 'en' ? 186 : 208);
+    const timeTriggerW =
+      period === 'custom'
+        ? customTriggerRef.current?.offsetWidth ?? 96
+        : measuredMoreWidthRef.current[locale] ?? 76;
+    const actionsW = actionsEl.offsetWidth;
+    const need = titleW + 12 + scopeW + segW + 6 + timeTriggerW + 10 + actionsW;
+    const shouldFold = need + 16 > avail;
+    setIsPeriodSegmentFolded((prev) => (prev === shouldFold ? prev : shouldFold));
+  }, [isPeriodSegmentFolded, locale, period, showScopePill]);
+
+  useLayoutEffect(() => {
+    evaluateHeaderFold();
+  }, [evaluateHeaderFold, scopeTriggerState.label, customButtonLabel, activeQuotaCycle]);
+
+  useEffect(() => {
+    const row = headerRowRef.current;
+    if (!row || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => evaluateHeaderFold());
+    observer.observe(row);
+    return () => observer.disconnect();
+  }, [evaluateHeaderFold]);
+
+  const trendHeadingText =
+    period === 'custom' && activeQuotaCycle
+      ? activeQuotaCycle.trendTitle
+      : t(`usage.trend_title.${period}`);
+
+  const trendRangeSubtext =
+    period === 'custom'
+      ? activeQuotaCycle
+        ? [
+            activeQuotaCycle.rangeSummaryText,
+            activeQuotaCycle.countdownText,
+            activeQuotaCycle.familyKey !== 'all' ? t('usage.custom.cycle.all_models_note') : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : !isCustomInvalid && customRangeDays !== null
+        ? `${customStartDate} → ${customEndDate} · ${
+            customRangeDays === 1
+              ? t('usage.custom.single_day')
+              : t('usage.custom.days_count', { days: customRangeDays })
+          }`
+        : ''
+      : '';
 
   const cacheWritePart =
     cacheWriteTokens > 0
@@ -529,270 +1297,364 @@ export function UsagePage() {
 
   return (
     <div className="gb-page-inner gb-fade-in">
-      {/* Sticky Page Header & Context Bar */}
+      {/* Sticky Single-Row Page Header (v1.3.1 unified with Overview / Accounts / Settings / About) */}
       <div
         ref={stickyHeaderRef}
         className={`gb-usage-sticky-header${isHeaderScrolled ? ' is-scrolled' : ''}`}
       >
-        <div className="gb-page-header" style={{ flexWrap: 'wrap', marginBottom: 0 }}>
-          <h1 className="gb-page-title">{t('usage.title')}</h1>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <div className="gb-segmented">
-              {PERIODS.map((p) => (
+        <div
+          ref={headerRowRef}
+          className="gb-usage-header-row"
+          data-testid="win-usage-header-row"
+        >
+          <h1
+            ref={headerTitleRef}
+            className="gb-page-title"
+            style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+          >
+            {t('usage.title')}
+          </h1>
+
+          <div className="gb-usage-header-filters">
+            {showScopePill && (
+              <div ref={scopeMenuRef} style={{ position: 'relative' }}>
                 <button
-                  key={p}
+                  ref={scopeTriggerRef}
                   type="button"
-                  className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
-                  onClick={() => setPeriod(p)}
+                  className={`gb-usage-pill-trigger${scopeTriggerState.active ? ' is-active' : ''}`}
+                  data-testid="win-usage-scope-trigger"
+                  aria-label={t('usage.scope.a11y')}
+                  aria-haspopup="menu"
+                  aria-expanded={scopeMenuOpen}
+                  onClick={() => setScopeMenuOpen((prev) => !prev)}
                 >
-                  {t(`usage.period.${p}`)}
+                  {hasSshEnvs ? (
+                    <Layers size={12.5} className="gb-usage-pill-icon" />
+                  ) : (
+                    <CircleUserRound size={12.5} className="gb-usage-pill-icon" />
+                  )}
+                  <span>{scopeTriggerState.label}</span>
+                  <ChevronDown size={11.5} className="gb-usage-pill-chevron" />
                 </button>
-              ))}
+                {scopeMenuOpen && (() => {
+                  const onlineHosts = normalizedSshHosts.filter(
+                    (h) => h.state === 'online' || h.state === 'auth_expired',
+                  );
+                  const offlineHosts = normalizedSshHosts.filter(
+                    (h) => h.state !== 'online' && h.state !== 'auth_expired',
+                  );
+                  return (
+                    <div
+                      role="menu"
+                      className="gb-dropdown gb-usage-scope-menu"
+                      data-testid="win-usage-scope-menu"
+                    >
+                      {hasSshEnvs && (
+                        <>
+                          {showAccountSection && (
+                            <div className="gb-usage-scope-section">
+                              {t('usage.scope.section.environment')}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={environmentId === 'all'}
+                            data-testid="win-usage-scope-env-all"
+                            className={`gb-usage-scope-item${environmentId === 'all' ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              environmentBeforeCycleRef.current = null;
+                              setEnvironmentId('all');
+                              setScopeMenuOpen(false);
+                            }}
+                          >
+                            <span className="gb-usage-scope-item-main">
+                              <span className="gb-usage-scope-item-check">
+                                {environmentId === 'all' && <Check size={12} />}
+                              </span>
+                              <span className="gb-usage-scope-item-label">
+                                {t('ssh.scope.all', undefined, '全部')}
+                              </span>
+                            </span>
+                            {(envShareTextById.has('local') || normalizedSshHosts.length > 0) && (
+                              <span className="gb-usage-scope-item-meta tabular">100%</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={environmentId === 'local'}
+                            data-testid="win-usage-scope-env-local"
+                            className={`gb-usage-scope-item${environmentId === 'local' ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              environmentBeforeCycleRef.current = null;
+                              setEnvironmentId('local');
+                              setScopeMenuOpen(false);
+                            }}
+                          >
+                            <span className="gb-usage-scope-item-main">
+                              <span className="gb-usage-scope-item-check">
+                                {environmentId === 'local' && <Check size={12} />}
+                              </span>
+                              <span className="gb-usage-scope-item-label">
+                                {t('ssh.scope.local', undefined, '本机')}
+                              </span>
+                            </span>
+                            {envShareTextById.get('local') && (
+                              <span className="gb-usage-scope-item-meta tabular">
+                                {envShareTextById.get('local')}
+                              </span>
+                            )}
+                          </button>
+                          {[...onlineHosts, ...offlineHosts].map((host) => {
+                            const isSelected = environmentId === host.id;
+                            const label =
+                              host.state === 'auth_expired'
+                                ? `${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`
+                                : host.state !== 'online'
+                                ? t('usage.env.offline_suffix', { label: host.hostLabel })
+                                : host.hostLabel;
+                            const shareText = envShareTextById.get(host.id);
+                            return (
+                              <button
+                                key={host.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={isSelected}
+                                data-testid={`win-usage-scope-env-${host.id}`}
+                                className={`gb-usage-scope-item${isSelected ? ' is-selected' : ''}`}
+                                onClick={() => {
+                                  environmentBeforeCycleRef.current = null;
+                                  setEnvironmentId(host.id);
+                                  setScopeMenuOpen(false);
+                                }}
+                              >
+                                <span className="gb-usage-scope-item-main">
+                                  <span className="gb-usage-scope-item-check">
+                                    {isSelected && <Check size={12} />}
+                                  </span>
+                                  <span className="gb-usage-scope-item-label">{label}</span>
+                                </span>
+                                {shareText && (
+                                  <span className="gb-usage-scope-item-meta tabular">{shareText}</span>
+                                )}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="gb-usage-scope-item"
+                            disabled={!reachable || remoteSyncing}
+                            style={{ color: 'var(--text-secondary)', fontSize: 11.5 }}
+                            onClick={() => {
+                              setScopeMenuOpen(false);
+                              void refreshRemoteEnvironments(environmentId);
+                            }}
+                          >
+                            <span className="gb-usage-scope-item-main">
+                              <span className="gb-usage-scope-item-check">
+                                <RotateCw size={11} className={remoteSyncing ? 'gb-spin' : undefined} />
+                              </span>
+                              <span className="gb-usage-scope-item-label">
+                                {locale === 'en' ? 'Sync SSH' : '同步 SSH'}
+                              </span>
+                            </span>
+                          </button>
+                        </>
+                      )}
+                      {hasSshEnvs && showAccountSection && <div className="gb-usage-scope-divider" />}
+                      {showAccountSection && (
+                        <>
+                          {hasSshEnvs && (
+                            <div className="gb-usage-scope-section">
+                              {t('usage.scope.section.account')}
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={accountId === 'all'}
+                            data-testid="win-usage-scope-acc-all"
+                            className={`gb-usage-scope-item${accountId === 'all' ? ' is-selected' : ''}`}
+                            onClick={() => {
+                              handleAccountSelectChange('all');
+                              setScopeMenuOpen(false);
+                            }}
+                          >
+                            <span className="gb-usage-scope-item-main">
+                              <span className="gb-usage-scope-item-check">
+                                {accountId === 'all' && <Check size={12} />}
+                              </span>
+                              <span className="gb-usage-scope-item-label">
+                                {t('usage.account.all')}
+                              </span>
+                            </span>
+                          </button>
+                          {formattedAccountItems.map((acc) => {
+                            const isSelected = accountId === acc.id;
+                            return (
+                              <button
+                                key={acc.id}
+                                type="button"
+                                role="menuitemradio"
+                                aria-checked={isSelected}
+                                data-testid={`win-usage-scope-acc-${acc.id}`}
+                                className={`gb-usage-scope-item${isSelected ? ' is-selected' : ''}`}
+                                onClick={() => {
+                                  handleAccountSelectChange(acc.id);
+                                  setScopeMenuOpen(false);
+                                }}
+                              >
+                                <span className="gb-usage-scope-item-main">
+                                  <span className="gb-usage-scope-item-check">
+                                    {isSelected && <Check size={12} />}
+                                  </span>
+                                  <span className="gb-usage-scope-item-label">{acc.label}</span>
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            <div className="gb-usage-time-cluster">
+              {!isPeriodSegmentFolded && (
+                <div
+                  ref={periodSegRef}
+                  className="gb-segmented gb-usage-period-seg"
+                  data-testid="win-usage-period-segment"
+                >
+                  {FIXED_PERIODS.map((p) => {
+                    const segLabel =
+                      p === '7d'
+                        ? t('usage.period.7d_short')
+                        : p === '30d'
+                        ? t('usage.period.30d_short')
+                        : t(`usage.period.${p}`);
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
+                        onClick={() => {
+                          setActiveQuotaCycle(null);
+                          restoreScopeBeforeQuotaCycleIfNeeded();
+                          setPeriod(p);
+                        }}
+                      >
+                        {segLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div ref={customPopoverRef} style={{ position: 'relative' }}>
+                <button
+                  ref={customTriggerRef}
+                  type="button"
+                  className={`gb-usage-pill-trigger${period === 'custom' ? ' is-active' : ''}`}
+                  data-testid="win-usage-custom-trigger"
+                  aria-label={t('usage.period.more_a11y')}
+                  aria-haspopup="dialog"
+                  aria-expanded={customPopoverOpen}
+                  onClick={() => setCustomPopoverOpen((prev) => !prev)}
+                >
+                  {period === 'custom' && activeQuotaCycle ? (
+                    <Timer size={12.5} className="gb-usage-pill-icon" />
+                  ) : (
+                    <Calendar size={12.5} className="gb-usage-pill-icon" />
+                  )}
+                  <span>{customButtonLabel}</span>
+                  <ChevronDown size={11.5} className="gb-usage-pill-chevron" />
+                </button>
+                {customPopoverOpen && (
+                  <UsageCustomRangePopover
+                    anchorRef={customPopoverRef}
+                    onClose={() => setCustomPopoverOpen(false)}
+                    startDate={customStartDate}
+                    endDate={customEndDate}
+                    cycleOptions={quotaCycleOptions}
+                    activeCycleId={period === 'custom' ? activeQuotaCycle?.id ?? null : null}
+                    activeCalendarPreset={period === 'custom' ? matchedCalendarPreset : null}
+                    commonPeriods={commonPopoverPeriods}
+                    activeCommonPeriod={period === 'custom' ? null : period}
+                    locale={locale}
+                    t={t}
+                    onSelectCommonPeriod={(nextP) => {
+                      setCustomPopoverOpen(false);
+                      setActiveQuotaCycle(null);
+                      restoreScopeBeforeQuotaCycleIfNeeded();
+                      setPeriod(nextP);
+                    }}
+                    onSelectCycle={handleSelectQuotaCycle}
+                    onSelectPreset={applyCustomDatePreset}
+                    onApplyDates={handleApplyCustomDates}
+                  />
+                )}
+              </div>
             </div>
+          </div>
+
+          <div ref={headerActionsRef} className="gb-usage-header-actions">
             <button
               type="button"
               className="gb-btn gb-btn-sm"
+              data-testid="win-usage-refresh-btn"
               disabled={!reachable || loading || isCustomInvalid}
-              onClick={() => {
-                if (isCustomInvalid) return;
-                const seq = ++fetchSeqRef.current;
-                if (!isScoped) {
-                  void fetchUsage(period, true);
-                } else {
-                  const targetKey = currentQueryKey;
-                  void fetchUsage(
-                    period,
-                    true,
-                    environmentId,
-                    accountId,
-                    period === 'custom' ? customStartDate : undefined,
-                    period === 'custom' ? customEndDate : undefined,
-                  ).then((res) => {
-                    if (fetchSeqRef.current === seq && res) {
-                      setScopedReport(res);
-                      setScopedQueryKey(targetKey);
-                    }
-                  });
-                }
-              }}
+              onClick={handleRefreshUsage}
             >
               <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
               <span>{t('common.refresh')}</span>
             </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!canExport}
-              onClick={handleExport}
-            >
-              <Download size={12} />
-              <span>{t('usage.export_btn')}</span>
-            </button>
-          </div>
-        </div>
-
-        {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0 || hasThinkingEffortVariants) && (
-          <div className="gb-usage-context-bar">
-            {(normalizedSshHosts.length > 0 || availableAccountOptions.length > 0) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                {normalizedSshHosts.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      <Server size={12} />
-                      <span>{t('usage.env.label')}</span>
-                    </span>
-                    <div className="gb-segmented" role="tablist" aria-label={t('usage.env.a11y')}>
-                      <button
-                        type="button"
-                        className={`gb-segmented-btn ${environmentId === 'all' ? 'active' : ''}`}
-                        onClick={() => setEnvironmentId('all')}
-                      >
-                        {t('usage.env.all_chip')}
-                      </button>
-                      <button
-                        type="button"
-                        className={`gb-segmented-btn ${environmentId === 'local' ? 'active' : ''}`}
-                        onClick={() => setEnvironmentId('local')}
-                      >
-                        {t('usage.env.local_label')}
-                      </button>
-                      {normalizedSshHosts.slice(0, 4).map((host) => (
-                        <button
-                          key={host.id}
-                          type="button"
-                          title={host.hostLabel}
-                          className={`gb-segmented-btn ${environmentId === host.id ? 'active' : ''}`}
-                          style={{ maxWidth: 150, minWidth: 0 }}
-                          onClick={() => setEnvironmentId(host.id)}
-                        >
-                          <span className="gb-ellipsis-text">
-                            {host.state === 'offline_recent' || host.state === 'historical_only'
-                              ? t('usage.env.offline_suffix', { label: t('usage.env.ssh_label', { host: host.hostLabel }) })
-                              : t('usage.env.ssh_label', { host: host.hostLabel })}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                    {normalizedSshHosts.length > 4 && (
-                      <select
-                        className="gb-select"
-                        style={{ height: 26, fontSize: 11.5 }}
-                        aria-label={t('usage.env.more_hosts_a11y', { count: normalizedSshHosts.length - 4 })}
-                        value={normalizedSshHosts.slice(4).some((h) => h.id === environmentId) ? environmentId : ''}
-                        onChange={(e) => {
-                          if (e.target.value) setEnvironmentId(e.target.value);
-                        }}
-                      >
-                        <option value="">
-                          {normalizedSshHosts.length - 4 === 1
-                            ? t('usage.env.more_hosts_one')
-                            : t('usage.env.more_hosts_many', { count: normalizedSshHosts.length - 4 })}
-                        </option>
-                        {normalizedSshHosts.slice(4).map((host) => (
-                          <option key={host.id} value={host.id}>
-                            {t('usage.env.ssh_label', { host: host.hostLabel })}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                )}
-                {availableAccountOptions.length > 0 && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                      <Users size={12} />
-                    </span>
-                    <select
-                      className="gb-select"
-                      style={{ height: 26, fontSize: 11.5, maxWidth: 200 }}
-                      aria-label={t('usage.account.a11y')}
-                      value={accountId}
-                      onChange={(e) => setAccountId(e.target.value)}
-                    >
-                      <option value="all">{t('usage.account.all')}</option>
-                      {availableAccountOptions.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.id === 'unattributed'
-                            ? t('usage.account.unattributed')
-                            : formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-              </div>
-            )}
-            {(normalizedSshHosts.length > 0 || hasThinkingEffortVariants) && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto', flexWrap: 'wrap' }}>
-                {normalizedSshHosts.length > 0 && (
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                data-testid="win-usage-export-btn"
+                disabled={!canExport}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+              >
+                <Download size={12} />
+                <span>{t('usage.export_btn')}</span>
+              </button>
+              {exportMenuOpen && canExport && (
+                <div
+                  role="menu"
+                  className="gb-dropdown"
+                  data-testid="win-usage-export-menu"
+                  style={{ minWidth: 152 }}
+                >
                   <button
                     type="button"
-                    className="gb-btn gb-btn-ghost gb-btn-sm"
-                    disabled={!reachable || remoteSyncing}
-                    onClick={() => void refreshRemoteEnvironments(environmentId)}
+                    role="menuitem"
+                    className="gb-dropdown-item"
+                    onClick={() => void handleExport('json')}
                   >
-                    <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
-                    <span>{locale === 'en' ? 'Sync SSH' : '同步 SSH'}</span>
+                    {t('usage.export.json')}
                   </button>
-                )}
-                {hasThinkingEffortVariants && (
-                  <div
-                    className="gb-segmented"
-                    role="tablist"
-                    aria-label={t('usage.model_view.a11y')}
-                    title={t('usage.model_view.tooltip')}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-dropdown-item"
+                    onClick={() => void handleExport('csv')}
                   >
-                    <button
-                      type="button"
-                      className={`gb-segmented-btn ${!effortSplit ? 'active' : ''}`}
-                      style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
-                      onClick={() => setEffortSplit(false)}
-                    >
-                      {t('usage.model_view.folded')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`gb-segmented-btn ${effortSplit ? 'active' : ''}`}
-                      style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
-                      onClick={() => setEffortSplit(true)}
-                    >
-                      {t('usage.model_view.by_effort')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+                    {t('usage.export.csv')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
-        )}
-      </div>
-
-      {period === 'custom' && (
-        <div
-          className="gb-subcard"
-          style={{
-            padding: '7px 12px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 7,
-            flexWrap: 'wrap',
-          }}
-        >
-          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {t('usage.custom.start_date')}
-          </span>
-          <DatePicker
-            value={customStartDate}
-            onChange={setCustomStartDate}
-            role="rangeStart"
-            rangeStart={customStartDate}
-            rangeEnd={customEndDate}
-            invalid={isCustomInvalid}
-            locale={locale}
-            t={t}
-            ariaLabel={t('usage.custom.start_date')}
-            open={openDatePicker === 'start'}
-            onOpenChange={(next) => setOpenDatePicker(next ? 'start' : null)}
-            testId="win-usage-start-picker"
-          />
-          <ArrowRight
-            size={12}
-            strokeWidth={2}
-            style={{ color: 'var(--text-secondary)', opacity: 0.65, margin: '0 3px', flexShrink: 0 }}
-            aria-hidden="true"
-          />
-          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {t('usage.custom.end_date')}
-          </span>
-          <DatePicker
-            value={customEndDate}
-            onChange={setCustomEndDate}
-            role="rangeEnd"
-            rangeStart={customStartDate}
-            rangeEnd={customEndDate}
-            invalid={isCustomInvalid}
-            locale={locale}
-            t={t}
-            ariaLabel={t('usage.custom.end_date')}
-            open={openDatePicker === 'end'}
-            onOpenChange={(next) => setOpenDatePicker(next ? 'end' : null)}
-            testId="win-usage-end-picker"
-          />
-          {!isCustomInvalid && customRangeDays !== null && (
-            <span className="gb-pill gb-pill-blue tabular" style={{ marginLeft: 3 }}>
-              {customRangeDays === 1
-                ? t('usage.custom.single_day')
-                : t('usage.custom.days_count', { days: customRangeDays })}
-            </span>
-          )}
-          {isCustomInvalid && (
-            <span style={{ fontSize: 11.5, color: 'var(--warning)', fontWeight: 500, marginLeft: 3 }}>
-              {isCustomTooLarge
-                ? t('usage.custom.range_too_large', { max: MAX_CUSTOM_DATE_RANGE_DAYS })
-                : t('usage.custom.invalid_range')}
-            </span>
-          )}
         </div>
-      )}
+      </div>
 
       {selectedSshHost && (selectedSshHost.state === 'offline_recent' || selectedSshHost.state === 'historical_only') && (
         <div className="gb-subcard" style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -802,79 +1664,75 @@ export function UsagePage() {
         </div>
       )}
 
-      {/* VC-P1-23: Environment Share Breakdown Strip (Local vs SSH) */}
-      {environmentId === 'all' && !isUnavailable && envHasSshData && (
+      {readError && (
         <div
-          className="gb-subcard"
+          data-testid="win-usage-read-error-banner"
           style={{
-            padding: '8px 13px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 10,
-            flexWrap: 'wrap',
+            padding: '8px 12px',
+            borderRadius: 10,
             fontSize: 11.5,
+            fontWeight: 500,
+            color: 'var(--warning)',
+            background: 'color-mix(in srgb, var(--warning) 10%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--warning) 28%, transparent)',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 180 }}>
-            <span className="tabular" style={{ color: 'var(--text-secondary)', fontWeight: 500, whiteSpace: 'nowrap' }}>
-              {t('usage.env.share_note', {
-                localPct: Math.round(envLocalSharePct),
-                sshPct: Math.round(envSshSharePct),
-              })}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+            <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+            <span>
+              {!report
+                ? t('menu_panel.usage.read_failed', { error: maskText(readError) })
+                : lastSuccessAt
+                ? t('usage.error.read_keep_cached_time', {
+                    period: t(`usage.period.${period}`),
+                    time: `${String(lastSuccessAt.getHours()).padStart(2, '0')}:${String(
+                      lastSuccessAt.getMinutes(),
+                    ).padStart(2, '0')}`,
+                    error: maskText(readError),
+                  })
+                : t('usage.error.read_keep_cached', {
+                    period: t(`usage.period.${period}`),
+                    error: maskText(readError),
+                  })}
             </span>
-            <div
-              style={{
-                flex: 1,
-                maxWidth: 220,
-                height: 6,
-                borderRadius: 999,
-                background: 'var(--track)',
-                overflow: 'hidden',
-                display: 'flex',
-              }}
-            >
-              {envLocalSharePct > 0 && (
-                <div
-                  className="gb-quota-fill"
-                  style={{
-                    width: `${Math.max(0, Math.min(100, envLocalSharePct))}%`,
-                    height: '100%',
-                    background: 'var(--blue-bright)',
-                  }}
-                />
-              )}
-              {envSshSharePct > 0 && (
-                <div
-                  className="gb-quota-fill"
-                  style={{
-                    width: `${Math.max(0, Math.min(100, envSshSharePct))}%`,
-                    height: '100%',
-                    background: 'var(--success)',
-                  }}
-                />
-              )}
-            </div>
           </div>
-          {envOfflineHosts.length > 0 && (
-            <span
-              className="gb-pill gb-pill-neutral gb-pill-truncate"
-              title={t('usage.env.offline_tooltip', { hosts: envOfflineHosts.join(', ') })}
-            >
-              {t('usage.env.offline_badge', { count: envOfflineHosts.length })}
-            </span>
-          )}
+          <button
+            type="button"
+            className="gb-btn gb-btn-sm"
+            data-testid="win-usage-read-error-retry-btn"
+            disabled={!reachable || loading || isCustomInvalid}
+            onClick={handleRefreshUsage}
+          >
+            {t('usage.error.retry')}
+          </button>
         </div>
       )}
 
       {/* Full-width Token Usage & Trend Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 12 }}>
-          <div>
-            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-              {t('usage.section.token_usage')}
+          <div style={{ minWidth: 0 }}>
+            <div className="gb-usage-token-title-row">
+              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', lineHeight: 1.2 }}>
+                {t('usage.section.token_usage')}
+              </span>
+              <button
+                type="button"
+                data-testid="win-usage-quota-est-btn"
+                className="gb-usage-inline-pill gb-focusable"
+                title={t('usage.quota_est.entry_tooltip')}
+                onClick={() => setQuotaEstOpen(true)}
+              >
+                <Gauge size={11} className="gb-usage-inline-pill-icon" aria-hidden="true" />
+                <span>{t('usage.quota_est.entry_btn')}</span>
+                <ChevronRight size={11} className="gb-usage-inline-pill-chevron" aria-hidden="true" />
+              </button>
             </div>
-            <div className="tabular" style={{ fontSize: 30, fontWeight: 700, lineHeight: 1.15, marginTop: 2 }}>
+            <div className="tabular" style={{ fontSize: 30, fontWeight: 700, lineHeight: 1.15, marginTop: 3 }}>
               {isUnavailable ? '—' : formatCompactTokens(totalTokens, locale, true)}
             </div>
             <div className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
@@ -891,8 +1749,33 @@ export function UsagePage() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6 }}>
-            <div style={{ fontSize: 13.5, fontWeight: 600 }}>{t(`usage.trend_title.${period}`)}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4, flexShrink: 0, maxWidth: '58%' }}>
+            <button
+              type="button"
+              data-testid="win-usage-trend-heading"
+              className="gb-focusable"
+              onClick={() => {
+                if (period === 'custom') setCustomPopoverOpen(true);
+              }}
+              style={{
+                border: 'none',
+                borderRadius: 4,
+                background: 'transparent',
+                padding: 0,
+                color: 'var(--text)',
+                fontSize: 13.5,
+                fontWeight: 600,
+                cursor: period === 'custom' ? 'pointer' : 'default',
+                textAlign: 'right',
+              }}
+            >
+              {trendHeadingText}
+            </button>
+            {trendRangeSubtext && (
+              <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', textAlign: 'right' }}>
+                {trendRangeSubtext}
+              </div>
+            )}
             <div className="gb-segmented">
               <button
                 type="button"
@@ -915,7 +1798,7 @@ export function UsagePage() {
         </div>
 
         {hoveredPt && (
-          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--blue)', fontWeight: 500 }}>
+          <div className="tabular" style={{ fontSize: 11.5, color: 'var(--blue-text)', fontWeight: 500 }}>
             {hoveredPt.tooltipLabel} ·{' '}
             {chartMetric === 'requests'
               ? `${formatInteger(hoveredPt.value, locale)} ${t('menu_panel.dim.requests')}`
@@ -942,6 +1825,15 @@ export function UsagePage() {
               {!isUnavailable && isPartialCost && (
                 <span className="gb-pill gb-pill-warning" style={{ height: 18, fontSize: 10 }}>
                   {t('usage.cost.partial_badge')}
+                </span>
+              )}
+              {!isUnavailable && hasThinkingEffortVariants && (
+                <span
+                  data-testid="win-usage-cost-effort-badge"
+                  className="gb-pill gb-pill-neutral"
+                  style={{ height: 18, fontSize: 10 }}
+                >
+                  {t(showEffortSplit ? 'usage.cost.by_effort_badge' : 'usage.model_view.folded')}
                 </span>
               )}
               <button
@@ -973,8 +1865,8 @@ export function UsagePage() {
                 centerCaption={t('component.donut.equivalent_bill')}
               />
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {donutSlices.map((s) => {
-                  const pct = effectiveTotalUsd > 0 ? Math.round((s.usd / effectiveTotalUsd) * 100) : 0;
+                {donutSlices.map((s, sliceIdx) => {
+                  const pct = donutPercentages[sliceIdx] ?? 0;
                   const pctStr = s.usd > 0 && pct === 0 ? '<1%' : `${pct}%`;
                   return (
                     <div key={s.label} style={{ display: 'flex', alignItems: 'flex-start', gap: 7, minWidth: 0 }}>
@@ -1044,15 +1936,17 @@ export function UsagePage() {
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.requests_cache')}</span>
             <button
               type="button"
-              className="gb-btn gb-btn-sm"
+              data-testid="win-usage-request-details-btn"
+              className="gb-usage-inline-pill gb-focusable"
               disabled={isCustomInvalid || !reachable}
               onClick={() => {
                 if (isCustomInvalid) return;
                 setLogOpen(true);
               }}
             >
-              <FileText size={12} />
+              <FileText size={11} className="gb-usage-inline-pill-icon" aria-hidden="true" />
               <span>{t('usage.request_details_btn')}</span>
+              <ChevronRight size={11} className="gb-usage-inline-pill-chevron" aria-hidden="true" />
             </button>
           </div>
 
@@ -1158,18 +2052,53 @@ export function UsagePage() {
       </div>
 
       {/* Model Breakdown List */}
-      <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+      <div
+        className="gb-card"
+        data-testid="win-usage-model-breakdown-card"
+        style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}
+      >
+        <div
+          data-testid="win-usage-breakdown-header"
+          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}
+        >
           <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t('usage.section.model_breakdown')}</span>
-          <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            {modelRows.length > 0
-              ? showEffortSplit
-                ? modelRows.length === 1
-                  ? t('usage.models.entry_single')
-                  : t('usage.models.entries_count', { count: modelRows.length })
-                : t('usage.models.count', { count: modelRows.length })
-              : ''}
-          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+            <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+              {modelRows.length > 0
+                ? showEffortSplit
+                  ? modelRows.length === 1
+                    ? t('usage.models.entry_single')
+                    : t('usage.models.entries_count', { count: modelRows.length })
+                  : t('usage.models.count', { count: modelRows.length })
+                : ''}
+            </span>
+            {hasThinkingEffortVariants && (
+              <div
+                className="gb-segmented"
+                data-testid="win-usage-effort-segment"
+                role="tablist"
+                aria-label={t('usage.model_view.a11y')}
+                title={t('usage.model_view.tooltip')}
+              >
+                <button
+                  type="button"
+                  className={`gb-segmented-btn ${!effortSplit ? 'active' : ''}`}
+                  style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
+                  onClick={() => setEffortSplit(false)}
+                >
+                  {t('usage.model_view.folded')}
+                </button>
+                <button
+                  type="button"
+                  className={`gb-segmented-btn ${effortSplit ? 'active' : ''}`}
+                  style={{ height: 21, padding: '0 9px', fontSize: 11.5 }}
+                  onClick={() => setEffortSplit(true)}
+                >
+                  {t('usage.model_view.by_effort')}
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
         {modelRows.length === 0 ? (
@@ -1286,12 +2215,7 @@ export function UsagePage() {
             color: 'var(--warning)',
           }}
         >
-          {readError
-            ? t('usage.error.read_keep_cached', {
-                period: t(`usage.period.${period}`),
-                error: maskText(readError),
-              })
-            : isUnavailable
+          {isUnavailable
             ? t('usage.unavailable.banner')
             : [
                 summary.availability === 'cached' ? t('usage.status.cached_record') : '',
@@ -1315,12 +2239,47 @@ export function UsagePage() {
         initialPeriod={period}
         initialCustomStartDate={period === 'custom' ? customStartDate : undefined}
         initialCustomEndDate={period === 'custom' ? customEndDate : undefined}
+        initialCustomStartSec={hasExactCycle ? activeQuotaCycle!.startSec! : undefined}
+        initialCustomEndExclusiveSec={hasExactCycle ? activeQuotaCycle!.endExclusiveSec! : undefined}
+        initialCustomRangeLabel={
+          hasExactCycle && activeQuotaCycle
+            ? `${activeQuotaCycle.buttonShortTitle} · ${activeQuotaCycle.rangeSummaryText}`
+            : undefined
+        }
         initialEnvironmentId={environmentId}
         initialAccountId={accountId}
         availableAccounts={availableAccountOptions}
         onClose={() => setLogOpen(false)}
       />
       <PricingSyncModal open={pricingOpen} onClose={() => setPricingOpen(false)} />
+      <QuotaEquivalenceModal
+        open={quotaEstOpen}
+        onClose={() => setQuotaEstOpen(false)}
+        options={quotaContext.poolEstimateOptions}
+        accountName={quotaContext.accountName}
+        accountEmail={quotaContext.accountEmail}
+        subscriptionTier={quotaContext.subscriptionTier}
+        targetAccountId={quotaContext.targetAccountId}
+        savedAccountCount={accounts.length}
+        refreshingQuota={
+          quotaRefreshing ||
+          Boolean(quotaContext.targetAccountId && refreshingAccountIds.has(quotaContext.targetAccountId))
+        }
+        onRefreshQuota={async () => {
+          const sourceEnvId = quotaContext.sourceEnvironmentId;
+          if (sourceEnvId && sourceEnvId !== 'all' && sourceEnvId !== 'local') {
+            await refreshRemoteEnvironments(sourceEnvId, { rethrow: true });
+            return;
+          }
+          const targetId = quotaContext.targetAccountId;
+          if (targetId && accounts.some((a) => a.id === targetId)) {
+            await refreshSingleAccountQuota(targetId, { rethrow: true });
+          } else {
+            await refreshAllQuotas({ rethrow: true });
+          }
+        }}
+        onInspectCycle={handleSelectQuotaCycle}
+      />
     </div>
   );
 }

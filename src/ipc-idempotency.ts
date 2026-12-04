@@ -4,9 +4,16 @@ export interface IdempotencyStoreOptions {
   maxEntries?: number;
 }
 
+export type IdempotencyReserveState = 'owner' | 'waiting' | 'conflict' | 'full';
+
+export type IdempotencyReservation =
+  | { state: 'owner'; token: symbol }
+  | { state: 'waiting' | 'conflict' | 'full' };
+
 interface IdempotencyEntry {
   at: number;
   fingerprint: string;
+  token: symbol;
   result?: any;
   waiters: ((result: any) => void)[];
   timer?: ReturnType<typeof setTimeout>;
@@ -29,7 +36,16 @@ export class IdempotencyStore {
     fingerprint: string,
     reply: (result: any) => void,
     timeoutResult: unknown = { ok: false, error: 'Request timed out' },
-  ) {
+  ): IdempotencyReserveState {
+    return this.reserveWithToken(key, fingerprint, reply, timeoutResult).state;
+  }
+
+  reserveWithToken(
+    key: string,
+    fingerprint: string,
+    reply: (result: any) => void,
+    timeoutResult: unknown = { ok: false, error: 'Request timed out' },
+  ): IdempotencyReservation {
     const now = Date.now();
     for (const [k, v] of this.map) {
       if ((v.result !== undefined && now - v.at > this.resultTtlMs) || (v.result === undefined && now - v.at > this.inFlightTimeoutMs)) {
@@ -45,10 +61,10 @@ export class IdempotencyStore {
     }
     const hit = this.map.get(key);
     if (hit) {
-      if (hit.fingerprint !== fingerprint) return 'conflict';
+      if (hit.fingerprint !== fingerprint) return { state: 'conflict' };
       if (hit.result !== undefined) reply(hit.result);
       else hit.waiters.push(reply);
-      return 'waiting';
+      return { state: 'waiting' };
     }
     if (this.map.size >= this.maxEntries) {
       for (const [k, v] of this.map) {
@@ -61,9 +77,10 @@ export class IdempotencyStore {
           if (this.map.size < this.maxEntries) break;
         }
       }
-      if (this.map.size >= this.maxEntries) return 'full';
+      if (this.map.size >= this.maxEntries) return { state: 'full' };
     }
-    const entry: IdempotencyEntry = { at: now, fingerprint, waiters: [] };
+    const token = Symbol(`idempotency:${key}`);
+    const entry: IdempotencyEntry = { at: now, fingerprint, token, waiters: [] };
     entry.timer = setTimeout(() => {
       const current = this.map.get(key);
       if (current !== entry || current.result !== undefined) return;
@@ -73,12 +90,13 @@ export class IdempotencyStore {
     }, this.inFlightTimeoutMs);
     entry.timer.unref?.();
     this.map.set(key, entry);
-    return 'owner';
+    return { state: 'owner', token };
   }
 
-  complete(key: string, result: any) {
+  complete(key: string, result: any, ownerToken?: symbol): boolean {
     const hit = this.map.get(key);
-    if (!hit) return;
+    if (!hit) return false;
+    if (ownerToken !== undefined && hit.token !== ownerToken) return false;
     if (hit.timer) {
       clearTimeout(hit.timer);
       hit.timer = undefined;
@@ -86,17 +104,20 @@ export class IdempotencyStore {
     hit.result = result;
     hit.at = Date.now();
     for (const reply of hit.waiters.splice(0)) reply(result);
+    return true;
   }
 
-  fail(key: string, result: any) {
+  fail(key: string, result: any, ownerToken?: symbol): boolean {
     const hit = this.map.get(key);
-    if (!hit) return;
+    if (!hit) return false;
+    if (ownerToken !== undefined && hit.token !== ownerToken) return false;
     if (hit.timer) {
       clearTimeout(hit.timer);
       hit.timer = undefined;
     }
     this.map.delete(key);
     for (const reply of hit.waiters.splice(0)) reply(result);
+    return true;
   }
 }
 export function canonicalPayload(value: any, topLevel = true): any {

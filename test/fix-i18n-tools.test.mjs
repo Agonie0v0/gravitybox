@@ -171,7 +171,7 @@ test('IT-03 & CE-01: auto-update-pricing 预入库封顶宿主上下文上限（
   assert.equal(catalog.capacities['gpt-6-mini'], 128_000);
   assert.equal(catalog.capacities['claude-small-64k'], 64_000);
 
-  // CE-01 守卫：即使 Google API 上报 observed maxTokens=1_048_576，内置模型仍保持 200K 基准
+  // CE-01 守卫：即使 Google API 上报 observed maxTokens=1_048_576，内置模型仍保持官方宿主基准（Neon 512K / Hydrogen 200K），不得被 API 1M 击穿
   clearObservedIdeModelsForTest();
   resetAndRegisterRemoteModelMetadata({});
   registerObservedIdeModels([
@@ -180,9 +180,16 @@ test('IT-03 & CE-01: auto-update-pricing 预入库封顶宿主上下文上限（
       displayName: 'Gemini 4 Neon',
       maxTokens: 1_048_576,
     },
+    {
+      modelId: 'gemini-4-hydrogen',
+      displayName: 'Gemini 4 Hydrogen',
+      maxTokens: 1_048_576,
+    },
   ]);
-  const resolved = resolveModelCapacity('gemini-4-neon');
-  assert.equal(resolved.capacityTokens, 200_000, 'CE-01: 内置模型必须坚持 200K 上下文基准，不得被 API 1M 击穿');
+  const resolvedNeon = resolveModelCapacity('gemini-4-neon');
+  assert.equal(resolvedNeon.capacityTokens, 512_000, 'CE-01: Gemini 4 Neon 必须坚持官方 512K 宿主基准，不得被 API 1M 击穿');
+  const resolvedHydrogen = resolveModelCapacity('gemini-4-hydrogen');
+  assert.equal(resolvedHydrogen.capacityTokens, 200_000, 'CE-01: 其余内置模型必须坚持 200K 上下文基准，不得被 API 1M 击穿');
 });
 
 test('IT-04: release-control 双向拦截缺失 .sha256 的 Windows 发行包', async (t) => {
@@ -262,7 +269,12 @@ test('IT-04: release-control 双向拦截缺失 .sha256 的 Windows 发行包', 
     verifyAcceptedFiles(dir, context, dmgSidecar.hash),
     new RegExp(`缺少 ${winZip.replaceAll('.', '\\.')}\\.sha256`)
   );
-  await writeSha256Sidecar(join(dir, winZip));
+  const { hash: windowsHash } = await writeSha256Sidecar(join(dir, winZip));
+  await assert.rejects(verifyAcceptedFiles(dir, context, dmgSidecar.hash), /缺少 Windows 构建来源清单/);
+  await writeFile(join(dir, 'release-manifest-win.json'), JSON.stringify({
+    schema: 1, version, commit: context.commit, windowsDigest: 'f'.repeat(64),
+    assets: { zip: { name: winZip, sha256: windowsHash } },
+  }));
   assert.equal(await verifyAcceptedFiles(dir, context, dmgSidecar.hash), dmgSidecar.hash);
 
   await writeFile(join(dir, winExe), 'windows installer without sidecar');
@@ -614,7 +626,9 @@ test('IT-11: assets/model-catalog.json 元数据完整（白名单 raw 变体原
       assert.notEqual(catalog.names[key], key, `非白名单模型 names[${key}] 不得退化为原始 ID`);
     }
     const cap = catalog.capacities[key];
-    const ceiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key) ? 128_000 : 200_000;
+    const ceiling = /^(?:gpt-|o(?:[1-9]|[1-9]\d+)(?:$|[-_]))/i.test(key)
+      ? 128_000
+      : (key === 'gemini-4-neon' ? 512_000 : 200_000);
     assert.ok(Number.isSafeInteger(cap) && cap >= 4_096 && cap <= ceiling, `capacities[${key}]=${cap} 超出宿主基准`);
   }
 

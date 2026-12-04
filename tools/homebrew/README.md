@@ -31,17 +31,14 @@
 
 ---
 
-## 二、启用发版自动同步（可选）
+## 二、配置工作流同步
 
 1. 在 GitHub 创建一个 **Fine-grained Personal Access Token**：
    - **Repository access**：仅选择 `Enzoo404/homebrew-tap`（最小权限原则）。
    - **Permissions**：`Contents` → `Read and write`（其余全部保持 `No access`）。
 2. 在主仓 `Enzoo404/gravitybox` 的 **Settings → Secrets and variables → Actions** 中新增 Secret：`HOMEBREW_TAP_TOKEN`。
-3. 将草案复制到工作流目录并提交合入 `main`：
-   ```bash
-   cp tools/homebrew/sync-homebrew-tap.yml.example .github/workflows/sync-homebrew-tap.yml
-   ```
-4. 此后每次通过 `Publish Accepted Release` 公开正式 Release 时，GitHub Actions 会自动下载 `release-manifest.json` 与 `GravityBox-<ver>-arm64.dmg.sha256` 做双重 SHA-256 校验，并自动更新 `Enzoo404/homebrew-tap/Casks/gravitybox.rb`。也可通过 `workflow_dispatch` 手动指定 `tag` 补同步。
+3. 确认主仓 `.github/workflows/sync-homebrew-tap.yml` 已在默认分支启用。
+4. 使用 `Publish Accepted Release` 公开后，从主仓 Actions 手动运行 **Sync Homebrew Tap**，传入已公开正式版的 `tag`。公开流程使用仓库的 `GITHUB_TOKEN`，该事件不会触发下游工作流。由其他授权身份公开正式版时，`release: published` 可以自动触发。同步会对照 `release-manifest.json` 和 DMG 的 SHA-256 文件，再更新 Tap 的 Cask。
 
 ---
 

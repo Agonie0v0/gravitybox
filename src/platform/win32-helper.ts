@@ -80,6 +80,11 @@ export interface Win32GracefulCloseOptions extends Win32HelperOptions {
    * Default `false`: strictly graceful WM_CLOSE only, zero TerminateProcess.
    */
   confirmBackgroundExit?: boolean;
+  /**
+   * Explicit user-confirmed opt-in to also include detached background daemons
+   * (`language_server` / `sidecar`) when `confirmBackgroundExit` is `true`.
+   */
+  includeDetachedDaemons?: boolean;
   graceMs?: number;
 }
 
@@ -677,9 +682,13 @@ export async function appGracefulClose(
 ): Promise<Win32GracefulCloseResult> {
   const closeTimeoutMs = Math.max(200, Math.floor(options?.closeTimeoutMs ?? 8_000));
   const confirmBackgroundExit = options?.confirmBackgroundExit === true;
+  const includeDetachedDaemons = confirmBackgroundExit && options?.includeDetachedDaemons === true;
   const args = ['app-graceful-close', '--prefix', prefix, '--timeout-ms', String(closeTimeoutMs)];
   if (confirmBackgroundExit) {
     args.push('--confirm-background-exit');
+    if (includeDetachedDaemons) {
+      args.push('--include-detached-daemons');
+    }
   }
   const graceMs =
     typeof options?.graceMs === 'number' && Number.isFinite(options.graceMs)

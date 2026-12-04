@@ -287,12 +287,27 @@ export function mapCortexStepTypeToNumeric(rawType: unknown): number {
  */
 export function isStrictSubagentSummary(
   cascadeId: string,
-  summary: Pick<RemoteTrajectorySummary, 'parentConversationId' | 'rootConversationId' | 'trajectoryType'> | null | undefined
+  summary: Pick<
+    RemoteTrajectorySummary,
+    'parentConversationId' | 'rootConversationId' | 'trajectoryType' | 'trajectoryId' | 'forkStepIndex' | 'forkParentCascadeId' | 'parentReferences'
+  > | null | undefined
 ): boolean {
   if (!summary) return false;
   if (summary.trajectoryType !== undefined && summary.trajectoryType !== null) {
     if (summary.trajectoryType === 22 || String(summary.trajectoryType).trim() === '22') return false;
     if (String(summary.trajectoryType).toUpperCase().includes('SIDE_QUESTION')) return false;
+  }
+  if (summary.forkStepIndex !== undefined && summary.forkStepIndex !== null) {
+    return false;
+  }
+  const cascadeLower = cascadeId.trim().toLowerCase();
+  const trajLower = summary.trajectoryId?.trim().toLowerCase() ?? '';
+  const forkParentLower = summary.forkParentCascadeId?.trim().toLowerCase() ?? '';
+  if (forkParentLower && forkParentLower !== cascadeLower && (!trajLower || forkParentLower !== trajLower)) {
+    return false;
+  }
+  if (Array.isArray(summary.parentReferences) && summary.parentReferences.some(ref => ref && ref.forkStepIndex !== undefined && ref.forkStepIndex !== null)) {
+    return false;
   }
   if (summary.parentConversationId) return true;
   return Boolean(summary.rootConversationId && summary.rootConversationId !== cascadeId);

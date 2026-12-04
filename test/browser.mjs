@@ -86,8 +86,9 @@ async function openIsolatedPage(path = '/', viewport = {}) {
   return { target, cdp };
 }
 async function collectUntranslatedFull(cdp, executionContextId) {
-  await until(async () => (await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.state?.()?.pending ?? 0', executionContextId).catch(() => 0)) === 0, 8000, 'engine pending === 0');
-  return cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.collectUntranslated({ fullScan: true })', executionContextId);
+  const evalExpr = (expr) => executionContextId !== undefined ? cdp.evaluate(expr, executionContextId) : cdp.evaluate(expr);
+  await until(async () => (await evalExpr('globalThis.__GRAVITYBOX_ENGINE_V1__?.state?.()?.pending ?? 0').catch(() => 0)) === 0, 8000, 'engine pending === 0');
+  return evalExpr('globalThis.__GRAVITYBOX_ENGINE_V1__.collectUntranslated({ fullScan: true })');
 }
 // Keep browser-control transports scoped to one command, independent of page reloads and idle time.
 async function browserCommand(method, params) {
@@ -98,6 +99,13 @@ async function browserCommand(method, params) {
 try {
   await mkdir(profile);
   const chromeBin = process.env.CHROME_BIN || process.env.CHROME_PATH || process.env.PUPPETEER_EXECUTABLE_PATH || (existsSync(TEST_CHROME_PATH) ? TEST_CHROME_PATH : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  if (!existsSync(chromeBin)) {
+    throw new Error(
+      `未找到可用的测试浏览器：${chromeBin}\n` +
+      '请先运行 `node tools/setup-test-browser.mjs` 下载固定版本无头测试浏览器，' +
+      '或安装 Google Chrome（/Applications/Google Chrome.app），也可通过 CHROME_BIN 指定兼容浏览器路径。'
+    );
+  }
   // These fixtures exercise DOM behavior with software rendering, not GPU behavior.
   chrome = spawn(chromeBin, ['--headless=new', '--disable-gpu', `--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', `${origin}/fixture`], { stdio: ['ignore', 'ignore', 'pipe'] });
   chrome.stderr.on('data', chunk => { chromeErrors = (chromeErrors + chunk.toString()).slice(-16000); });
@@ -469,6 +477,33 @@ try {
     assert.equal(unknownText.includes('配置 frobnicator'), false, '未收录 Configure 长句绝不可被 Configure {server} 劫持成半中半英: ' + unknownText);
     assert.equal(unknownText.startsWith('Configure frobnicator widgets across orbital clusters.'), true);
     await main.evaluate('document.querySelector("#inline-combo-probe").remove()');
+  });
+  await check('2.38.0 Cloud 权限、Gemini API 密钥内联组与运行环境密钥按钮完整汉化', async () => {
+    await main.evaluate(`document.body.insertAdjacentHTML('beforeend',
+      '<div id="v238-settings-probe" data-gravitybox-ui>' +
+        '<span id="cloud-perm-sub">Configure what the agent can do in local and cloud conversations. <a id="cloud-perm-link" href="https://example.com">Learn more</a>.</span>' +
+        '<div id="cloud-perm-desc">Controls permissions for cloud conversations.</div>' +
+        '<div id="gemini-key-sub"><span>Add <span><a id="gemini-key-link" href="https://aistudio.google.com/apikey">your Google AI Studio key</a></span> to use Gemini models at API pricing for chats on this computer.</span></div>' +
+        '<div id="env-desc">Configure global network secrets and environment variables for your cloud environments.</div>' +
+        '<button id="btn-add-secret">+ Add secret</button>' +
+        '<div id="empty-secret">No global network secrets saved yet.</div>' +
+        '<button id="btn-add-var">+ Add variable</button>' +
+        '<div id="empty-var">No global environment variables saved yet.</div>' +
+      '</div>'
+    )`);
+    await until(async () => await text(main, '#cloud-perm-sub') === '配置智能体在本地与云端对话中的操作权限。 了解更多。', 8000, 'cloud perm inline');
+    assert.equal(await main.evaluate('document.querySelector("#cloud-perm-link")?.textContent'), '了解更多');
+    assert.equal(await text(main, '#cloud-perm-desc'), '控制云端对话的权限。');
+    await until(async () => await text(main, '#gemini-key-sub') === '添加 您的 Google AI Studio 密钥，以按 API 计价在本机对话中使用 Gemini 模型。', 8000, 'gemini key inline');
+    assert.equal((await text(main, '#gemini-key-sub')).includes('to use Gemini models'), false);
+    assert.equal(await main.evaluate('document.querySelector("#gemini-key-link")?.textContent'), '您的 Google AI Studio 密钥');
+    assert.equal(await main.evaluate('document.querySelector("#gemini-key-link")?.getAttribute("href")'), 'https://aistudio.google.com/apikey');
+    await until(async () => await text(main, '#env-desc') === '为您的云端运行环境配置全局网络密钥和环境变量。', 8000, 'env desc');
+    assert.equal(await text(main, '#btn-add-secret'), '+ 添加密钥');
+    assert.equal(await text(main, '#empty-secret'), '尚未保存全局网络密钥。');
+    assert.equal(await text(main, '#btn-add-var'), '+ 添加变量');
+    assert.equal(await text(main, '#empty-var'), '尚未保存全局环境变量。');
+    await main.evaluate('document.querySelector("#v238-settings-probe").remove()');
   });
   await check('%s/ICU 占位符不支持时明确披露（能力清单与候选标记）', async () => {
     const tree = await main.send('Page.getFrameTree');const context = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
@@ -1509,7 +1544,7 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
     assert.equal(tier1.hidden, false);
     assert.equal(tier1.tier, 'low');
     assert.equal(tier1.bgImage, 'none');
-    assert.equal(tier1.bgColor, 'rgb(49, 134, 255)', '浅色模式下 1 次压缩徽章蓝色必须与会话统计小蓝点一致');
+    assert.equal(tier1.bgColor, 'rgb(29, 100, 216)', '浅色模式下 1 次压缩徽章应使用 WCAG AA 深品牌蓝 #1D64D8');
     assert.equal(tier1.fgColor, 'rgb(255, 255, 255)', '浅色模式下 1 次压缩徽章数字必须为纯白');
     assert.equal(tier2.tier, 'warn');
     assert.ok(tier2.bgImage.includes('linear-gradient'), '2 次压缩应使用实心琥珀渐变');
@@ -1536,7 +1571,7 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
           const bStyle = getComputedStyle(sr.querySelector('#hud-compaction-badge'));
           return { bgColor: bStyle.backgroundColor, fgColor: bStyle.color };
         })()`);
-        return cur.bgColor === 'rgb(88, 155, 255)' && cur.fgColor === 'rgb(255, 255, 255)';
+        return cur.bgColor === 'rgb(29, 100, 216)' && cur.fgColor === 'rgb(255, 255, 255)';
       }, 2000, 'dark tier 1 badge transition');
       await pushTier(2, 0.55);
       await until(async () => {
@@ -1640,6 +1675,86 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
     assert.equal(dualBrowserCheck.stagesTitle, '曾用模型上下文');
     assert.equal(dualBrowserCheck.stageCount, 1, 'Option A 底部列表仅保留非活跃模型');
     assert.match(dualBrowserCheck.stageTexts[0], /Carbon\s*规划.*90\.2% · 462K \/ 512K/);
+
+    // 6a. 单模型常规态（未启用 Orchestrator 且无多模型历史）：上下文卡片自动收窄至 296px，与对话统计/Token 卡片保持一致宽度且零溢出
+    await main.evaluate(`(() => {
+      const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+      const inst = mgr ? [...mgr.instances.values()][0] : null;
+      if (!inst) return;
+      mgr.dispatchMetrics({
+        conversationId: inst.getCurrentConvId(),
+        sessionRevision: inst.getSessionRevision(),
+        metricsSequence: Math.max(Date.now() + 9_500_000, (inst.lastMetricsSequence || 0) + 1),
+        updatedAt: Date.now(),
+        availability: 'ready',
+        isStreaming: false,
+        session: { turns: 2, steps: 8, compactionCount: 0, modelDurationSeconds: 6, toolDurationSeconds: 2, averageTtftSeconds: 1.0, outputTps: 72, outputTpsFormatted: '72 tok/s', currentTurnDurationSeconds: 4, currentTurnDurationCompactZh: '本轮 4s' },
+        tokens: { totalTokens: 115000, totalTokensCompact: '115K tok', cacheHitRate: 0.91, cacheHitRateFormatted: '91%' },
+        context: {
+          hasUsageData: true,
+          modelId: 'gemini-4-neon-high',
+          modelDisplayName: 'Gemini 4 Neon (High)',
+          modelShortLabel: 'Neon',
+          modelCompactLabel: 'N',
+          isMultiModel: false,
+          isOrchestrator: false,
+          usedTokens: 115000,
+          usedTokensCompact: '115K',
+          peakContextTokens: 115000,
+          capacityTokens: 512000,
+          capacityTokensCompact: '512K',
+          isFallbackCapacity: false,
+          usedRatio: 115000 / 512000,
+          usedRatioFormatted: '22.4%',
+          breakdown: { cachedContextTokens: 105000, cachedContextRatio: 20.5, uncachedContextTokens: 9320, uncachedContextRatio: 1.8, latestOutputTokens: 1350 },
+          modelStages: []
+        }
+      });
+      const sr = document.querySelector('#__gravitybox_hud_host__').shadowRoot;
+      const popCtx = sr.querySelector('#hud-popover-context');
+      if (popCtx.hasAttribute('hidden')) {
+        sr.querySelector('.capsule-context').click();
+      }
+    })()`, ctx.executionContextId);
+    await until(async () => await main.evaluate(`(() => {
+      const sr = document.querySelector('#__gravitybox_hud_host__')?.shadowRoot;
+      const pop = sr?.querySelector('#hud-popover-context');
+      if (!pop || pop.hasAttribute('hidden')) return false;
+      return Math.round(pop.getBoundingClientRect().width) === 296;
+    })()`), 8000, 'single-model context popover compacts to 296px');
+    const singleModelCtxLayout = await main.evaluate(`(() => {
+      const sr = document.querySelector('#__gravitybox_hud_host__').shadowRoot;
+      const popCtx = sr.querySelector('#hud-popover-context');
+      const popInner = popCtx.querySelector('.hud-popover-inner');
+      const prefixRect = sr.querySelector('#pop-ctx-prefix').getBoundingClientRect();
+      const capRect = sr.querySelector('#pop-ctx-capacity').getBoundingClientRect();
+      return {
+        popWidth: Math.round(popCtx.getBoundingClientRect().width),
+        popHeight: Math.round(popCtx.getBoundingClientRect().height),
+        layoutAttr: popCtx.getAttribute('data-layout-width'),
+        innerOverflowX: popInner.scrollWidth > popInner.clientWidth + 1,
+        headerSingleLine: Math.abs(prefixRect.top - capRect.top) < 6 && capRect.left >= prefixRect.right - 0.5,
+        stepCacheVisible: !sr.querySelector('#row-ctx-step-cache').hasAttribute('hidden'),
+        stepCacheVal: sr.querySelector('#val-ctx-step-cache').textContent.trim(),
+        compactionsVisible: !sr.querySelector('#row-ctx-compactions').hasAttribute('hidden'),
+        compactionsVal: sr.querySelector('#val-ctx-compactions').textContent.trim(),
+        summaryDividerPresent: Boolean(sr.querySelector('#divider-ctx-summary')),
+        modelRowVisible: !sr.querySelector('#row-ctx-model').hasAttribute('hidden'),
+        modelVal: sr.querySelector('#val-ctx-model').textContent.trim(),
+      };
+    })()`);
+    assert.equal(singleModelCtxLayout.popWidth, 296, '未启用 Orchestrator 的单模型上下文弹窗应收窄为 296px');
+    assert.ok(singleModelCtxLayout.popHeight >= 205, `单模型上下文弹窗应与对话统计/Token 卡片保持接近高度，实际 ${singleModelCtxLayout.popHeight}px`);
+    assert.equal(singleModelCtxLayout.layoutAttr, 'compact');
+    assert.equal(singleModelCtxLayout.innerOverflowX, false, '296px 单模型上下文弹窗不得横向溢出');
+    assert.equal(singleModelCtxLayout.headerSingleLine, true, '296px 单模型上下文弹窗顶部应单行对齐无重叠');
+    assert.equal(singleModelCtxLayout.stepCacheVisible, true);
+    assert.equal(singleModelCtxLayout.stepCacheVal, '91.3%');
+    assert.equal(singleModelCtxLayout.compactionsVisible, true);
+    assert.equal(singleModelCtxLayout.compactionsVal, '0 次');
+    assert.equal(singleModelCtxLayout.summaryDividerPresent, true);
+    assert.equal(singleModelCtxLayout.modelRowVisible, true);
+    assert.equal(singleModelCtxLayout.modelVal, 'Gemini 4 Neon (High)');
 
     // 6b. 344px 上下文卡片真实布局校验：验证顶部单行防折行（标题与容量徽章同一行）、微胶囊角色标、统一“曾用模型上下文”单列表与长模型名下压缩徽章防裁切
     const checkLongStageLayout = async ({ activeDisplayName, activeShortLabel, activeCompactLabel = 'H', activeRole = 'executor', nonActiveDisplayName }) => {
@@ -2614,6 +2729,8 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
         rs.setProperty('--card', 'color-mix(in srgb, #ffffff 4.8%, #002B36)');
         rs.setProperty('--card-border', 'color-mix(in srgb, #93A1A1 14%, var(--card))');
         rs.setProperty('--foreground', '#93A1A1');
+        rs.removeProperty('--secondary-foreground');
+        rs.removeProperty('--muted-foreground');
         document.body.classList.remove('theme-light', 'light');
         document.body.classList.add('theme-dark');
       `);
@@ -2668,6 +2785,20 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.equal(staleLightBgGuard.dataThemeSync, null);
       assert.ok(Math.round(staleLightBgGuard.popBg.r) === 255 && Math.round(staleLightBgGuard.popBg.g) === 255 && Math.round(staleLightBgGuard.popBg.b) === 255);
 
+      // 6c. 现代 hsl(...) 定义的低对比度 --muted-foreground 也必须被探针解析并触发对比度守卫回退
+      const mutedContrastGuard = await runCase(`
+        document.documentElement.classList.add('dark');
+        document.body.classList.remove('theme-light');
+        document.body.classList.add('theme-dark');
+        const rs = document.documentElement.style;
+        rs.setProperty('--onyx-raised', '#16171B');
+        rs.setProperty('--foreground', '#F4F4F6');
+        rs.setProperty('--secondary-foreground', '#B4B8C4');
+        rs.setProperty('--muted-foreground', 'hsl(225 10% 14%)');
+      `);
+      assert.equal(mutedContrastGuard.dataTheme, 'dark');
+      assert.equal(mutedContrastGuard.dataThemeSync, null, '低对比度 hsl --muted-foreground 必须触发回退');
+
       // 7. 清除所有宿主变量后自动退回默认浅色
       const cleared = await runCase(`
         document.documentElement.classList.remove('dark');
@@ -2690,6 +2821,333 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
         }
         document.querySelector('#hr10-theme-fixture')?.remove();
       })()`).catch(() => {});
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId).catch(() => {});
+    }
+  });
+  await check('HUD 视觉与交互防回归门禁：窄分栏保核心数字、英文 Cache Hit 空格、WCAG 对比度/主题守卫、焦点环与箭头居中', async () => {
+    const tree = await main.send('Page.getFrameTree');
+    const ctx = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
+    await main.evaluate(`(() => {
+      document.querySelector('#hud-visual-gate-fixture')?.remove();
+      document.body.insertAdjacentHTML('beforeend',
+        '<div id="hud-visual-gate-fixture" data-testid="conversation-view" data-cascade-id="88888888-8888-4888-8888-888888888888" style="position:fixed;left:40px;bottom:24px;width:620px;height:420px;display:flex;flex-direction:column;justify-content:flex-end;z-index:9999;background:#fff;box-sizing:border-box;">' +
+          '<div data-testid="agent-input-box"><div class="surface-composer" style="width:100%;height:44px;"></div></div>' +
+        '</div>'
+      );
+    })()`);
+    try {
+      await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId);
+      await until(async () => await main.evaluate('Boolean(document.querySelector("#hud-visual-gate-fixture #__gravitybox_hud_host__")?.shadowRoot)', ctx.executionContextId), 5000, 'hud visual gate mounted');
+
+      const dispatchGateMetrics = async ({ compactionCount = 2, isSubagentRunning = true, runningSubagentCount = 2 } = {}) => {
+        await main.evaluate(`(() => {
+          const host = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__');
+          const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+          const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+          if (!inst) return;
+          mgr.dispatchMetrics({
+            conversationId: inst.getCurrentConvId(),
+            paneSlotId: inst.paneSlotId,
+            sessionRevision: inst.getSessionRevision(),
+            metricsSequence: Math.max(Date.now() + 30_000_000, (inst.lastMetricsSequence || 0) + 1),
+            updatedAt: Date.now(),
+            availability: 'ready',
+            isStreaming: true,
+            activityPhase: 'executing',
+            isSubagentRunning: ${JSON.stringify(isSubagentRunning)},
+            runningSubagentCount: ${runningSubagentCount},
+            session: {
+              turns: 14,
+              steps: 68,
+              compactionCount: ${compactionCount},
+              runningSubagentCount: ${runningSubagentCount},
+              subagentCount: ${runningSubagentCount},
+              modelDurationSeconds: 112,
+              toolDurationSeconds: 48,
+              averageTtftSeconds: 1.4,
+              outputTps: 118,
+              outputTpsFormatted: '118 tok/s',
+              currentTurnDurationSeconds: 125,
+              currentTurnDurationCompactZh: '本轮 2m',
+              currentTurnDurationCompactEn: 'Turn 2m',
+            },
+            tokens: {
+              totalTokens: 58600000,
+              totalTokensCompact: '58.6M tok',
+              cacheHitRate: 0.96,
+              cacheHitRateFormatted: '96%',
+              uncachedInputTokens: 2100000,
+              cachedReadTokens: 56100000,
+              outputTokens: 400000,
+            },
+            context: {
+              hasUsageData: true,
+              modelId: 'gemini-4-hydrogen',
+              modelDisplayName: 'Gemini 4 Very Long Hydrogen Preview',
+              modelShortLabel: 'Very Long Hydrogen Preview',
+              modelCompactLabel: 'H',
+              isMultiModel: true,
+              isOrchestrator: true,
+              activeModelCompactionCount: ${compactionCount},
+              usedTokens: 430000,
+              usedTokensCompact: '430K',
+              peakContextTokens: 460000,
+              capacityTokens: 512000,
+              capacityTokensCompact: '512K',
+              isFallbackCapacity: false,
+              usedRatio: 430000 / 512000,
+              usedRatioFormatted: '84%',
+              breakdown: { cachedContextTokens: 410000, cachedContextRatio: 80.1, uncachedContextTokens: 20000, uncachedContextRatio: 3.9, latestOutputTokens: 3200 },
+              modelStages: [
+                { slotKey: 'orchestrator:carbon', role: 'planner', modelId: 'gemini-4-carbon', modelDisplayName: 'Orchestrator (Carbon)', shortLabel: 'Carbon', compactLabel: 'C', hasUsageData: true, isActive: false, compactionCount: 1, usedTokens: 310000, capacityTokens: 512000, usedRatio: 310000 / 512000, usedRatioFormatted: '60.5%' },
+                { slotKey: 'orchestrator:hydrogen', role: 'executor', modelId: 'gemini-4-hydrogen', modelDisplayName: 'Gemini 4 Very Long Hydrogen Preview', shortLabel: 'Very Long Hydrogen Preview', compactLabel: 'H', hasUsageData: true, isActive: true, compactionCount: ${compactionCount}, usedTokens: 430000, capacityTokens: 512000, usedRatio: 430000 / 512000, usedRatioFormatted: '84%' },
+              ],
+            },
+          });
+        })()`, ctx.executionContextId);
+      };
+
+      await dispatchGateMetrics({ compactionCount: 2 });
+
+      // 门禁 1: 窄分栏（520/440/420/380px）.hud-tok-total 宽度 > 0 且不截断；260px #hud-txt-context 不截断
+      for (const w of [520, 440, 420, 380]) {
+        await main.evaluate(`(() => {
+          const fix = document.querySelector('#hud-visual-gate-fixture');
+          fix.style.width = '${w}px';
+          const host = fix.querySelector('#__gravitybox_hud_host__');
+          const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+          const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+          inst?.handleContainerResize(${w});
+        })()`, ctx.executionContextId);
+        const narrowMetrics = await main.evaluate(`(() => {
+          const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+          const cap = sr.querySelector('.capsule-tokens');
+          const tot = sr.querySelector('.hud-tok-total');
+          const cache = sr.querySelector('.hud-tok-cache');
+          const r = tot.getBoundingClientRect();
+          return {
+            w: r.width,
+            scrollW: tot.scrollWidth,
+            clientW: tot.clientWidth,
+            capScrollW: cap.scrollWidth,
+            capClientW: cap.clientWidth,
+            cacheDisplay: getComputedStyle(cache).display,
+          };
+        })()`);
+        assert.ok(narrowMetrics.w > 0 && narrowMetrics.scrollW <= narrowMetrics.clientW + 0.5, `宽 ${w}px 下 .hud-tok-total 不得归零或截断: ${JSON.stringify(narrowMetrics)}`);
+        if (w <= 440) {
+          assert.equal(narrowMetrics.cacheDisplay, 'none', `宽 ${w}px 下次要缓存命中段应隐藏以保护核心 Token 总量`);
+          assert.ok(narrowMetrics.capScrollW <= narrowMetrics.capClientW + 0.5, `宽 ${w}px 下 .capsule-tokens 外层不得裁切核心 Token 总量: ${JSON.stringify(narrowMetrics)}`);
+        }
+      }
+
+      await main.evaluate(`(() => {
+        const fix = document.querySelector('#hud-visual-gate-fixture');
+        fix.style.width = '260px';
+        const host = fix.querySelector('#__gravitybox_hud_host__');
+        const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+        const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+        inst?.handleContainerResize(260);
+      })()`, ctx.executionContextId);
+      const microCheck = await main.evaluate(`(() => {
+        const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+        const ctxTxt = sr.querySelector('#hud-txt-context');
+        const tag = sr.querySelector('#hud-ctx-model-tag');
+        return {
+          text: ctxTxt.textContent.trim(),
+          scrollW: ctxTxt.scrollWidth,
+          clientW: ctxTxt.clientWidth,
+          tagDisplay: getComputedStyle(tag).display,
+        };
+      })()`);
+      assert.equal(microCheck.tagDisplay, 'none', '260px 微紧凑态应隐藏模型单字母徽标以保上下文百分比');
+      assert.ok(microCheck.scrollW <= microCheck.clientW + 0.5, `260px 下 #hud-txt-context (${microCheck.text}) 不得截断: ${JSON.stringify(microCheck)}`);
+
+      // 门禁 2: 英文模式宽栏 .hud-cache-label white-space 含 pre 且 Range 测量 Cache 与 Hit 间距 >= 2px
+      await main.evaluate(`(() => {
+        const fix = document.querySelector('#hud-visual-gate-fixture');
+        fix.style.width = '620px';
+        globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.('en');
+        const host = fix.querySelector('#__gravitybox_hud_host__');
+        const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+        const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+        inst?.handleContainerResize(620);
+      })()`, ctx.executionContextId);
+      await dispatchGateMetrics({ compactionCount: 2 });
+      const cacheSpaceCheck = await main.evaluate(`(() => {
+        const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+        const prefixEl = sr.querySelector('.hud-cache-prefix');
+        const labelEl = sr.querySelector('.hud-cache-label');
+        const cs = getComputedStyle(labelEl);
+        const prefixRect = prefixEl.getBoundingClientRect();
+        const textNode = labelEl.firstChild;
+        const txt = textNode?.nodeValue || '';
+        const hIdx = txt.search(/\\S/);
+        const range = document.createRange();
+        range.setStart(textNode, Math.max(0, hIdx));
+        range.setEnd(textNode, Math.min(txt.length, Math.max(0, hIdx) + 1));
+        const hRect = range.getBoundingClientRect();
+        return {
+          whiteSpace: cs.whiteSpace,
+          prefixText: prefixEl.textContent,
+          labelText: labelEl.textContent,
+          gapPx: +(hRect.left - prefixRect.right).toFixed(2),
+        };
+      })()`);
+      assert.ok(cacheSpaceCheck.whiteSpace.includes('pre'), `英文 .hud-cache-label whiteSpace 必须含 pre: ${JSON.stringify(cacheSpaceCheck)}`);
+      assert.ok(cacheSpaceCheck.gapPx >= 2, `英文 Cache 与 Hit 视觉间距必须 >= 2px，避免粘连为 CacheHit: ${JSON.stringify(cacheSpaceCheck)}`);
+
+      // 门禁 3: 压缩徽章 1/2/3 档与浅色子智能体 WCAG 对比度 >= 4.5 + 低对比宿主回退 + OLED 纯黑抬升
+      const evalContrastSuite = async () => main.evaluate(`(() => {
+        const parseColor = globalThis.__GRAVITYBOX_HUD_INSTANCE__.parseCssColor;
+        const contrastRatio = globalThis.__GRAVITYBOX_HUD_INSTANCE__.computeContrastRatio;
+        const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+        const badge = sr.querySelector('#hud-compaction-badge');
+        const sub = sr.querySelector('.hud-subagent-tag');
+        const bCs = getComputedStyle(badge);
+        const fg = parseColor(bCs.color);
+        const bgStops = [];
+        if (bCs.backgroundImage && bCs.backgroundImage !== 'none') {
+          const matches = bCs.backgroundImage.match(/rgba?\\([^)]+\\)/g) || [];
+          for (const m of matches) {
+            const c = parseColor(m);
+            if (c) bgStops.push(c);
+          }
+        }
+        if (bgStops.length === 0) {
+          const c = parseColor(bCs.backgroundColor);
+          if (c) bgStops.push(c);
+        }
+        const minBadgeCr = Math.min(...bgStops.map((bg) => contrastRatio(bg, fg)));
+        const subCs = getComputedStyle(sub);
+        const subFg = parseColor(subCs.color);
+        const subCrOnWhite = contrastRatio({ r: 255, g: 255, b: 255, a: 1 }, subFg);
+        return { minBadgeCr: +minBadgeCr.toFixed(2), subCrOnWhite: +subCrOnWhite.toFixed(2), tier: badge.getAttribute('data-compaction-tier') };
+      })()`, ctx.executionContextId);
+
+      for (const theme of ['light', 'dark']) {
+        await main.evaluate(`(() => {
+          document.body.classList.remove('theme-light', 'theme-dark');
+          document.body.classList.add('theme-${theme}');
+          const host = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__');
+          const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+          const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+          inst?.syncTheme();
+        })()`, ctx.executionContextId);
+        for (const cCount of [1, 2, 3]) {
+          await dispatchGateMetrics({ compactionCount: cCount });
+          const cr = await evalContrastSuite();
+          assert.ok(cr.minBadgeCr >= 4.5, `${theme} 压缩徽章 tier=${cr.tier} 最小对比度必须 >= 4.5: ${JSON.stringify(cr)}`);
+          if (theme === 'light' && cCount === 1) {
+            assert.ok(cr.subCrOnWhite >= 4.5, `浅色子智能体蓝字对比度必须 >= 4.5: ${JSON.stringify(cr)}`);
+          }
+        }
+      }
+
+      const themeGuardChecks = await main.evaluate(`(() => {
+        const rs = document.documentElement.style;
+        const host = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__');
+        const mgr = globalThis.__GRAVITYBOX_HUD_V1__?.manager;
+        const inst = mgr ? [...mgr.instances.values()].find((i) => i.host === host) : null;
+        // 低对比浅灰宿主（sec=3.29 < 4.0）必须拒绝 native 同步
+        document.body.classList.remove('theme-dark');
+        document.body.classList.add('theme-light');
+        rs.setProperty('--background', '#F0F0F2');
+        rs.setProperty('--onyx-raised', '#EAEAEF');
+        rs.setProperty('--card', '#ECECF0');
+        rs.setProperty('--foreground', '#6B6B72');
+        rs.setProperty('--secondary-foreground', '#83838B');
+        rs.setProperty('--muted-foreground', '#9A9AA3');
+        inst?.syncTheme();
+        const lowContrastSync = host.getAttribute('data-theme-sync');
+
+        // OLED 纯黑宿主（亮度 < 12）必须触发表面抬升 data-theme-oled="true"
+        document.body.classList.remove('theme-light');
+        document.body.classList.add('theme-dark');
+        rs.setProperty('--background', '#000000');
+        rs.setProperty('--onyx-raised', '#000000');
+        rs.setProperty('--card', '#000000');
+        rs.setProperty('--foreground', '#E4E4E7');
+        rs.setProperty('--secondary-foreground', '#8B8B94');
+        rs.setProperty('--muted-foreground', '#66666E');
+        inst?.syncTheme();
+        const pop = host.shadowRoot.querySelector('#hud-popover-tokens');
+        const parse = globalThis.__GRAVITYBOX_HUD_INSTANCE__.parseCssColor;
+        const oledBg = parse(getComputedStyle(pop).backgroundColor);
+        const oledAttr = host.getAttribute('data-theme-oled');
+
+        // 恢复浅色
+        document.body.classList.remove('theme-dark');
+        document.body.classList.add('theme-light');
+        for (const p of ['--background', '--onyx-raised', '--card', '--foreground', '--secondary-foreground', '--muted-foreground']) {
+          rs.removeProperty(p);
+        }
+        inst?.syncTheme();
+        return { lowContrastSync, oledAttr, oledBg };
+      })()`, ctx.executionContextId);
+      assert.equal(themeGuardChecks.lowContrastSync, null, '低对比浅灰宿主必须被 evaluateNativeThemeSync 拒绝回退');
+      assert.equal(themeGuardChecks.oledAttr, 'true', 'OLED 纯黑深色宿主必须标记 data-theme-oled="true"');
+      assert.ok(themeGuardChecks.oledBg && themeGuardChecks.oledBg.r >= 14, `OLED 浮层背景必须抬升脱离纯黑，实得 ${JSON.stringify(themeGuardChecks.oledBg)}`);
+
+      // 门禁 4: .capsule:focus-visible 键盘聚焦具备清晰焦点环且零几何跳动
+      const focusCheck = await main.evaluate(`(() => {
+        const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+        const cap = sr.querySelector('.capsule-tokens');
+        const before = cap.getBoundingClientRect();
+        return { x: before.left, y: before.top, w: before.width, h: before.height };
+      })()`);
+      await main.evaluate(`document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot.querySelector('.capsule-session').focus()`);
+      await main.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+      await main.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+      const afterFocus = await until(async () => {
+        const cur = await main.evaluate(`(() => {
+          const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+          const cap = sr.querySelector('.capsule-tokens');
+          const r = cap.getBoundingClientRect();
+          const cs = getComputedStyle(cap);
+          return {
+            matchesFocusVisible: cap.matches(':focus-visible'),
+            boxShadow: cs.boxShadow,
+            borderColor: cs.borderTopColor,
+            x: r.left, y: r.top, w: r.width, h: r.height,
+          };
+        })()`);
+        if (cur.matchesFocusVisible && (cur.boxShadow.includes('49, 134, 255') || cur.boxShadow.includes('88, 155, 255'))) {
+          return cur;
+        }
+        return null;
+      }, 2000, 'capsule focus-visible ring transition');
+      assert.equal(afterFocus.matchesFocusVisible, true, 'Tab 键盘聚焦后 .capsule-tokens 必须命中 :focus-visible');
+      assert.ok(afterFocus.boxShadow.includes('49, 134, 255') || afterFocus.boxShadow.includes('88, 155, 255'), `:focus-visible 必须呈现品牌蓝焦点环: ${afterFocus.boxShadow}`);
+      assert.ok(
+        Math.abs(afterFocus.x - focusCheck.x) <= 0.5 &&
+        Math.abs(afterFocus.y - focusCheck.y) <= 0.5 &&
+        Math.abs(afterFocus.w - focusCheck.w) <= 0.5 &&
+        Math.abs(afterFocus.h - focusCheck.h) <= 0.5,
+        `键盘聚焦不得引发胶囊几何跳动: before=${JSON.stringify(focusCheck)} after=${JSON.stringify(afterFocus)}`
+      );
+
+      // 门禁 5: 未贴边 Popover 小三角中心与触发胶囊中心偏差 <= 0.6px
+      const arrowCheck = await main.evaluate(`(() => {
+        const sr = document.querySelector('#hud-visual-gate-fixture #__gravitybox_hud_host__').shadowRoot;
+        const cap = sr.querySelector('.capsule-tokens');
+        cap.click();
+        const pop = sr.querySelector('#hud-popover-tokens');
+        const arrow = sr.querySelector('#arrow-tokens');
+        const cr = cap.getBoundingClientRect();
+        const ar = arrow.getBoundingClientRect();
+        const pr = pop.getBoundingClientRect();
+        const delta = Math.abs((ar.left + ar.right) / 2 - (cr.left + cr.right) / 2);
+        if (!pop.hasAttribute('hidden')) cap.click();
+        return { delta: +delta.toFixed(2), popLeft: +pr.left.toFixed(2), arrowCenter: +((ar.left + ar.right) / 2).toFixed(2), capCenter: +((cr.left + cr.right) / 2).toFixed(2) };
+      })()`);
+      assert.ok(arrowCheck.delta <= 0.6, `未贴边 Popover 箭头中心偏差必须 <= 0.6px: ${JSON.stringify(arrowCheck)}`);
+    } finally {
+      await main.evaluate(`(() => {
+        document.body.classList.remove('theme-light', 'theme-dark');
+        document.querySelector('#hud-visual-gate-fixture')?.remove();
+        globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.('zh-Hans');
+      })()`, ctx.executionContextId).catch(() => {});
       await main.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.reconcileMounts?.()', ctx.executionContextId).catch(() => {});
     }
   });
@@ -2977,6 +3435,57 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.equal(await text(cdp, '#f236-blocker'), 'Review', 'feed-card-blocker 不得翻译');
       assert.equal(await text(cdp, '#f236-hosts'), 'Settings', 'credential-host-chips 不得翻译');
       assert.equal(await text(cdp, '#f236-mention'), 'Review', 'chat-mention-chip 不得翻译');
+      await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.dispose()', ctx.executionContextId);
+    } finally {
+      cdp?.close();
+      if (target?.targetId) await browserCommand('Target.closeTarget', { targetId: target.targetId }).catch(error => { chromeErrors += '\nTarget cleanup: ' + error.message; });
+    }
+  });
+  await check('Antigravity 2.38.0: Workspace Trust 路径/思考正文/实时浏览器地址/自动化命令/OAuth 回调保护与新增词条模板翻译', async () => {
+    let target, cdp;
+    try {
+      ({ target, cdp } = await openIsolatedPage('/'));
+      const tree = await cdp.send('Page.getFrameTree');
+      const ctx = await cdp.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-238-test' });
+      const [baseDict, engine] = await Promise.all([
+        readFile(join(root, 'dict/base.json'), 'utf8').then((s) => JSON.parse(s)),
+        readFile(join(root, 'dist/engine.js'), 'utf8'),
+      ]);
+      await cdp.evaluate(`document.body.innerHTML = ${JSON.stringify(
+        '<div id="v238-fixture" data-gravitybox-ui>' +
+          '<button id="v238-import-chrome" type="button">Import from Chrome</button>' +
+          '<h2 id="v238-banked-title">Banked Resets</h2>' +
+          '<button id="v238-stay-restricted" type="button">Stay restricted</button>' +
+          '<button id="v238-take-control" type="button">Take control</button>' +
+          '<span id="v238-uploading-inline">Uploading <strong>my-skill</strong>...</span>' +
+          '<button id="v238-use-banked" type="button">Use banked reset (2 left)</button>' +
+          '<ul data-testid="workspace-trust-folder-list">' +
+            '<li id="v238-trust-folder" data-testid="workspace-trust-folder">Settings</li>' +
+          '</ul>' +
+          '<div id="v238-thinking-body" data-testid="session-live-thinking-body">Continue</div>' +
+          '<div id="v238-browser-addr" data-testid="live-browser-tab-address">Review</div>' +
+          '<p id="v238-auto-cmd" data-testid="automation-command-text">Settings</p>' +
+          '<code id="v238-oauth-uri" data-testid="dynamic-oauth-callback-uri">Cancel</code>' +
+        '</div>'
+      )}`);
+      await cdp.evaluate(
+        `globalThis.__GRAVITYBOX_BOOT__=${JSON.stringify({ origin, path: '/', dictionary: { schema: 1, version: '238-test', entries: baseDict } })};\n${engine}`,
+        ctx.executionContextId
+      );
+      await until(async () =>
+        (await text(cdp, '#v238-import-chrome')) === '从 Chrome 导入' &&
+        (await text(cdp, '#v238-banked-title')) === '备用重置次数' &&
+        (await text(cdp, '#v238-stay-restricted')) === '保持受限模式' &&
+        (await text(cdp, '#v238-take-control')) === '接管控制' &&
+        (await text(cdp, '#v238-uploading-inline')) === '正在上传 my-skill...' &&
+        (await text(cdp, '#v238-use-banked')) === '使用备用重置（剩余 2 次）'
+      , 8000, '2.38.0 strings, inline group, and template translated');
+
+      assert.equal(await text(cdp, '#v238-trust-folder'), 'Settings', 'workspace-trust-folder 不得翻译');
+      assert.equal(await text(cdp, '#v238-thinking-body'), 'Continue', 'session-live-thinking-body 不得翻译');
+      assert.equal(await text(cdp, '#v238-browser-addr'), 'Review', 'live-browser-tab-address 不得翻译');
+      assert.equal(await text(cdp, '#v238-auto-cmd'), 'Settings', 'automation-command-text 不得翻译');
+      assert.equal(await text(cdp, '#v238-oauth-uri'), 'Cancel', 'dynamic-oauth-callback-uri 不得翻译');
       await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.dispose()', ctx.executionContextId);
     } finally {
       cdp?.close();

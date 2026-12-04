@@ -63,6 +63,8 @@ export interface BuildUsageReportInput {
   remoteSyncRevision?: number;
   receiptSyncTimes?: ReadonlyMap<string, number>;
   customRange?: CustomDateRange;
+  /** Optional precomputed digest over allEvents + rateLocks to avoid O(N) SHA-256 recomputation on date/scope switches. */
+  precomputedEventsDigest?: string;
 }
 
 export function classifyUsageWarningCode(message: string): string {
@@ -117,6 +119,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     remoteSyncRevision,
     receiptSyncTimes,
     customRange,
+    precomputedEventsDigest,
   } = input;
 
   // 局部浅拷贝防止本次计算的临时告警（如 receipts_unmatched）永久污染调用方的持久 storageWarnings 集合
@@ -308,7 +311,8 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
   const hourlyMap = new Map<string, HourlyTokenUsage>();
   const dailyMap = new Map<string, DailyTokenUsage>();
   const customDailyMap = customRange ? new Map<string, DailyTokenUsage>() : null;
-  const customHourlyMap = customRange?.isSingleDay ? new Map<string, HourlyTokenUsage>() : null;
+  const customHourlyEnabled = Boolean(customRange && (customRange.isSingleDay || customRange.useHourly));
+  const customHourlyMap = customHourlyEnabled ? new Map<string, HourlyTokenUsage>() : null;
   let earliestStartDate = new Date(thirtyDaysDate);
   const maxBackfillDate = new Date(todayDate);
   maxBackfillDate.setDate(maxBackfillDate.getDate() - 365);
@@ -548,6 +552,27 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       cur.setDate(cur.getDate() + 1);
     }
   }
+  if (customRange?.isExactTimestamp && customRange.useHourly && customHourlyMap) {
+    // 15-minute buckets (900s) align cleanly with half-hour/45m timezones and 30m DST shifts (matching usage-aggregate.ts).
+    const firstBucketSec = Math.floor(customRange.startSec / 900) * 900;
+    const lastAllowedSec = Math.max(customRange.startSec, customRange.endExclusiveSec - 1);
+    const maxSlots = 48;
+    const maxSteps = maxSlots * 4 + 4;
+    for (let ts = firstBucketSec, step = 0; ts <= lastAllowedSec && customHourlyMap.size < maxSlots && step < maxSteps; ts += 900, step++) {
+      const d = new Date(ts * 1000);
+      const key = `${formatLocalDate(d)} ${String(d.getHours()).padStart(2, '0')}:00`;
+      if (!customHourlyMap.has(key)) {
+        customHourlyMap.set(key, {
+          hour: key,
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_tokens: 0,
+          total_tokens: 0,
+          request_count: 0,
+        });
+      }
+    }
+  }
 
   const { availableEnvironments, offlineSshHosts } = buildAvailableEnvironments(
     envStats,
@@ -703,7 +728,7 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       custom: customPeriod,
       custom_range: customRange,
       custom_daily_trends: customDailyMap ? [...customDailyMap.values()].sort((a, b) => a.date.localeCompare(b.date)) : [],
-      ...(customRange.isSingleDay && customHourlyMap ? { custom_hourly: [...customHourlyMap.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
+      ...(customHourlyEnabled && customHourlyMap ? { custom_hourly: [...customHourlyMap.values()].sort((a, b) => a.hour.localeCompare(b.hour)) } : {}),
     } : {}),
     unattributed_requests: effectiveUnattributedRequests,
     unattributed_tokens: effectiveUnattributedTokens,
@@ -741,9 +766,13 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
       hash.update(`account:${accKey}\n`);
       if (selectedEnvId !== 'all') hash.update(`env:${selectedEnvId}\n`);
       if (customRange) hash.update(`custom:${customRange.startDate}:${customRange.endDate}\n`);
-      for (const ev of allEvents) {
-        hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
-        hash.update(`locked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+      if (precomputedEventsDigest) {
+        hash.update(`events-digest:${precomputedEventsDigest}\n`);
+      } else {
+        for (const ev of allEvents) {
+          hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
+          hash.update(`locked-cost:${ev.event_key ? rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+        }
       }
       hash.update(JSON.stringify([pricing, calKey]));
       return hash.digest('hex').slice(0, 20);

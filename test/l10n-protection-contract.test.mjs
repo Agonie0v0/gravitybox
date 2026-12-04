@@ -177,4 +177,18 @@ test('Issue #38 标识符大小写防线：纯小写单英文标识符禁止折�
     kind: 'label',
     route: '/feeds',
   });
+
+  // D5-6: 2.38.0 新增静态只读数据域锚点必须同时进入 PROTECTED_CORE 与 STATIC_PROTECTED_OBS_SELECTOR
+  const obsSelectorMatch = engineSrc.match(/const STATIC_PROTECTED_OBS_SELECTOR\s*=\s*(['"])([\s\S]*?)\1\s*;/);
+  assert.ok(obsSelectorMatch, 'runtime/engine.js 必须定义 STATIC_PROTECTED_OBS_SELECTOR');
+  for (const sel of [
+    '[data-testid="workspace-trust-folder"]',
+    '[data-testid="session-live-thinking-body"]',
+    '[data-testid="live-browser-tab-address"]',
+    '[data-testid="automation-command-text"]',
+    '[data-testid="dynamic-oauth-callback-uri"]',
+  ]) {
+    assert.ok(engineSrc.includes(sel), `runtime/engine.js PROTECTED_CORE 缺少 ${sel}`);
+    assert.ok(obsSelectorMatch[2].includes(sel), `STATIC_PROTECTED_OBS_SELECTOR 缺少 ${sel}`);
+  }
 });

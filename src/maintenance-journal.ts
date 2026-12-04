@@ -166,8 +166,36 @@ export async function reconcileMoves(
         try {
             await guard(move);
             const [from, to] = await Promise.all([identity(move.from), identity(move.to)]);
-            if (from === move.identity)
+            if (from === move.identity && to === null)
                 continue;
+            if (from !== null && to !== null) {
+                // 7-02: 跨盘移动已落盘目的副本但删源中途失败时，源目录根 inode 可能未变但内部已残缺。
+                // 仅当源对象 identity 未变、完整内容指纹严格匹配且目的端不是本次移动副本（如移动前已有外部占位文件）时，
+                // 才说明源端从未受损可安全跳过；否则必须标记 recovery-required 并保留副本。
+                const fromFp = (typeof move.size === 'number' && typeof move.digest === 'string')
+                    ? await computePathFingerprint(move.from)
+                    : null;
+                const sourceIntact = Boolean(
+                    from === move.identity &&
+                    fromFp &&
+                    fromFp.size === move.size &&
+                    fromFp.digest === move.digest
+                );
+                if (sourceIntact) {
+                    const toFp = (typeof move.size === 'number' && typeof move.digest === 'string')
+                        ? await computePathFingerprint(move.to)
+                        : null;
+                    const toLooksLikeOurCopy = Boolean(
+                        (typeof move.destIdentity === 'string' && to === move.destIdentity) ||
+                        (toFp && toFp.size === move.size && toFp.digest === move.digest)
+                    );
+                    if (!toLooksLikeOurCopy) {
+                        continue;
+                    }
+                }
+                complete = false;
+                continue;
+            }
             if (
                 from !== null &&
                 to === null &&

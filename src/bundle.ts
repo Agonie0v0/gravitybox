@@ -1,7 +1,7 @@
 import { get as httpsGet } from 'node:https';
 import { get as httpGet } from 'node:http';
 import { createHash } from 'node:crypto';
-import type { CDP } from './cdp.js';
+import { isValidExecutionContextId, type CDP } from './cdp.js';
 import type { Dictionary } from './dictionary.js';
 import { bt } from './i18n.js';
 
@@ -24,6 +24,7 @@ export const SUPPORTED_BUNDLES = new Map([
   ['2.34.0', 'd52ce739c15044c02a32e1b9df62bfe39dd8164c70a2ab783540e6ed5e070251'],
   ['2.35.2', '494f0599aa61a7fa97eea7d5d7ab6cd14ddf05866a0bfb0c709a2d75ddfcb58c'],
   ['2.36.0', '8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'],
+  ['2.38.0', '5c455c02c5337713c3985d452f9b6bf7a476c07af6baf57f826097d41ea4dbd3'],
 ]);
 export const VERIFIED_VERSIONS = new Set(SUPPORTED_BUNDLES.keys());
 export const ADDITIONAL_REMOTE_BUNDLES = new Map<string, Set<string>>();
@@ -257,7 +258,7 @@ export function looksLikeNoise(text: string): boolean {
   if (/createElement\(|\.prototype|\.startsWith\(|\.slice\(/.test(text)) return true;
   if (/^\[[A-Za-z][\w.]*\]$/.test(text)) return true;
   if (/^!?[a-z-]+(?:-[a-z0-9./%[\]]+)*\s/.test(text) && /\s[a-z-]+:/.test(text)) return true;
-  if (/^[+.]/.test(text) || /this\.|style\[/.test(text)) return true;
+  if ((/^\./.test(text) || (/^\+/.test(text) && !/^\+\s+[A-Z][A-Za-z0-9]*(?:\s+[A-Za-z][A-Za-z0-9-]*)*$/.test(text))) || /this\.|style\[/.test(text)) return true;
   if (/^(?:solid|dashed|dotted|double|groove|ridge|inset|outset|none|hidden)$/i.test(text)) return true;
   if (/^(?:translate|scale|rotate|skew|matrix|blur|grayscale|opacity|hue-rotate|rgba?|hsla?|url|linear-gradient|radial-gradient|calc|clamp|var|repeat|drop-shadow)\(/.test(text)) return true;
   if (/^-?\d+(?:\.\d+)?(?:deg|rad|turn|s|ms)?$/.test(text)) return true;
@@ -295,7 +296,7 @@ export function looksLikeNoise(text: string): boolean {
   if (/\($/.test(text)) return true;
   if (/^EDITION_\d+_TEST_ONLY$/.test(text)) return true;
   if (/^Optional(?:Double|Int)?\.empty\(\)$/.test(text)) return true;
-  if (/^(?:auxPaneV2|sidePanelV2)\//.test(text) || /^code\/timeOrigin$/.test(text) || /^no-cache,/.test(text) || /^X-Frame-Options$/.test(text)) return true;
+  if (/^(?:auxPaneV2|sidePanelV2)\//.test(text) || /^code\/timeOrigin$/.test(text) || /^no-cache,/.test(text) || /^(?:X-Frame-Options|Content-Type)$/.test(text)) return true;
   if (/^(?:(?:Alt|Ctrl|Cmd|Shift)\+[\w.]+\s*)+$/i.test(text)) return true;
   /* 5. 快捷键组合（空格写法）、CSS 过渡片段与模型代号：都不是界面文案，不参与翻译与门禁 */
   if (/^(?:Command|Cmd|Ctrl|Control|Option|Alt|Shift)(?:\s+(?:Command|Cmd|Ctrl|Control|Option|Alt|Shift))*\s+[A-Z0-9]$/.test(text)) return true;
@@ -496,7 +497,7 @@ export async function fetchRemoteBundleHashViaCdp(
   cdp: Pick<CDP, 'evaluate'>,
   contextId: number
 ): Promise<{ source: string | undefined; hash: string; bytes: number }> {
-  if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId)) {
+  if (!isValidExecutionContextId(contextId)) {
     throw new Error(bt('cdp.eval_failed'));
   }
   const res = await cdp.evaluate(

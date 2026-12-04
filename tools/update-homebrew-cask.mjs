@@ -19,6 +19,21 @@ function normalizeVersion(raw) {
   return cleaned;
 }
 
+function compareSemver(a, b) {
+  const pa = normalizeVersion(a).split('.').map(Number);
+  const pb = normalizeVersion(b).split('.').map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  }
+  return 0;
+}
+
+function extractCaskVersion(content) {
+  const m = String(content ?? '').match(/^\s*version\s+"([^"]+)"/m);
+  if (!m) return null;
+  try { return normalizeVersion(m[1]); } catch { return null; }
+}
+
 function normalizeSha256(raw) {
   const cleaned = String(raw ?? '').trim().toLowerCase();
   if (!SHA256_RE.test(cleaned)) {
@@ -150,6 +165,7 @@ export async function updateHomebrewCask({
   manifestPath = null,
   sidecarPath = null,
   allowVersionMismatch = false,
+  allowDowngrade = false,
   check = false,
 } = {}) {
   const inputs = await resolveCaskReleaseInputs({
@@ -181,6 +197,12 @@ export async function updateHomebrewCask({
 
   await mkdir(dirname(resolvedOut), { recursive: true });
   const existing = existsSync(resolvedOut) ? await readFile(resolvedOut, 'utf8') : null;
+  if (existing !== null && !allowDowngrade) {
+    const existingVersion = extractCaskVersion(existing);
+    if (existingVersion && compareSemver(inputs.version, existingVersion) < 0) {
+      throw new Error(`拒绝将 Homebrew Cask 从 v${existingVersion} 降级至 v${inputs.version}（如需强制回退请显式传入 --allow-downgrade）`);
+    }
+  }
   const changed = existing !== content;
   if (changed) {
     const tmpPath = `${resolvedOut}.tmp-${process.pid}-${Date.now()}`;
@@ -226,6 +248,7 @@ async function main() {
     templatePath: cliFlagValue(argv, '--template') ?? join(root, DEFAULT_CASK_TEMPLATE_REL),
     outPath: cliFlagValue(argv, '--out') ?? join(root, DEFAULT_CASK_OUTPUT_REL),
     allowVersionMismatch: argv.includes('--allow-version-mismatch'),
+    allowDowngrade: argv.includes('--allow-downgrade'),
     check: argv.includes('--check'),
   });
 

@@ -25,6 +25,11 @@ export interface CustomDateRange {
   endExclusiveSec: number;
   isSingleDay: boolean;
   dayCount: number;
+  isExactTimestamp?: boolean;
+  useHourly?: boolean;
+  cycleWindow?: '5h' | 'weekly';
+  cycleFamily?: string;
+  cycleResetTime?: string;
 }
 
 export interface TokenUsageTotals {
@@ -89,6 +94,17 @@ export interface SyncReceipt {
   step_offset: number;
   last_modified_sec: number;
   step_count: number;
+  committed_at: number;
+  incomplete?: boolean;
+}
+
+export interface LocalSourceReceipt {
+  source_id: string;
+  mtime_ms: number;
+  size: number;
+  wal_mtime_ms: number;
+  wal_size: number;
+  projection_version: number;
   committed_at: number;
 }
 
@@ -671,6 +687,10 @@ export interface FileCacheEntry {
   hasError?: boolean;
   error?: string;
   lastSuccessAt?: number;
+  /** File source identity hash; enables metadata-only fingerprint hits after flushing into SQLite ledger. */
+  sourceId?: string;
+  /** True when events were already persisted to SQLite ledger and evicted from fileCache to avoid 50k thrashing. */
+  ledgerFlushed?: boolean;
 }
 
 export function isFileCacheEntryReusable(

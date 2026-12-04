@@ -94,14 +94,24 @@ extension Assistant {
         }
     }
 
-    func fetchUsageSummary(period: String, environmentId: String? = nil, accountId: String? = nil, startDate: String? = nil, endDate: String? = nil, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
+    func fetchUsageSummary(period: String, environmentId: String? = nil, accountId: String? = nil, startDate: String? = nil, endDate: String? = nil, startSec: Int? = nil, endExclusiveSec: Int? = nil, cycleWindow: String? = nil, cycleFamily: String? = nil, cycleResetTime: String? = nil, force: Bool = false, allowCached: Bool = true, completion: ((Result<[String: Any], Error>) -> Void)? = nil) {
         let trimmedEnv = environmentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedEnv = trimmedEnv.isEmpty ? "all" : trimmedEnv
         let trimmedAcc = accountId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedAcc = trimmedAcc.isEmpty ? "all" : trimmedAcc
         let customS = (startDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let customE = (endDate ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let periodToken = period == "custom" ? "\(period):\(customS)..\(customE)" : period
+        let hasExactBounds = (startSec != nil && endExclusiveSec != nil)
+        let periodToken: String
+        if period == "custom" {
+            if let sSec = startSec, let eSec = endExclusiveSec {
+                periodToken = "\(period):ts:\(sSec)..\(eSec)"
+            } else {
+                periodToken = "\(period):\(customS)..\(customE)"
+            }
+        } else {
+            periodToken = period
+        }
         let isDefaultAllFilter = (resolvedEnv == "all" && resolvedAcc == "all" && period != "custom")
         let cacheKey = (resolvedEnv == "all" && resolvedAcc == "all") ? periodToken : "\(periodToken)|env=\(resolvedEnv)|acc=\(resolvedAcc)"
         let cacheRevisionMatches = (usageRemoteSyncRevisionByPeriod[cacheKey] ?? statusValue.remoteSyncRevision) == statusValue.remoteSyncRevision
@@ -139,8 +149,16 @@ extension Assistant {
         }
         var payload: [String: Any] = ["command": "usage_summary", "period": period]
         if period == "custom" {
-            payload["startDate"] = customS
-            payload["endDate"] = customE
+            if hasExactBounds, let sSec = startSec, let eSec = endExclusiveSec {
+                payload["startSec"] = sSec
+                payload["endExclusiveSec"] = eSec
+                if let cycleWindow, !cycleWindow.isEmpty { payload["cycleWindow"] = cycleWindow }
+                if let cycleFamily, !cycleFamily.isEmpty { payload["cycleFamily"] = cycleFamily }
+                if let cycleResetTime, !cycleResetTime.isEmpty { payload["cycleResetTime"] = cycleResetTime }
+            } else {
+                payload["startDate"] = customS
+                payload["endDate"] = customE
+            }
         }
         if resolvedEnv != "all" { payload["environmentId"] = resolvedEnv }
         if resolvedAcc != "all" { payload["accountId"] = resolvedAcc }
@@ -149,7 +167,7 @@ extension Assistant {
             guard let self else { return }
             if self.usagePendingForceByPeriod.remove(cacheKey) != nil {
                 self.usageInFlightByPeriod[cacheKey] = false
-                self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: true, allowCached: false)
+                self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, startSec: startSec, endExclusiveSec: endExclusiveSec, cycleWindow: cycleWindow, cycleFamily: cycleFamily, cycleResetTime: cycleResetTime, force: true, allowCached: false)
                 return
             }
             self.usageInFlightByPeriod[cacheKey] = false
@@ -201,7 +219,7 @@ extension Assistant {
                             guard let self else { return }
                             self.usageAutoHealPendingPeriods.remove(cacheKey)
                             guard self.reachable && !self.quitting else { return }
-                            self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, force: false, allowCached: false)
+                            self.fetchUsageSummary(period: period, environmentId: resolvedEnv, accountId: resolvedAcc, startDate: startDate, endDate: endDate, startSec: startSec, endExclusiveSec: endExclusiveSec, cycleWindow: cycleWindow, cycleFamily: cycleFamily, cycleResetTime: cycleResetTime, force: false, allowCached: false)
                         }
                     }
                     #endif
@@ -634,6 +652,7 @@ extension Assistant {
             for child in view.subviews { apply(child) }
         }
         apply(pageHost)
+        overview?.syncLiveQuotaRefreshStatus()
         updateStatusItemState()
         if menuTracking || isMenuPanelShown {
             menuPanelController?.syncFromAssistant()

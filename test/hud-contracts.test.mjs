@@ -2089,5 +2089,40 @@ describeContractGroup("HUD 前端探针 · resolveSubagentState 等待/阻塞态
       globalThis.MutationObserver = prevMo;
     }
   });
+
+  test('D6-1: 缺失 --secondary-foreground / --muted-foreground 时对中亮度画布执行默认回退色对比度 fail-closed 门禁', async () => {
+    const { HudInstance } = await import('../runtime/hud-instance.js');
+    const makeThemeHud = (vars) => {
+      const inst = Object.create(HudInstance.prototype);
+      inst.shadow = { querySelector: () => null, getElementById: () => null };
+      inst.readThemeProbeStyles = () => null;
+      inst.readRootCssVar = (name) => vars[name] ?? '';
+      return inst;
+    };
+
+    // 浅色中灰背景 #969696 配 #000000（主字对比度 7.10 >= 4.5），但缺省次要前景色回退 #52525B 仅 2.61 (< 4.0) 必须拒绝 native 同步
+    assert.equal(
+      makeThemeHud({ '--background': '#969696', '--card': '#969696', '--foreground': '#000000' }).evaluateNativeThemeSync(false),
+      false,
+      '浅色中亮度画布缺省次要文字对比度不足 < 4.0 时必须 fail-closed'
+    );
+    // 深色中灰背景 #505050 配 #FFFFFF（主字对比度 8.06 >= 4.5），但缺省次要前景色回退 #A1A1AA 仅 3.15 (< 4.0) 必须拒绝 native 同步
+    assert.equal(
+      makeThemeHud({ '--background': '#505050', '--card': '#505050', '--foreground': '#ffffff' }).evaluateNativeThemeSync(true),
+      false,
+      '深色中亮度画布缺省次要文字对比度不足 < 4.0 时必须 fail-closed'
+    );
+    // 常规高对比纯浅色 / Solarized Light / 深色画布即使缺省次要前景色仍通过
+    assert.equal(
+      makeThemeHud({ '--background': '#fdf6e3', '--card': '#fffdf6', '--foreground': '#1c1917' }).evaluateNativeThemeSync(false),
+      true,
+      '高对比浅色主题缺省次要文字时仍应允许 native 同步'
+    );
+    assert.equal(
+      makeThemeHud({ '--background': '#1e1e1e', '--card': '#1e1e1e', '--foreground': '#f4f4f6' }).evaluateNativeThemeSync(true),
+      true,
+      '高对比深色主题缺省次要文字时仍应允许 native 同步'
+    );
+  });
 });
 

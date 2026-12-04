@@ -381,7 +381,11 @@ test('Main IPC 集成测试: 0.9.0 账号管理、额度策略、Token 用量与
     ],
     {
       stdio: ['ignore', 'ignore', 'pipe'],
-      env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' },
+      env: {
+        ...process.env,
+        GRAVITYBOX_PROBE_LS: 'false',
+        GRAVITYBOX_PRICING_FEED_URL: 'http://127.0.0.1:1/unreachable-pricing-feed.json',
+      },
     }
   );
 
@@ -495,15 +499,37 @@ test('Main IPC 集成测试: 0.9.0 账号管理、额度策略、Token 用量与
 
     const pricingRes = await rpc(directory, { command: 'api_pricing_get' });
     assert.equal(pricingRes.ok, true);
-    assert.ok(pricingRes.prices['gemini-3.8-flash']);
+    assert.ok(pricingRes.prices['gemini-4-hydrogen']);
+    assert.ok(pricingRes.retiredPrices['gemini-3.8-flash']);
     const offlineSyncCheck = await rpc(directory, {
       command: 'pricing_sync_check',
-      feedUrl: 'http://127.0.0.1:1/unreachable-pricing-feed.json',
     });
     assert.equal(offlineSyncCheck.ok, true, '远端价格不可达时 IPC 仍须返回 ok:true 以呈现内置价格基准降级态');
     assert.equal(offlineSyncCheck.synced, false);
-    assert.ok(offlineSyncCheck.prices['gemini-3.8-flash']);
+    assert.ok(offlineSyncCheck.prices['gemini-4-hydrogen']);
+    assert.ok(offlineSyncCheck.retiredPrices['gemini-3.8-flash']);
     assert.ok(offlineSyncCheck.status);
+
+    const rejectedFeedCheck = await rpc(directory, {
+      command: 'pricing_sync_check',
+      feedUrl: 'https://evil.example/pricing.json',
+    });
+    assert.equal(rejectedFeedCheck.ok, false, 'IPC pricing_sync_check 必须拒绝外部 feedUrl');
+    const rejectedUrlCheck = await rpc(directory, {
+      command: 'pricing_sync_check',
+      url: 'https://evil.example/pricing.json',
+    });
+    assert.equal(rejectedUrlCheck.ok, false, 'IPC pricing_sync_check 必须拒绝外部 url');
+
+    for (const invalidDeletePayload of [
+      { command: 'account_delete' },
+      { command: 'account_delete', id: null },
+      { command: 'account_delete', id: '   ' },
+      { command: 'account_delete', id: 123 },
+    ]) {
+      const invalidDeleteRes = await rpc(directory, invalidDeletePayload);
+      assert.equal(invalidDeleteRes.ok, false, `account_delete 必须拒绝非法 id: ${JSON.stringify(invalidDeletePayload)}`);
+    }
 
     // 5. 验证 dashboard_summary 返回 5 桶配额与 13 模型明细，且不含 sync 字段
     const dashRes = await rpc(directory, { command: 'dashboard_summary' });

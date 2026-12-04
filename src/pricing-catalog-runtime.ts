@@ -15,6 +15,8 @@ import {
 } from './model-catalog.js';
 import {
   normalizeCatalogTierLabel,
+  POOL_ACCOUNT_CLOUD_MAX_AGE_SEC,
+  POOL_ACCOUNT_LIVE_MAX_AGE_SEC,
   resolvePricingCatalogSnapshot,
   type PricingCatalogModelInput,
   type PricingCatalogSnapshotResult,
@@ -307,6 +309,7 @@ export async function buildPricingCatalogPayloadSnapshot(params: {
         }
       : null;
 
+  const nowSec = Math.floor(Date.now() / 1000);
   const poolAccountsInput: PricingCatalogSourceInput[] = [];
   for (const acc of listRes?.accounts ?? []) {
     if (acc.disabled) continue;
@@ -314,9 +317,18 @@ export async function buildPricingCatalogPayloadSnapshot(params: {
     if (activeEmail && acc.email.toLowerCase() === activeEmail) continue;
     if (!acc.quota || acc.quota.is_forbidden) continue;
     if (!Array.isArray(acc.quota.models) || acc.quota.models.length === 0) continue;
+    const poolSource = acc.quota.source ?? 'cloud';
+    const lastUpdated = typeof acc.quota.last_updated === 'number' && Number.isFinite(acc.quota.last_updated)
+      ? acc.quota.last_updated
+      : 0;
+    const maxAgeSec = poolSource === 'live'
+      ? POOL_ACCOUNT_LIVE_MAX_AGE_SEC
+      : POOL_ACCOUNT_CLOUD_MAX_AGE_SEC;
+    if (lastUpdated <= 0 || nowSec - lastUpdated > maxAgeSec) continue;
     poolAccountsInput.push({
       tier: acc.quota.subscription_tier ?? '',
-      source: acc.quota.source ?? 'cloud',
+      source: poolSource,
+      lastUpdated,
       models: acc.quota.models as PricingCatalogModelInput[],
     });
   }

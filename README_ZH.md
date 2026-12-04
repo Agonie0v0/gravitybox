@@ -90,7 +90,7 @@
     </tr>
     <tr>
       <td><b>零改包汉化</b></td>
-      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.36.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
+      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.38.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
     </tr>
     <tr>
       <td><b>双周期配额</b></td>
@@ -102,7 +102,7 @@
     </tr>
     <tr>
       <td><b>费用与速率</b></td>
-      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、双端日历自定义区间与请求明细导出（<code>#35</code>）。</td>
+      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、官方 <b>5h / 本周配额周期</b> 筛选与 <b>100% 满额等效估算</b>、自然日历预设及 JSON/CSV 请求明细导出（<code>#35</code>）。</td>
     </tr>
     <tr>
       <td><b>免 TUN 代理</b></td>
@@ -174,7 +174,7 @@
 
 - **对话统计**：拆分模型与工具累计耗时（合并并行工具重叠时间），展示全局平均与最近一步 TTFT / TPS 及子智能体运行步数。
 - **Token 用量**：细分为未缓存输入、缓存读取、缓存写入与输出（支持时拆分 `思维链 / 回复`），按当时费率折算等效 API 费用（含未定价模型显示 `≥ $X`）与缓存节省。
-- **当前上下文**：单行标题融合当前模型名与角色徽章（`规划` / `执行`），展示双色进度条（缓存复用 vs. 新增输入）、本步输出、模型历史峰值及统一 **曾用模型上下文** 列表（在截断/回退场景下保留历史编排器角色）。
+- **当前上下文**：单行标题融合当前模型名与角色徽章（`规划` / `执行`），展示双色进度条（缓存复用 vs. 新增输入）、本步缓存复用、上下文压缩次数、本步输出、模型历史峰值及统一 **曾用模型上下文** 列表（在截断/回退场景下保留历史编排器角色）。
 
 </details>
 
@@ -294,7 +294,7 @@ irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win
 
 </details>
 
-- **macOS (Intel `x86_64`)**：仅支持本机源码构建 — 在源码目录运行 `npm ci && npm run package:mac`。
+- **macOS (Intel `x86_64`)**：仅支持本机源码构建 — 需 Node 22 与 Xcode CLT（未装 Chrome 时先运行 `node tools/setup-test-browser.mjs`），再执行 `npm ci && npm run package:mac`。
 - **连接、升级与卸载**：从 **GravityBox** 内打开 Antigravity（若已从外部启动且未开调试端口，点击 **「安全重启以连接」** 即可优雅重连）。升级保留本地数据（macOS 位于 `~/Library/Application Support/GravityBox`，Windows 位于 `%APPDATA%\GravityBox`）；卸载不会影响官方 Antigravity 文件。
 
 ---
@@ -323,7 +323,7 @@ irm https://raw.githubusercontent.com/Enzoo404/gravitybox/main/tools/install-win
     </tr>
     <tr>
       <td><b>脱敏与清理</b></td>
-      <td>一键脱敏界面昵称、邮箱与弹窗提示（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（<code>IFileOperation</code>）并支持还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
+      <td>一键脱敏界面昵称、邮箱、弹窗提示与请求明细导出（<code>⇧⌘M</code> / <code>Ctrl+Shift+M</code>），删号同步清理关联恢复快照；缓存清理仅移入系统废纸篓 / 回收站（<code>IFileOperation</code>）并支持还原。详见 <a href="./SECURITY.md"><code>SECURITY.md</code></a>。</td>
     </tr>
   </tbody>
 </table>
@@ -352,7 +352,7 @@ flowchart LR
   <a href="https://github.com/Enzoo404/gravitybox/actions/workflows/ci-windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/Enzoo404/gravitybox/ci-windows.yml?branch=main&style=flat-square&logo=github&label=Windows%20CI" alt="Windows CI Status"></a>
 </p>
 
-依赖 **Node.js `>=22.15.0 <23`**，macOS 需 **Xcode Command Line Tools**，Windows 需 **Rust + MSVC + WebView2**（构建 `.exe` 安装包另需 NSIS）。完整研发与发布规范见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`PROJECT.md`](./PROJECT.md)。
+依赖 **Node.js `>=22.15.0 <23`**，macOS 需 **Xcode Command Line Tools**（运行 `verify` / `package:mac` 浏览器回归另需已安装 **Google Chrome** 或先执行 `node tools/setup-test-browser.mjs`），Windows 需 **Rust + MSVC + WebView2**（构建 `.exe` 安装包另需 NSIS）。完整研发与发布规范见 [`CONTRIBUTING.md`](./CONTRIBUTING.md) 与 [`PROJECT.md`](./PROJECT.md)。
 
 ```bash
 git clone https://github.com/Enzoo404/gravitybox.git && cd gravitybox && npm ci
@@ -370,7 +370,7 @@ gravitybox/
 ├── windows/      # 同仓隔离的 Windows x64 客户端（win-helper Rust Win32 助手 + Tauri 2 / React 桌面端）
 ├── runtime/      # CDP 注入脚本（DOM 增量翻译、保护守卫与双语 Telemetry HUD）
 ├── dict/         # 分层词典与本地覆盖配置
-├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.36.0）
+├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.38.0）
 ├── assets/       # 图标、i18n 语言包、模型目录、时序价格表与 Retina 实机截图
 ├── test/         # 单元/集成、无头 Chromium 回归、跨平台隔离及原生 Swift UI 测试套件
 └── tools/        # 发布完整性校验、隐私/文档检查、打包脚本、冒烟测试与安装器脚本
@@ -399,7 +399,7 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 <details>
 <summary><b>Antigravity 2.0 升级后，零改包汉化为什么不用重打 <code>app.asar</code> 补丁？</b></summary>
 
-GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.36.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
+GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.38.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
 
 </details>
 
@@ -437,7 +437,7 @@ GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完
 
 请阅读 [`CONTRIBUTING.md`](./CONTRIBUTING.md)、[`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)、[`SECURITY.md`](./SECURITY.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)，欢迎在 [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues) 提交讨论。
 
-**致谢**：贡献者 `@Agonie0v0`、`@lvyandev` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
+**致谢**：贡献者 `@Agonie0v0`、`@lvyandev`、`@dysonkai`、`@Allenbayern`、`@willingning-coder`、`@YangFuting`、`@MongoRolls` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
 
 <p align="center">
   <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 第三方许可见 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · 与 Google、Apple 或 Microsoft 官方无从属或背书关系。</sub>

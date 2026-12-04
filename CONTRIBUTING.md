@@ -26,7 +26,7 @@ GravityBox 以 macOS 原生体验（`native/`）为核心主线，同时通过 `
 - **Node.js**：`>=22.15.0 <23`（推荐使用 nvm 或 fnm 管理）；macOS 请使用与构建架构匹配的 Node.js
 - **Swift / Xcode CLI Tools**（macOS）：系统自带 `swiftc`（Xcode Command Line Tools）
 - **Rust / Tauri 2 / NSIS**（Windows 可选）：`cargo` / `rustc`、WebView2 与 MSVC 构建工具（仅打安装程序时需 NSIS）
-- **Google Chrome**：用于运行基于 CDP 的无头浏览器回归套件（`/Applications/Google Chrome.app`）
+- **测试浏览器（macOS 完整门禁 / `package:mac` 必需）**：已安装 **Google Chrome**（`/Applications/Google Chrome.app`），或在干净环境下先执行 `node tools/setup-test-browser.mjs` 下载固定版本 Chrome Headless Shell（也可通过 `CHROME_BIN` 显式指定）
 
 运行以下命令可自动诊断本地环境是否满足要求：
 ```bash
@@ -114,7 +114,7 @@ npm run test:win        # 编译后端并运行快速测试、Win32 Helper 与 T
 npm run package:win     # 构建 Windows 自包含 .zip（附加 --installer 生成用户级 NSIS .exe）
 npm run smoke:win       # 校验已打包 Windows 便携包/安装器与 Named Pipe IPC 闭环
 ```
-Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package-windows.yml`（`windows-latest`）独立承载，不阻塞 macOS CI 与正式版发布门禁。
+Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package-windows.yml`（`windows-latest`）独立承载，不阻塞日常 macOS PR/CI 与草稿 DMG 构建；正式公开双端 Release 前须通过同提交双端 CI（`ci.yml` + `ci-windows.yml`）与 Windows 安装器冒烟（详见第 7 节）。
 
 ---
 
@@ -147,15 +147,15 @@ Windows 端由 `.github/workflows/ci-windows.yml` 与 `.github/workflows/package
 开发包先使用单独的 macOS 测试用户验证。仅改 App 名称不能隔离正式账号、钥匙串和数据；不要直接覆盖日常使用的正式版。
 
 1. 版本 PR 统一更新 `package.json`、`package-lock.json`、Windows 清单（`windows/app/package.json`、`windows/app/package-lock.json`、`windows/app/src-tauri/tauri.conf.json`、`windows/app/src-tauri/Cargo.toml`、`windows/win-helper/Cargo.toml` 及对应 `Cargo.lock`）的项目版本以及 `CHANGELOG.md`、`README.md`、`README_ZH.md`、`PROJECT.md`、`SECURITY.md` 等相关说明文档（可用 `node tools/check-docs.mjs --source-only` 一次性校验）。凡由外部贡献者提交 PR 或提报 Issue 推动的变更与修复（即使最终代码由维护者编写修复），均须在 `CHANGELOG.md` 与 `README` 中标明编号并致谢对应贡献者。完整门禁及合并后 main CI 均通过后，再确定发布提交。
-2. 推送指向该提交的 `vX.Y.Z` 标签，触发 **Release** 工作流（自动完成校验、macOS DMG 打包与 `smoke-test-mac-package.mjs` 实运行冒烟测试）；也可手动输入已存在的标签。当前仅支持数字正式版本，次版本与修订号各不超过 99。Windows 预构建产物（`.zip` 与用户级 NSIS `-setup.exe`）由维护者通过 `Package Windows (Artifact Only)` 工作流产出（默认自动执行 `smoke-test-win-package.mjs` 冒烟测试），并在社区真机验收后随 Release 附挂发布，终端用户无需本地编译。
+2. 推送指向该提交的 `vX.Y.Z` 标签，触发 **Release** 工作流（自动完成校验、macOS DMG 打包与 `smoke-test-mac-package.mjs` 实运行冒烟测试）；也可手动输入已存在的标签。当前仅支持数字正式版本，次版本与修订号各不超过 99。Windows 预构建产物（`.zip` 与用户级 NSIS `-setup.exe`）由维护者通过 `Package Windows (Artifact Only)` 工作流产出（`ref` 填写同一个发布标签或已验收提交 SHA，并核对构建日志中的实际提交。默认自动执行 `smoke-test-win-package.mjs` 冒烟测试），并在社区真机验收后随 Release 附挂发布，终端用户无需本地编译。
 3. 工作流验证标签、提交、项目版本、包内版本、源码摘要和 DMG 校验文件，然后创建**草稿 Release**，不会自动公开。已有 Release（含草稿）会被拒绝，不覆盖任何附件。
 4. 从草稿下载 DMG、`.dmg.sha256` 和 `release-manifest.json`，校验 DMG，并实际验证全新安装、从上一正式版升级及账号/设置保留；按变更范围补充实际功能验收。记录实际验收文件的完整 SHA-256。
-5. 在 Actions 中从 `main` 运行 **Publish Accepted Release**，填写标签和上述 SHA-256，并勾选验收确认。流程重新下载已有附件，核对文件哈希、清单、远端附件摘要与标签提交后，仅把原草稿转为公开版本，**不重新构建**。
+5. 将 Windows ZIP、安装器、各自的 SHA-256 文件和 `release-manifest-win.json`（含安装器冒烟通过记录 `installerSmokePassed: true`）上传到同一草稿，合计八件。在 Actions 中从 `main` 运行 **Publish Accepted Release**，填写标签和上述 DMG SHA-256（可选填写实机验收的 Windows 安装器 SHA-256），并勾选验收确认。流程核验同提交双端 CI（`ci.yml` + `ci-windows.yml`）成功结论、从标签干净源码树重算双端源码摘要、核对全部八件附件与清单及 Windows 安装器冒烟记录后，仅把原草稿转为公开版本，**不重新构建**。
 6. 你日常使用的正式版也从该 Release 安装；已发布版本不移动标签、不替换包，修正使用新版本号。
 
 CI 与构建草稿的验证日志保留为 Actions artifacts（7 天）。如草稿上传中断，先检查已存在的草稿和附件；重跑不会自动删除草稿或覆盖文件，也不能将不完整草稿直接发布。需要重建时由维护者确认如何处理该未公开草稿，或改用新版本号。
 
-要只读核对已有草稿，可从 `main` 手动运行 **Release**，填写标签并勾选 `inspect_only`。此模式不构建、不上传、不公开；草稿通过带权限的 Release 分页列表查找，不能用只返回正式版本的按标签接口判断其是否存在。
+要只读检查双端草稿，可从 `main` 手动运行 **Release**，填写标签并勾选 `inspect_only`。该流程检查八件附件并下载校验。草稿通过带权限的 Release 分页列表查找。
 
 GitHub 只向具备仓库推送权限的身份列出草稿，因此该检查 job 的临时令牌需要 `contents: write`；“只读”指检查脚本实际只执行 GET 查询，不代表令牌本身只有读取权限。权限仅限该 job，不调整全局工作流权限或用户凭据。
 

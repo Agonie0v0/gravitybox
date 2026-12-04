@@ -10,12 +10,24 @@ private func gbResolvedSRGB(_ color: NSColor, _ appearance: NSAppearance) -> NSC
     return resolved
 }
 
-/// 胶囊 tint：浅色下按“同色 14% 胶囊底”把文字色压暗到 ≥4.5:1；深色保持原色。
+/// 胶囊 tint：浅色下按“同色 14% 胶囊底”把文字色压暗到 ≥4.5:1；深色下按暗卡底色把过暗文字提亮到 ≥4.5:1。
 func readablePillTint(_ color: NSColor, fillAlpha: CGFloat = 0.14) -> NSColor {
     NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua { return gbResolvedSRGB(color, appearance) }
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let base = gbResolvedSRGB(color, appearance)
         var r = base.redComponent, g = base.greenComponent, b = base.blueComponent
+        if isDark {
+            let darkCardLuminance: CGFloat = gbLuminance(0.14, 0.14, 0.15)
+            for _ in 0..<24 {
+                let luminance = gbLuminance(r, g, b)
+                let background = (1 - fillAlpha) * darkCardLuminance + fillAlpha * luminance
+                if (luminance + 0.05) / (background + 0.05) >= 4.5 { break }
+                r += (1.0 - r) * 0.18
+                g += (1.0 - g) * 0.18
+                b += (1.0 - b) * 0.18
+            }
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
+        }
         let cardLuminance: CGFloat = 1.0 // Design.card 浅色 #FFFFFF
         for _ in 0..<24 {
             let luminance = gbLuminance(r, g, b)
@@ -72,7 +84,13 @@ final class PillBadge: NSView {
         tint = color; super.init(frame: .zero)
         label.setAccessibilityElement(false); label.stringValue = title; updateLabelTextColor(); label.lineBreakMode = .byTruncatingTail
         addSubview(label); label.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8), label.topAnchor.constraint(equalTo: topAnchor, constant: 2.5), label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2.5)])
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 2.5),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -2.5)
+        ])
         setAccessibilityElement(true); setAccessibilityRole(.staticText); setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -486,15 +504,26 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
         titleView = titleLabel
     }
     var labels: [NSView] = [titleView]
+    var subLabelRef: NSTextField?
     if !subtitle.isEmpty {
         let sub = text(subtitle, size: 11, color: Design.secondary, wrap: true)
-        sub.maximumNumberOfLines = 1
-        sub.lineBreakMode = .byTruncatingTail
+        sub.maximumNumberOfLines = 2
+        sub.lineBreakMode = .byWordWrapping
+        sub.usesSingleLineMode = false
+        sub.cell?.wraps = true
+        sub.cell?.truncatesLastVisibleLine = true
+        sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sub.setContentCompressionResistancePriority(.required, for: .vertical)
         labels.append(sub)
+        subLabelRef = sub
     }
     let captions = vertical(labels, spacing: 2)
     captions.alignment = .leading
+    captions.setContentHuggingPriority(.defaultLow, for: .horizontal)
     captions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    if let sub = subLabelRef {
+        fillWidth(sub, in: captions)
+    }
     control.setContentHuggingPriority(.required, for: .horizontal)
     control.setContentCompressionResistancePriority(.required, for: .horizontal)
     let iconBox = tintedIconBox(
@@ -526,7 +555,9 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
             iconView.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
         ])
     }
-    let row = horizontal([iconBox, captions, flexibleSpace(), control], spacing: 11)
+    let spacer = flexibleSpace()
+    spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+    let row = horizontal([iconBox, captions, spacer, control], spacing: 11)
     row.alignment = .centerY
     return row
 }

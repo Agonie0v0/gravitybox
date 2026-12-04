@@ -107,6 +107,7 @@ export class CdpHudBridge implements ICdpHudBridge {
   private readonly pendingPaneRefreshForce = new Map<string, boolean>();
   private readonly clientEventHandlers = new Set<(event: HudClientEvent) => void>();
   private pollTimer: NodeJS.Timeout | null = null;
+  private pollTimerDueAt = 0;
   private localPollInFlight = false;
   private lastLocalPollStartedAt = 0;
   private readonly remotePollTokenByTarget = new Map<string, number>();
@@ -132,12 +133,96 @@ export class CdpHudBridge implements ICdpHudBridge {
       });
     const interval = options?.pollIntervalMs ?? 250;
     this.basePollIntervalMs = interval;
-    if (interval > 0) {
-      this.pollTimer = setInterval(() => {
-        void this.pollActiveSessions(false);
-      }, interval);
-      this.pollTimer.unref?.();
+  }
+
+  private clearPollTimer(): void {
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
     }
+    this.pollTimerDueAt = 0;
+  }
+
+  private computeNextPollDelayMs(now: number): number | null {
+    if (this.disposed || this.basePollIntervalMs <= 0 || this.activePanes.size === 0) {
+      return null;
+    }
+    let hasLocal = false;
+    let anyLocalActive = false;
+    const remoteActiveByTarget = new Map<string, boolean>();
+    for (const pane of this.activePanes.values()) {
+      const target = this.targets.get(pane.targetId);
+      if (!target) continue;
+      const isPaneActive = Boolean(
+        pane.isStreaming ||
+        pane.isSubagentRunning ||
+        (pane.lastActivityAt && now - pane.lastActivityAt < ACTIVITY_GRACE_WINDOW_MS)
+      );
+      if (target.sourceKind === 'remote') {
+        remoteActiveByTarget.set(
+          pane.targetId,
+          Boolean(remoteActiveByTarget.get(pane.targetId) || isPaneActive)
+        );
+      } else {
+        hasLocal = true;
+        if (isPaneActive) anyLocalActive = true;
+      }
+    }
+    if (!hasLocal && remoteActiveByTarget.size === 0) {
+      return null;
+    }
+    let minDelay = Number.POSITIVE_INFINITY;
+    const floorMs = Math.min(50, this.basePollIntervalMs);
+    if (hasLocal && !this.localPollInFlight) {
+      const localInterval = anyLocalActive
+        ? Math.min(this.basePollIntervalMs, 300)
+        : Math.max(this.basePollIntervalMs, 1000);
+      const remaining = this.lastLocalPollStartedAt > 0
+        ? Math.max(floorMs, this.lastLocalPollStartedAt + localInterval - now)
+        : localInterval;
+      minDelay = Math.min(minDelay, remaining);
+    }
+    for (const [targetId, anyRemoteActive] of remoteActiveByTarget.entries()) {
+      if (this.remotePollTokenByTarget.has(targetId)) continue;
+      const remoteInterval = anyRemoteActive
+        ? REMOTE_ACTIVE_POLL_INTERVAL_MS
+        : REMOTE_IDLE_POLL_INTERVAL_MS;
+      const lastStarted = this.lastRemotePollStartedAtByTarget.get(targetId) ?? 0;
+      const remaining = lastStarted > 0
+        ? Math.max(floorMs, lastStarted + remoteInterval - now)
+        : remoteInterval;
+      minDelay = Math.min(minDelay, remaining);
+    }
+    if (!Number.isFinite(minDelay)) return null;
+    return Math.max(floorMs, Math.min(REMOTE_IDLE_POLL_INTERVAL_MS, Math.ceil(minDelay)));
+  }
+
+  private scheduleNextPoll(rescheduleIfSooner = false): void {
+    const now = Date.now();
+    const delayMs = this.computeNextPollDelayMs(now);
+    if (delayMs === null) {
+      this.clearPollTimer();
+      return;
+    }
+    const targetDueAt = now + delayMs;
+    if (this.pollTimer !== null) {
+      if (!rescheduleIfSooner || targetDueAt >= this.pollTimerDueAt - 20) {
+        return;
+      }
+      this.clearPollTimer();
+    }
+    this.pollTimerDueAt = targetDueAt;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      this.pollTimerDueAt = 0;
+      this.dispatchDuePolls(false);
+      this.scheduleNextPoll(false);
+    }, delayMs);
+    this.pollTimer.unref?.();
+  }
+
+  public isPollTimerScheduled(): boolean {
+    return this.pollTimer !== null;
   }
 
   private buildRemoteCacheKey(remoteKey: string, origin: string, conversationId: string): string {
@@ -205,6 +290,7 @@ export class CdpHudBridge implements ICdpHudBridge {
         pane.lastMetricsKey = '';
       }
     }
+    this.scheduleNextPoll(true);
     try {
       await cdp.send('Runtime.addBinding', {
         name: HUD_BRIDGE_BINDING_NAME,
@@ -230,12 +316,14 @@ export class CdpHudBridge implements ICdpHudBridge {
         this.pendingPaneRefreshForce.delete(key);
       }
     }
+    this.scheduleNextPoll(false);
   }
 
   public clearActivePanes(): void {
     this.activePanes.clear();
     this.inFlightPaneRefreshes.clear();
     this.pendingPaneRefreshForce.clear();
+    this.clearPollTimer();
   }
 
   /**
@@ -283,6 +371,7 @@ export class CdpHudBridge implements ICdpHudBridge {
         }
         this.pendingPaneRefreshForce.delete(legacyKey);
       }
+      this.scheduleNextPoll(false);
       return;
     }
 
@@ -372,6 +461,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     };
 
     this.activePanes.set(paneKey, session);
+    this.scheduleNextPoll(true);
     void this.refreshPaneMetrics(paneKey, true).catch(() => {});
   }
 
@@ -490,12 +580,14 @@ export class CdpHudBridge implements ICdpHudBridge {
         metrics.activityPhase ?? (session.foregroundStreaming ? 'generating' : 'idle');
       if (session.foregroundStreaming || metrics.isStreaming || metrics.isSubagentRunning) {
         session.lastActivityAt = Date.now();
+        this.scheduleNextPoll(true);
       }
       if (metrics.availability === 'partial' || metrics.availability === 'cached') {
         const attempts = session.autoHealAttempts ?? 0;
         if (attempts < 5) {
           session.autoHealAttempts = attempts + 1;
           session.lastActivityAt = Date.now();
+          this.scheduleNextPoll(true);
         }
       } else {
         session.autoHealAttempts = 0;
@@ -960,7 +1052,7 @@ export class CdpHudBridge implements ICdpHudBridge {
     const target = this.targets.get(targetId);
     if (!target) return false;
     const contextId = target.getContextId();
-    if (contextId === undefined) return false;
+    if (typeof contextId !== 'number' || !Number.isSafeInteger(contextId) || contextId <= 0) return false;
     const serialized = JSON.stringify(metrics);
     try {
       const accepted = await target.cdp.evaluate(
@@ -974,14 +1066,8 @@ export class CdpHudBridge implements ICdpHudBridge {
     }
   }
 
-  /**
-   * 定时增量轮询所有活跃会话：
-   * - 本机窗口与各远端窗口完全独立调度（慢远端绝不阻塞本机轮询）
-   * - 本机：活跃/15s宽限期 300ms，空闲 1000ms
-   * - 远端：活跃/15s宽限期 1000ms，空闲 5000ms
-   */
-  public async pollActiveSessions(force = true): Promise<void> {
-    if (this.disposed || this.activePanes.size === 0) return;
+  private dispatchDuePolls(force = false): Promise<unknown>[] {
+    if (this.disposed || this.activePanes.size === 0) return [];
     const now = Date.now();
     const localPaneKeys: string[] = [];
     const remotePaneKeysByTarget = new Map<string, string[]>();
@@ -1020,12 +1106,15 @@ export class CdpHudBridge implements ICdpHudBridge {
       if (shouldPollLocal) {
         this.localPollInFlight = true;
         this.lastLocalPollStartedAt = now;
-        tasks.push(
-          Promise.allSettled(localPaneKeys.map((paneKey) => this.refreshPaneMetrics(paneKey, false)))
-            .finally(() => {
-              this.localPollInFlight = false;
-            })
-        );
+        const localTask = Promise.allSettled(
+          localPaneKeys.map((paneKey) => this.refreshPaneMetrics(paneKey, false))
+        ).finally(() => {
+          this.localPollInFlight = false;
+          if (!this.disposed) {
+            this.scheduleNextPoll(true);
+          }
+        });
+        tasks.push(localTask);
       }
     }
 
@@ -1052,17 +1141,31 @@ export class CdpHudBridge implements ICdpHudBridge {
         const pollToken = ++this.pollTokenCounter;
         this.remotePollTokenByTarget.set(targetId, pollToken);
         this.lastRemotePollStartedAtByTarget.set(targetId, now);
-        tasks.push(
-          Promise.allSettled(paneKeys.map((paneKey) => this.refreshPaneMetrics(paneKey, false)))
-            .finally(() => {
-              if (this.remotePollTokenByTarget.get(targetId) === pollToken) {
-                this.remotePollTokenByTarget.delete(targetId);
-              }
-            })
-        );
+        const remoteTask = Promise.allSettled(
+          paneKeys.map((paneKey) => this.refreshPaneMetrics(paneKey, false))
+        ).finally(() => {
+          if (this.remotePollTokenByTarget.get(targetId) === pollToken) {
+            this.remotePollTokenByTarget.delete(targetId);
+          }
+          if (!this.disposed) {
+            this.scheduleNextPoll(true);
+          }
+        });
+        tasks.push(remoteTask);
       }
     }
 
+    return tasks;
+  }
+
+  /**
+   * 定时增量轮询所有活跃会话：
+   * - 本机窗口与各远端窗口完全独立调度（慢远端绝不阻塞本机轮询）
+   * - 本机：活跃/15s宽限期 300ms，空闲 1000ms
+   * - 远端：活跃/15s宽限期 1000ms，空闲 5000ms
+   */
+  public async pollActiveSessions(force = true): Promise<void> {
+    const tasks = this.dispatchDuePolls(force);
     if (tasks.length > 0) {
       await Promise.allSettled(tasks);
     }
@@ -1110,10 +1213,7 @@ export class CdpHudBridge implements ICdpHudBridge {
 
   public dispose(): void {
     this.disposed = true;
-    if (this.pollTimer) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
+    this.clearPollTimer();
     this.targets.clear();
     this.activePanes.clear();
     this.remoteSessionCache.clear();

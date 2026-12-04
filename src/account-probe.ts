@@ -41,6 +41,7 @@ export type ExecFileLike = (
 
 export type ProbeLiveLanguageServerOptions = {
   forceRefresh?: boolean;
+  identityOnly?: boolean;
   execFileImpl?: ExecFileLike;
   lsInspectImpl?: () => Promise<Win32LsProcess[]>;
 };
@@ -630,26 +631,28 @@ export async function probeLiveLanguageServerOnce(
     }
 
     let quotaSummaryData: any = null;
-    if (fetchImpl !== globalThis.fetch) {
-      try {
-        const respQ = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
-          body: '{}',
-        });
-        if (respQ.ok) {
-          const qRes = await respQ.json() as any;
-          quotaSummaryData = qRes.response || qRes;
-        }
-      } catch {}
-    } else {
-      const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
-      // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
-      const summaryTimeoutMs = options?.forceRefresh === true ? 4500 : 2200;
-      try {
-        const qRes = await localRpcFetch(activeProtocol, port, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', csrfToken, reqBody, summaryTimeoutMs);
-        quotaSummaryData = qRes?.response || qRes;
-      } catch {}
+    if (options?.identityOnly !== true) {
+      if (fetchImpl !== globalThis.fetch) {
+        try {
+          const respQ = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
+            body: '{}',
+          });
+          if (respQ.ok) {
+            const qRes = await respQ.json() as any;
+            quotaSummaryData = qRes.response || qRes;
+          }
+        } catch {}
+      } else {
+        const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
+        // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
+        const summaryTimeoutMs = options?.forceRefresh === true ? 4500 : 2200;
+        try {
+          const qRes = await localRpcFetch(activeProtocol, port, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', csrfToken, reqBody, summaryTimeoutMs);
+          quotaSummaryData = qRes?.response || qRes;
+        } catch {}
+      }
     }
 
     return buildLiveProbeResultFromRpc(userStatusData, quotaSummaryData, mappers);

@@ -483,5 +483,156 @@ describeContractGroup("连接与控制 · debug-port-missing", { concurrency: fa
     assert.equal(preflight.pid, process.pid);
     assert.equal(maintenanceEvalCalls, 1, '必须实际调用 maintenanceState 并容错抛错');
   });
+
+  test('D5-1: transitionActiveSessionsToHudOnly 遇到不允许 URL 时不在 updateChain 内自等 detach 死锁', async () => {
+    const ctrl = new Controller({
+      appPath: '/tmp/gb-d5-1-nonexistent.app',
+      profile: '/tmp/gb-d5-1-profile',
+      dictionary: dictionaryFromEntries({ Settings: '设置' }),
+      hudEnabled: true,
+      discoverEndpoint: async () => undefined,
+      isAppRunning: async () => false,
+      onStatus: () => {},
+    });
+    let closed = false;
+    let evalCalls = 0;
+    const mockSession = {
+      targetId: 'disallowed-page-1',
+      url: 'https://127.0.0.1:19002/c/_new',
+      contextId: 17,
+      navigationGeneration: 0,
+      sourceKind: 'local',
+      detaching: false,
+      updateChain: Promise.resolve(),
+      cdp: {
+        evaluate: async () => {
+          evalCalls += 1;
+          return undefined;
+        },
+        send: async (method) => {
+          if (method === 'Page.getFrameTree') {
+            return { frameTree: { frame: { id: 'main', url: 'https://external.example.com/blocked' } } };
+          }
+          return {};
+        },
+        close: () => {
+          closed = true;
+        },
+      },
+    };
+    ctrl.pages.set('disallowed-page-1', mockSession);
+
+    try {
+      let timedOut = false;
+      await Promise.race([
+        ctrl.pause(),
+        new Promise((_, reject) => setTimeout(() => {
+          timedOut = true;
+          reject(new Error('transitionActiveSessionsToHudOnly deadlocked on detach'));
+        }, 1500)),
+      ]);
+      assert.equal(timedOut, false, 'pause/transitionActiveSessionsToHudOnly 不得死锁');
+      assert.equal(ctrl.pages.has('disallowed-page-1'), false, '非允许目标页面应被剥离并删除');
+      assert.equal(closed, true, '非允许目标页面的 CDP 连接应关闭');
+      assert.equal(evalCalls >= 1, true, 'detach 应执行清理评估');
+    } finally {
+      await ctrl.stop();
+    }
+  });
+
+  test('D5-2: probeRemoteSessions 在并发升级探测时循环重检 existingInFlight，不产生重复 RPC', async () => {
+    const ctrl = new Controller({
+      appPath: '/tmp/gb-d5-2-nonexistent.app',
+      profile: '/tmp/gb-d5-2-profile',
+      dictionary: dictionaryFromEntries({ Settings: '设置' }),
+      discoverEndpoint: async () => undefined,
+      isAppRunning: async () => false,
+      onStatus: () => {},
+    });
+    const probeCalls = [];
+    let resolveFirstProbe;
+    let resolveSecondProbe;
+    let callIdx = 0;
+    const remoteSession = {
+      targetId: 'ssh-race-1',
+      url: 'https://127.0.0.1:19003/c/_new',
+      contextId: 21,
+      sourceKind: 'remote',
+      remoteKey: 'remote-race-key',
+      environmentId: 'ssh:race-host',
+      hostLabel: 'race-host',
+      detaching: false,
+      lastFocusedAt: Date.now(),
+      rpcClient: {
+        probeUserAndQuota: ({ includeQuota }) => {
+          callIdx += 1;
+          probeCalls.push({ callIdx, includeQuota });
+          if (callIdx === 1) {
+            return new Promise((resolve) => {
+              resolveFirstProbe = () => resolve({
+                ok: true,
+                data: { email: 'user@example.invalid', name: 'Tester', tier: 'pro', accountType: 'standard' },
+              });
+            });
+          }
+          return new Promise((resolve) => {
+            resolveSecondProbe = () => resolve({
+              ok: true,
+              data: {
+                email: 'user@example.invalid',
+                name: 'Tester',
+                tier: 'pro',
+                accountType: 'standard',
+                quota: { models: [], last_updated: Date.now() },
+              },
+            });
+          });
+        },
+      },
+      cdp: { evaluate: async () => undefined, close: () => {} },
+    };
+    ctrl.pages.set('ssh-race-1', remoteSession);
+
+    try {
+      const p1 = ctrl.probeRemoteSessions({ includeQuota: false, force: true });
+      while (probeCalls.length < 1) await new Promise((r) => setTimeout(r, 5));
+
+      const p2 = ctrl.probeRemoteSessions({ includeQuota: true });
+      const p3 = ctrl.probeRemoteSessions({ includeQuota: true });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(probeCalls.length, 1, '首轮探测进行中时并发调用必须等待 existingInFlight');
+
+      resolveFirstProbe();
+      await p1;
+      while (probeCalls.length < 2) await new Promise((r) => setTimeout(r, 5));
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(probeCalls.length, 2, '多个等待 includeQuota:true 的并发调用必须复用同一轮升级探测，禁止重复 RPC');
+      assert.equal(probeCalls[1].includeQuota, true);
+
+      resolveSecondProbe();
+      await Promise.all([p2, p3]);
+    } finally {
+      await ctrl.stop();
+    }
+  });
+
+  test('D5-3: fetchRemoteBundleHashViaCdp 拒绝 0 与负数等非正整数 contextId', async () => {
+    const { fetchRemoteBundleHashViaCdp } = await import('../dist/bundle.js');
+    let evalCalls = 0;
+    for (const badCtxId of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(() =>
+        fetchRemoteBundleHashViaCdp(
+          {
+            evaluate: async () => {
+              evalCalls += 1;
+              return { hash: '0'.repeat(64), bytes: 1 };
+            },
+          },
+          badCtxId
+        )
+      );
+    }
+    assert.equal(evalCalls, 0);
+  });
 });
 

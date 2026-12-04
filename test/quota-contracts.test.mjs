@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { AccountsManager, formatResetCountdown, refreshResetDescription, accountCredentialReadiness, generateDeviceProfile, MockKeychainAdapter, syncAccountToKeychain, resolveQuotaStaleSeconds, hasExpiredQuotaWindow } from "../dist/accounts.js";
 import { buildLiveProbeResultFromRpc } from "../dist/account-probe.js";
 import { buildDashboardAggregate, mergeLiveQuotaWithSaved } from "../dist/main.js";
+import { EnvironmentRegistry } from "../dist/ipc-projections.js";
 import { normalizeIndependentArgonQuota } from "../dist/quota.js";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
@@ -1322,4 +1323,127 @@ test('P1-13: OAuth 429/503/invalid_client 保留快照且不影响备用推荐�
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+});
+
+test('D3-4: EnvironmentRegistry 稳定配额签名覆盖 is_forbidden 与 forbidden_reason 变化', () => {
+  const registry = new EnvironmentRegistry();
+  const baseQuota = (isForbidden, forbiddenReason) => ({
+    last_updated: 1_750_000_000,
+    is_forbidden: isForbidden,
+    forbidden_reason: forbiddenReason,
+    model_forwarding_rules: {},
+    subscription_tier: 'PRO',
+    models: [
+      {
+        name: 'gemini-3.8-flash',
+        percentage: 80,
+        percentage_known: true,
+        reset_time: '2026-12-01T12:00:00Z',
+        reset_countdown: '4h 59m',
+      },
+    ],
+  });
+
+  const sharedOverview = (countdownText) => ({
+    subscriptionTier: 'PRO',
+    lastUpdated: 1_750_000_000,
+    fiveHourRemaining: 80,
+    weeklyRemaining: 75,
+    resetTime: 1_750_018_000,
+    resetCountdown: countdownText,
+    staleGroups: [],
+    isStale: false,
+    models: [
+      {
+        name: 'gemini-3.8-flash',
+        percentage: 80,
+        percentage_known: true,
+        reset_time: '2026-12-01T12:00:00Z',
+        reset_countdown: countdownText,
+      },
+    ],
+    familyWindows: null,
+    argonStatus: null,
+    carbonStatus: null,
+    standaloneModels: [],
+    projectedQuotaGroups: [],
+    refreshState: { complete: true },
+    quotaWarnings: [],
+    quotaWarningCodes: [],
+  });
+
+  const makeInput = ({ localForbidden, localReason, remoteForbidden, remoteReason, countdownText = '4h 59m' }) => ({
+    nowMs: 1_750_000_000_000,
+    localWindowCount: 1,
+    localFocusedAt: 1_750_000_000_000,
+    focusedEnvironmentId: 'local',
+    remoteSyncRevision: 1,
+    localAccount: {
+      email: 'local@example.invalid',
+      name: 'Local',
+      tier: 'PRO',
+      observedAtSec: 1_750_000_000,
+      quota: baseQuota(localForbidden, localReason),
+    },
+    remoteSessions: [
+      {
+        remoteKey: 'ssh:dev@example.invalid',
+        environmentId: 'ssh:dev-box',
+        hostLabel: 'dev-box',
+        targetId: 'target-dev-box',
+        state: 'connected',
+        email: 'ssh@example.invalid',
+        name: 'SSH',
+        tier: 'PRO',
+        matchedLocalAccountId: null,
+        observedAt: 1_750_000_000_000,
+        disconnectedAt: null,
+        lastError: '',
+        windowCount: 1,
+        lastFocusedAt: 1_750_000_000_000,
+        quota: baseQuota(remoteForbidden, remoteReason),
+      },
+    ],
+    getQuotaOverview: () => sharedOverview(countdownText),
+  });
+
+  const s1 = registry.buildSnapshot(makeInput({
+    localForbidden: false,
+    localReason: null,
+    remoteForbidden: false,
+    remoteReason: null,
+    countdownText: '4h 59m',
+  }));
+  const s2 = registry.buildSnapshot(makeInput({
+    localForbidden: false,
+    localReason: null,
+    remoteForbidden: false,
+    remoteReason: null,
+    countdownText: '4h 58m',
+  }));
+  assert.equal(s2.environmentsRevision, s1.environmentsRevision, '仅倒计时文案变化不应抬升 environmentsRevision');
+
+  const s3 = registry.buildSnapshot(makeInput({
+    localForbidden: true,
+    localReason: null,
+    remoteForbidden: false,
+    remoteReason: null,
+  }));
+  assert.ok(s3.environmentsRevision > s2.environmentsRevision, '本机 is_forbidden 翻转必须抬升 environmentsRevision');
+
+  const s4 = registry.buildSnapshot(makeInput({
+    localForbidden: true,
+    localReason: 'ACCOUNT_DISABLED',
+    remoteForbidden: false,
+    remoteReason: null,
+  }));
+  assert.ok(s4.environmentsRevision > s3.environmentsRevision, '本机 forbidden_reason 变化必须抬升 environmentsRevision');
+
+  const s5 = registry.buildSnapshot(makeInput({
+    localForbidden: true,
+    localReason: 'ACCOUNT_DISABLED',
+    remoteForbidden: true,
+    remoteReason: 'SSH_FORBIDDEN',
+  }));
+  assert.ok(s5.environmentsRevision > s4.environmentsRevision, '远端 SSH 节点 is_forbidden / forbidden_reason 变化必须抬升 environmentsRevision');
 });

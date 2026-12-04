@@ -20,7 +20,8 @@ export interface ProxyInfo {
   manualUrl: string;
   effectiveUrl: string | null;
   source: EffectiveProxySource;
-  runningState?: 'matched' | 'missing' | 'mismatch' | 'overridden' | 'unknown' | string;
+  runningState?: 'not_running' | 'matched' | 'missing' | 'mismatch' | 'overridden' | 'unknown' | string;
+  runningActualUrl?: string | null;
 }
 
 export interface ReleaseUpdateCheckReply {
@@ -28,8 +29,10 @@ export interface ReleaseUpdateCheckReply {
   currentVersion?: string;
   latestVersion?: string | null;
   hasUpdate?: boolean;
+  windowsAssetAvailable?: boolean;
   releaseUrl?: string | null;
   publishedAt?: string | null;
+  changelog?: string | null;
   error?: string;
 }
 
@@ -169,10 +172,15 @@ export interface LiveStatus {
   accountsRevision?: string;
   pricingRevision?: string | number;
   runningTasks?: number;
+  windows?: number;
+  connectionError?: string;
+  dictionaryVersion?: string;
+  dictionaryBaseVersion?: string;
   dictionaryError?: string;
   partial?: boolean;
   remoteSessions?: EnvironmentNode[];
   environments?: EnvironmentNode[];
+  environmentsInstanceId?: string;
   environmentsRevision?: string | number;
   remoteSyncRevision?: string | number;
   focusedEnvironmentId?: string;
@@ -221,11 +229,14 @@ export interface ModelUsageRaw {
   thinkingEffort?: string | null;
   thinking_effort?: string | null;
   promptTokens?: number;
+  inputTokens?: number;
   input_tokens?: number;
   candidatesTokens?: number;
   output_tokens?: number;
   cachedTokens?: number;
   cached_tokens?: number;
+  cacheReadTokens?: number;
+  cache_read_tokens?: number;
   cacheWriteTokens?: number;
   cache_write_tokens?: number;
   totalTokens?: number;
@@ -236,10 +247,12 @@ export interface ModelUsageRaw {
   estimated_usd?: number;
   priced?: boolean;
   partiallyPriced?: boolean;
+  partially_priced?: boolean;
   unpricedTokens?: number;
   unpriced_tokens?: number;
   pricingKey?: string;
   pricingStatus?: string;
+  pricing_status?: string;
   pricingProvenance?: Record<string, unknown> | null;
   avgOutputTps?: number | null;
   avg_output_tps?: number | null;
@@ -352,6 +365,8 @@ export interface UsageSummaryReply {
   environmentBreakdown?: EnvironmentShareBreakdown;
   environment_breakdown?: EnvironmentShareBreakdown;
   environmentShareBreakdown?: EnvironmentShareBreakdown;
+  remoteSyncRevision?: string | number;
+  remote_sync_revision?: string | number;
   summary: UsagePeriodSummaryData & {
     priced_models?: number;
     unpriced_models?: number;
@@ -390,20 +405,35 @@ export interface UsageSummaryReply {
   customRange?: {
     startDate: string;
     endDate: string;
+    startSec?: number;
+    endExclusiveSec?: number;
     dayCount: number;
     days?: number;
     isSingleDay: boolean;
+    isExactTimestamp?: boolean;
+    useHourly?: boolean;
+    cycleWindow?: '5h' | 'weekly';
+    cycleFamily?: string;
+    cycleResetTime?: string;
   };
   custom_range?: {
     startDate?: string;
     start_date?: string;
     endDate?: string;
     end_date?: string;
+    startSec?: number;
+    start_sec?: number;
+    endExclusiveSec?: number;
+    end_exclusive_sec?: number;
     dayCount?: number;
     day_count?: number;
     days?: number;
     isSingleDay?: boolean;
     is_single_day?: boolean;
+    isExactTimestamp?: boolean;
+    is_exact_timestamp?: boolean;
+    useHourly?: boolean;
+    use_hourly?: boolean;
   };
   dailyTrends?: DailyTrendRaw[];
   todayHourly?: HourlyPointRaw[];
@@ -512,12 +542,14 @@ export interface DashboardSummaryReply {
     periods?: Partial<Record<FixedUsagePeriodKey, UsageSummaryReply>>;
     environments?: EnvironmentNode[];
     availableEnvironments?: EnvironmentNode[];
+    environmentsInstanceId?: string;
     environmentsRevision?: string | number;
     remoteSyncRevision?: string | number;
     focusedEnvironmentId?: string;
   } | null;
   remoteSessions?: EnvironmentNode[];
   environments?: EnvironmentNode[];
+  environmentsInstanceId?: string;
   environmentsRevision?: string | number;
   remoteSyncRevision?: string | number;
   focusedEnvironmentId?: string;
@@ -585,9 +617,15 @@ export interface UsageEventsReply {
   snapshot_id?: string;
   generated_at?: number;
   period?: string;
+  selectedEnvironmentId?: string;
+  selected_environment_id?: string;
+  selectedAccountId?: string;
+  selected_account_id?: string;
   scope?: string;
   total: number;
   rows: UsageEventRow[];
+  next_cursor?: string | null;
+  has_more?: boolean;
   availability?: string;
 }
 
@@ -613,7 +651,8 @@ export interface MaintenanceSnapshot {
   restorable?: boolean;
   restoredAt?: number;
   snapshotPath?: string;
-  items?: Array<{ name: string; bytes: number; fileCount?: number }>;
+  items?: Array<string | { name: string; bytes?: number; fileCount?: number }>;
+  itemTitles?: string[];
 }
 
 export interface MaintenanceScanReply {
@@ -638,57 +677,54 @@ export interface MaintenanceScanReply {
   latestRestorableSnapshot?: MaintenanceSnapshot | null;
 }
 
+export interface PricingContextTier {
+  thresholdTokens: number;
+  inclusive?: boolean;
+  input: number;
+  output: number;
+  cached: number;
+  cacheWrite?: number;
+}
+
+export interface PricingRateEntry {
+  input?: number;
+  output?: number;
+  cached?: number;
+  cacheWrite?: number;
+  contextTiers?: PricingContextTier[];
+  state?: string;
+  displayName?: string;
+  provenance?: {
+    verification?: string;
+    checkedAt?: string;
+    validUntil?: string;
+    sourceUrl?: string;
+    state?: string;
+  };
+}
+
+export interface PricingCatalogMetaEntry {
+  displayName?: string;
+  availability?: string;
+  availableInTiers?: string[];
+  activeTier?: string;
+  tiers?: string[];
+  hostOrder?: number;
+  state?: string;
+}
+
 export interface PricingPayload {
   ok?: boolean;
   synced?: boolean;
+  version?: string;
   error?: string;
   healedCount?: number;
   healedRecords?: number;
-  prices?: Record<string, {
-    input?: number;
-    output?: number;
-    cached?: number;
-    cacheWrite?: number;
-    state?: string;
-    displayName?: string;
-    provenance?: {
-      verification?: string;
-      checkedAt?: string;
-      validUntil?: string;
-      sourceUrl?: string;
-      state?: string;
-    };
-  }>;
-  retiredPrices?: Record<string, {
-    input?: number;
-    output?: number;
-    cached?: number;
-    cacheWrite?: number;
-    state?: string;
-    displayName?: string;
-    provenance?: {
-      verification?: string;
-      checkedAt?: string;
-      validUntil?: string;
-      sourceUrl?: string;
-      state?: string;
-    };
-  }>;
+  prices?: Record<string, PricingRateEntry>;
+  retiredPrices?: Record<string, PricingRateEntry>;
   pricingStatus?: Record<string, string>;
-  modelCatalogState?: Record<string, {
-    displayName?: string;
-    availability?: string;
-    tiers?: string[];
-    hostOrder?: number;
-    state?: string;
-  }>;
-  catalogState?: Record<string, {
-    displayName?: string;
-    availability?: string;
-    tiers?: string[];
-    hostOrder?: number;
-    state?: string;
-  }>;
+  modelCatalogState?: Record<string, PricingCatalogMetaEntry>;
+  catalogState?: Record<string, PricingCatalogMetaEntry>;
   unpricedLiveModels?: Array<{
     key: string;
     displayName?: string;
@@ -704,6 +740,8 @@ export interface PricingPayload {
     lastSyncAt?: number;
     lastCheckedAt?: number;
     lastCheckAt?: number;
+    lastSyncSuccess?: boolean;
+    lastCheckSuccess?: boolean;
     source?: string;
     sourceUrl?: string;
     enabled?: boolean;

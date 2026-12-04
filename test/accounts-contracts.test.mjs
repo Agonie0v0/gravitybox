@@ -1254,5 +1254,17 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
   assert.equal(clearedKeychainRaw.includes('victim'), false);
   assert.equal(clearedKeychainRaw.includes('1//victim-rt'), false);
 });
+
+test('Core-P2-4: getAccount / saveAccount / deleteAccount 拒绝非字符串与空白账号 ID', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-invalid-id-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const mgr = new AccountsManager(dir);
+
+  for (const badId of [undefined, null, 123, '', '   ', '../escape']) {
+    await assert.rejects(() => mgr.getAccount(badId), /无效|invalid/i);
+    await assert.rejects(() => mgr.deleteAccount(badId), /无效|invalid/i);
+    await assert.rejects(() => mgr.saveAccount({ id: badId }), /无效|invalid/i);
+  }
+});
 });
 

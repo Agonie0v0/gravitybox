@@ -189,6 +189,12 @@ export function SettingsPage() {
     prevRunningRef.current = antigravityRunning;
   }, [antigravityRunning]);
 
+  useEffect(() => {
+    if (proxyInfo?.runningState === 'matched') {
+      setProxyDirtyRelaunch(false);
+    }
+  }, [proxyInfo?.runningState]);
+
   const proxyStatus = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active'; showRelaunch: boolean }>(() => {
     if (proxyError) {
       return { text: maskText(proxyError), tone: 'warning', showRelaunch: false };
@@ -219,14 +225,42 @@ export function SettingsPage() {
       return { text: t('settings.proxy.status.system_socks_only'), tone: 'warning', showRelaunch: false };
     }
     if (redactedEffective) {
-      if (antigravityRunning) {
-        const runtimeState = proxyInfo?.runningState;
+      const runtimeState = proxyInfo?.runningState;
+      const redactedActual = redactProxyUrl(proxyInfo?.runningActualUrl);
+      if (antigravityRunning && runtimeState !== 'not_running') {
         // VC-P1-28: Never report fake green unless host/backend explicitly confirms runningState === 'matched'
         if (!proxyDirtyRelaunch && runtimeState === 'matched') {
           return {
-            text: t('settings.proxy.status.matched', { url: redactedEffective }),
+            text: t('settings.proxy.status.matched', { url: redactedActual || redactedEffective }),
             tone: 'active',
             showRelaunch: false,
+          };
+        }
+        if (runtimeState === 'overridden' || runtimeState === 'overridden_by_shell') {
+          return {
+            text: t('settings.proxy.status.overridden_by_shell', {
+              expected: redactedEffective,
+              actual: redactedActual || '-',
+            }),
+            tone: 'warning',
+            showRelaunch: false,
+          };
+        }
+        if (runtimeState === 'mismatch') {
+          return {
+            text: t('settings.proxy.status.mismatch', {
+              expected: redactedEffective,
+              actual: redactedActual || '-',
+            }),
+            tone: 'warning',
+            showRelaunch: true,
+          };
+        }
+        if (!proxyDirtyRelaunch && runtimeState === 'unknown') {
+          return {
+            text: t('settings.proxy.status.unknown_running', { url: redactedEffective }),
+            tone: 'warning',
+            showRelaunch: true,
           };
         }
         const key =
@@ -267,8 +301,10 @@ export function SettingsPage() {
     }
     setProxyBusy(true);
     try {
-      await applyProxy(nextMode, nextMode === 'manual' ? proxyManualInput.trim() : undefined);
-      setProxyDirtyRelaunch(true);
+      const updated = await applyProxy(nextMode, nextMode === 'manual' ? proxyManualInput.trim() : undefined);
+      setProxyDirtyRelaunch(
+        nextMode === 'off' ? antigravityRunning : updated.runningState !== 'matched',
+      );
     } catch (err) {
       setProxyError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -288,7 +324,7 @@ export function SettingsPage() {
       const updated = await applyProxy('manual', trimmed);
       setProxyModeDraft(updated.mode);
       setProxyManualInput(updated.manualUrl || trimmed);
-      setProxyDirtyRelaunch(true);
+      setProxyDirtyRelaunch(updated.runningState !== 'matched');
       showToast(
         locale === 'en'
           ? `Proxy applied (${redactProxyUrl(updated.effectiveUrl || trimmed)})`
@@ -345,7 +381,7 @@ export function SettingsPage() {
   const dictSyncStatusSummary = useMemo<{ text: string; tone: 'muted' | 'warning' | 'active' }>(() => {
     if (dictFeedback?.kind === 'error') {
       return {
-        text: t('settings.dictionary_sync.check_failed', { error: dictFeedback.message }),
+        text: t('settings.dictionary_sync.check_failed', { error: maskText(dictFeedback.message) }),
         tone: 'warning',
       };
     }

@@ -633,60 +633,38 @@ export function normalizeManualProxyUrl(raw: unknown): string {
 }
 
 /**
- * Redact embedded credentials (username/password) from a proxy URL before exposing it
- * over IPC responses, CLI output, or diagnostics. Credential-free URLs are returned verbatim.
+ * Redact embedded credentials (username/password) and strip query/fragment/path suffixes from a proxy URL
+ * before exposing it over IPC responses, CLI output, or diagnostics.
  */
 export function redactProxyUrl(raw: string | null): string | null {
   if (raw === null || raw === '') return raw;
   const trimmed = raw.trim();
   if (!trimmed) return raw;
-  if (!trimmed.includes('://')) {
-    const slashIdx = trimmed.indexOf('/');
-    const authority = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed;
-    const suffix = slashIdx >= 0 ? trimmed.slice(slashIdx) : '';
-    const atIdx = authority.lastIndexOf('@');
-    if (atIdx < 0) return raw;
-    const userInfo = authority.slice(0, atIdx);
-    const hostPort = authority.slice(atIdx + 1);
-    const colonIdx = userInfo.indexOf(':');
-    const authPart = colonIdx >= 0
-      ? `${userInfo.slice(0, colonIdx)}:[REDACTED]`
-      : '[REDACTED]';
-    return `${authPart}@${hostPort}${suffix}`;
+
+  const schemeIdx = trimmed.indexOf('://');
+  const hasScheme = schemeIdx >= 0;
+  const rawScheme = hasScheme ? trimmed.slice(0, schemeIdx) : '';
+  const schemePrefix = hasScheme ? `${rawScheme.toLowerCase()}://` : '';
+  const rest = hasScheme ? trimmed.slice(schemeIdx + 3) : trimmed;
+
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) {
+    if (delimIdx < 0) return trimmed === raw ? raw : trimmed;
+    return hasScheme ? `${schemePrefix}${authority}` : authority;
   }
-  try {
-    const parsed = new URL(trimmed);
-    if (!parsed.username && !parsed.password) return raw;
-    const schemeIdx = trimmed.indexOf('://');
-    const afterScheme = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
-    const slashIdx = afterScheme.indexOf('/');
-    const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
-    const suffix = slashIdx >= 0 ? afterScheme.slice(slashIdx) : '';
-    const atIdx = authority.lastIndexOf('@');
-    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : parsed.host;
-    const authPart = parsed.password
-      ? `${parsed.username ? `${parsed.username}:` : ':'}[REDACTED]`
-      : '[REDACTED]';
-    return `${parsed.protocol}//${authPart}@${hostPort}${suffix}`;
-  } catch {
-    const schemeIdx = trimmed.indexOf('://');
-    if (schemeIdx >= 0) {
-      const prefix = trimmed.slice(0, schemeIdx + 3);
-      const rest = trimmed.slice(schemeIdx + 3);
-      const delimIdx = rest.search(/[/?#]/);
-      const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
-      const suffix = delimIdx >= 0 ? rest.slice(delimIdx) : '';
-      const atIdx = authority.lastIndexOf('@');
-      if (atIdx >= 0) {
-        const userInfo = authority.slice(0, atIdx);
-        const hostPort = authority.slice(atIdx + 1);
-        const colonIdx = userInfo.indexOf(':');
-        const authPart = colonIdx >= 0 ? `${userInfo.slice(0, colonIdx)}:[REDACTED]` : '[REDACTED]';
-        return `${prefix}${authPart}@${hostPort}${suffix}`;
-      }
-    }
-    return raw;
+  if (atIdx === 0) {
+    return `${schemePrefix}${authority}`;
   }
+
+  const userInfo = authority.slice(0, atIdx);
+  const hostPort = authority.slice(atIdx + 1);
+  const colonIdx = userInfo.indexOf(':');
+  const authPart = colonIdx >= 0
+    ? `${userInfo.slice(0, colonIdx)}:[REDACTED]`
+    : '[REDACTED]';
+  return `${schemePrefix}${authPart}@${hostPort}`;
 }
 
 function ipv4ToUint32(ip: string): number | null {

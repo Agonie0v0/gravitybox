@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ import {
   listAllSupportedBundleVersions,
   setRemoteBundleFingerprints,
 } from '../dist/bundle.js';
-import { loadDictionaryLayers, sourceCategory } from '../dist/dictionary.js';
+import { DictionaryStore, loadDictionaryLayers, sourceCategory } from '../dist/dictionary.js';
 import {
   DEFAULT_DICTIONARY_BASE_URLS,
   DEFAULT_DICTIONARY_MANIFEST_URLS,
@@ -855,6 +855,270 @@ describe('词典与指纹纯数据热同步 · dictionary-feed', { concurrency: 
       assert.equal(isSupportedBundleHash('99.8.0', remoteHash), false, '应用失败必须回滚远端指纹');
       await assert.rejects(() => readFile(mgr.cachePath, 'utf8'), '应用失败不得在磁盘留下未生效缓存');
       assert.equal(String(res.error ?? '').includes('secretpass'), false, 'lastSyncError 必须经过凭据脱敏');
+    } finally {
+      clearRemoteBundleFingerprints();
+      await new Promise(resolve => server.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('内置词典升版退让时清理磁盘过时缓存与残留 ETag，并支持失败冷却重置', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-retire-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(join(stateDir, 'remote-feed'), { recursive: true });
+
+    const builtinEntries = makeSampleEntries(100);
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+
+    // 模拟旧版热同步落盘的过期缓存与旧 ETag 状态（低于当前内置版本）
+    await writeFile(
+      join(stateDir, 'remote-feed', 'dictionary-cache.json'),
+      JSON.stringify({
+        schema: 1,
+        syncedAt: '2026-10-01T00:00:00Z',
+        sourceUrl: 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/dict/base.json',
+        manifestLatestVersion: '2.20.0',
+        manifestSha256: 'a'.repeat(64),
+        baseSha256: 'b'.repeat(64),
+        cachedForBuiltinSha256: 'c'.repeat(64),
+        cachedForBuiltinVersion: '2.20.0',
+        bundles: {},
+        entries: builtinEntries,
+      })
+    );
+    await writeFile(
+      join(stateDir, 'remote-feed', 'dictionary-sync-state.json'),
+      JSON.stringify({
+        active: true,
+        lastSyncAt: Date.now() - 1000,
+        lastCheckAt: Date.now() - 500,
+        lastSyncSuccess: false,
+        lastCheckSuccess: false,
+        lastSyncedManifestVersion: '2.20.0',
+        lastSyncedManifestEtag: '"stale-manifest-etag"',
+        lastSyncedBaseEtag: '"stale-base-etag"',
+      })
+    );
+
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        onApplied: async () => {},
+      });
+      const hydrated = await mgr.hydrateOnStartup(false);
+      assert.equal(hydrated.entries, null);
+      assert.equal(mgr.getStatus().active, false);
+      await assert.rejects(
+        () => readFile(join(stateDir, 'remote-feed', 'dictionary-cache.json'), 'utf8'),
+        '退让回内置词典时必须清理磁盘上失效的远端缓存文件'
+      );
+      const persisted = JSON.parse(
+        await readFile(join(stateDir, 'remote-feed', 'dictionary-sync-state.json'), 'utf8')
+      );
+      assert.equal(persisted.active, false);
+      assert.equal(persisted.lastSyncedManifestEtag, '');
+      assert.equal(persisted.lastSyncedBaseEtag, '');
+
+      // 失败冷却重置校验：未启用自动同步时仍保持 isAutoSyncDue=false；启用后可立即到期
+      assert.equal(mgr.isAutoSyncDue(), false);
+      assert.equal(mgr.resetFailureCooldown(), true);
+      assert.equal(mgr.isAutoSyncDue(), false, '未启用自动同步时不得触发后台同步');
+      await mgr.setAutoSyncEnabled(true);
+      assert.equal(mgr.isAutoSyncDue(), true, '重置失败冷却并启用自动同步后应立即可调度');
+    } finally {
+      clearRemoteBundleFingerprints();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('[5-01] 词典退回内置（远端匹配内置与 clearRemoteCache）遭遇 onApplied(null) 失败时事务对称回滚不分裂', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-501-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+
+    const builtinEntries = {};
+    for (let i = 0; i < 100; i += 1) builtinEntries[`Key ${i}`] = `内置键值 ${i}`;
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+
+    const remoteEntries = { ...builtinEntries, 'Remote Only Key': '远端专有译文' };
+    const remoteHash = sha256Hex('rollback-501-bundle');
+    let serveBuiltinExact = false;
+
+    const server = createServer((req, res) => {
+      if (req.url === '/assets/ui-extraction-manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            schema: 1,
+            versions: serveBuiltinExact
+              ? {}
+              : { '99.9.0': { bundleSha256: remoteHash, verifiedAt: '2026-12-01T00:00:00Z' } },
+          })
+        );
+        return;
+      }
+      if (req.url === '/dict/base.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(serveBuiltinExact ? builtinEntries : remoteEntries));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    const store = new DictionaryStore(baseDir);
+    let failOnNullApply = false;
+    let latestEntries = null;
+
+    try {
+      await store.start();
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        testBaseUrl: `http://127.0.0.1:${port}`,
+        onApplied: async (entries) => {
+          if (entries === null && failOnNullApply) {
+            throw new Error('simulated rollback failure on revert to builtin');
+          }
+          await store.setRemoteLayer(entries);
+          latestEntries = entries;
+        },
+      });
+      await mgr.hydrateOnStartup(false);
+
+      // 先正常同步并激活远端词典 + 远端指纹
+      const syncOk = await mgr.syncNow({ force: true });
+      assert.equal(syncOk.synced, true);
+      assert.equal(syncOk.active, true);
+      assert.equal(isSupportedBundleHash('99.9.0', remoteHash), true);
+      assert.equal(store.current.entries['Remote Only Key'], '远端专有译文');
+      const cacheBefore = await readFile(mgr.cachePath, 'utf8');
+
+      // 场景 1：远端内容回落到与内置完全一致（matchesBuiltinExactly），但 onApplied(null) 抛错
+      serveBuiltinExact = true;
+      failOnNullApply = true;
+      const revertRes = await mgr.syncNow({ force: true });
+      assert.equal(revertRes.synced, false, '退回内置应用失败时不得报同步成功');
+      assert.equal(mgr.getStatus().active, true, '退回失败后 active 状态必须维持 true');
+      assert.equal(isSupportedBundleHash('99.9.0', remoteHash), true, '退回失败后远端指纹必须精确恢复');
+      assert.equal(await readFile(mgr.cachePath, 'utf8'), cacheBefore, '退回失败后磁盘缓存文件必须完好无损');
+      assert.equal(store.current.entries['Remote Only Key'], '远端专有译文', 'DictionaryStore 运行时远端层必须保持一致');
+      assert.equal(latestEntries?.['Remote Only Key'], '远端专有译文');
+
+      // 场景 2：用户显式调用 clearRemoteCache()，但 onApplied(null) 抛错
+      await assert.rejects(() => mgr.clearRemoteCache(), /simulated rollback failure/);
+      assert.equal(mgr.getStatus().active, true, 'clearRemoteCache 失败后 active 状态必须维持 true');
+      assert.equal(isSupportedBundleHash('99.9.0', remoteHash), true, 'clearRemoteCache 失败后远端指纹必须精确恢复');
+      assert.equal(await readFile(mgr.cachePath, 'utf8'), cacheBefore, 'clearRemoteCache 失败后磁盘缓存文件必须完好无损');
+      assert.equal(store.current.entries['Remote Only Key'], '远端专有译文');
+
+      // 恢复 onApplied(null) 后再次清除：应彻底清理磁盘缓存、指纹与运行时远端层
+      failOnNullApply = false;
+      const cleared = await mgr.clearRemoteCache();
+      assert.equal(cleared.active, false);
+      assert.equal(isSupportedBundleHash('99.9.0', remoteHash), false);
+      await assert.rejects(() => readFile(mgr.cachePath, 'utf8'));
+      assert.equal(store.current.entries['Remote Only Key'], undefined);
+      assert.equal(latestEntries, null);
+    } finally {
+      store.close();
+      clearRemoteBundleFingerprints();
+      await new Promise(resolve => server.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('D5-5: 新缓存回滚绝不越权删符号链接，且卸载成功但无旧缓存复原时重置 active 状态', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-d5-5-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    const outsideFile = join(dir, 'outside-target.txt');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(outsideFile, 'keep-outside');
+
+    const builtinEntries = makeSampleEntries(100);
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+    const remoteEntries = { ...builtinEntries, 'D5-5 Remote Key': 'D5-5 远端译文' };
+    const remoteHash = sha256Hex('d5-5-bundle');
+
+    const server = createServer((req, res) => {
+      if (req.url === '/assets/ui-extraction-manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ schema: 1, versions: { '99.10.0': { bundleSha256: remoteHash, verifiedAt: '2026-12-01T00:00:00Z' } } }));
+        return;
+      }
+      if (req.url === '/dict/base.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(remoteEntries));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    let plantUnsafeCacheDuringApply = false;
+    let failApply = false;
+    let appliedEntries = null;
+
+    const plantUnsafePath = async (cachePath) => {
+      await unlink(cachePath).catch(() => {});
+      try {
+        await symlink(outsideFile, cachePath);
+      } catch (err) {
+        if (process.platform === 'win32' && err?.code === 'EPERM') {
+          await mkdir(cachePath, { recursive: true });
+        } else {
+          throw err;
+        }
+      }
+    };
+
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        testBaseUrl: `http://127.0.0.1:${port}`,
+        onApplied: async (entries) => {
+          appliedEntries = entries;
+          if (entries && plantUnsafeCacheDuringApply) {
+            await plantUnsafePath(mgr.cachePath);
+          }
+          if (failApply) {
+            throw new Error('simulated apply failure');
+          }
+        },
+      });
+      await mgr.hydrateOnStartup(false);
+
+      // 场景 1: 首轮同步无 existingCache，若落盘后 cachePath 被替换为非普通文件，回滚必须拒绝删除它
+      plantUnsafeCacheDuringApply = true;
+      failApply = true;
+      const syncFailRes = await mgr.syncNow({ force: true });
+      assert.equal(syncFailRes.synced, false);
+      const stAfterRollback = await lstat(mgr.cachePath);
+      assert.equal(stAfterRollback.isSymbolicLink() || stAfterRollback.isDirectory(), true, '回滚不得越权删除非普通缓存文件');
+      await rm(mgr.cachePath, { recursive: true, force: true });
+
+      // 场景 2: 同步成功后磁盘缓存意外丢失并被替换为不安全路径，clearRemoteCache 卸载后即使删路径失败也必须置 active=false
+      plantUnsafeCacheDuringApply = false;
+      failApply = false;
+      const syncOk = await mgr.syncNow({ force: true });
+      assert.equal(syncOk.active, true);
+      await plantUnsafePath(mgr.cachePath);
+      await assert.rejects(() => mgr.clearRemoteCache(), /Unsafe remote-feed cache file/);
+      assert.equal(appliedEntries, null, 'onApplied(null) 应已卸载远端层');
+      assert.equal(mgr.getStatus().active, false, '无旧缓存可复原时 active 必须同步复位为 false');
+      assert.equal(isSupportedBundleHash('99.10.0', remoteHash), false);
     } finally {
       clearRemoteBundleFingerprints();
       await new Promise(resolve => server.close(resolve));

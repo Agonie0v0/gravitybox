@@ -30,6 +30,48 @@ export function getDonutPalette(isDark: boolean): string[] {
   return isDark ? DONUT_PALETTE_DARK : DONUT_PALETTE_LIGHT;
 }
 
+/**
+ * Largest-remainder rounding for integer donut percentages so displayed shares sum cleanly to 100%
+ * instead of 101% / 99%. Tiny non-zero slices (< 0.5%) stay at 0 so callers render "<1%".
+ */
+export function allocateRoundedPercentages(values: number[], total: number): number[] {
+  if (values.length === 0 || !Number.isFinite(total) || total <= 0) {
+    return values.map(() => 0);
+  }
+  const raw = values.map((v) => Math.max(0, (v / total) * 100));
+  const rawSum = raw.reduce((a, b) => a + b, 0);
+  const targetTotal = Math.min(100, Math.round(rawSum));
+  const floors = raw.map((val) => (val > 0 && val < 0.5 ? 0 : Math.floor(val)));
+  let remainder = targetTotal - floors.reduce((a, b) => a + b, 0);
+
+  if (remainder > 0) {
+    const ranked = raw
+      .map((_, i) => i)
+      .filter((i) => raw[i] >= 0.5)
+      .sort((a, b) => {
+        const diff = (raw[b] - Math.floor(raw[b])) - (raw[a] - Math.floor(raw[a]));
+        return Math.abs(diff) > 1e-9 ? diff : values[b] - values[a];
+      });
+    for (let i = 0; i < ranked.length && remainder > 0; i += 1) {
+      floors[ranked[i]] += 1;
+      remainder -= 1;
+    }
+  } else if (remainder < 0) {
+    const ranked = raw
+      .map((_, i) => i)
+      .filter((i) => floors[i] > 1)
+      .sort((a, b) => {
+        const diff = (raw[a] - Math.floor(raw[a])) - (raw[b] - Math.floor(raw[b]));
+        return Math.abs(diff) > 1e-9 ? diff : values[a] - values[b];
+      });
+    for (let i = 0; i < ranked.length && remainder < 0; i += 1) {
+      floors[ranked[i]] -= 1;
+      remainder += 1;
+    }
+  }
+  return floors;
+}
+
 export function DonutChart({
   slices,
   totalUsd,

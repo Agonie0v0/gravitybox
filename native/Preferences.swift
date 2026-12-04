@@ -677,6 +677,14 @@ final class PreferencesController: NSObject, NSTextFieldDelegate {
             )
             proxySubtitleLabel.textColor = accessibleWarningColor()
             proxyRelaunchBtn.isHidden = true
+        case .unknown:
+            proxySubtitleLabel.stringValue = L10n.t(
+                "settings.proxy.status.unknown_running",
+                ["url": displayUrl],
+                fallback: "目标代理：\(displayUrl) · 暂无法读取 Antigravity 进程代理状态，可点击安全重启确保生效"
+            )
+            proxySubtitleLabel.textColor = accessibleWarningColor()
+            proxyRelaunchBtn.isHidden = true
         }
     }
 

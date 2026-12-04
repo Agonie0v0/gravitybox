@@ -52,7 +52,7 @@ final class PolicyNumberField: NSTextField {
 final class AccountPolicySheet: NSObject {
     static let sheetWidth: CGFloat = 520
 
-    unowned let app: Assistant
+    private weak var app: Assistant?
     let activeAccount: [String: Any]?
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: AccountPolicySheet.sheetWidth, height: 340), styleMask: [.titled], backing: .buffered, defer: false)
     let strategyPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
@@ -65,6 +65,7 @@ final class AccountPolicySheet: NSObject {
     private var contentViewRef: NSView!
     private var popupWidthConstraints: [NSLayoutConstraint] = []
     private var languageObserver: NSObjectProtocol?
+    private var isClosed = false
     private var titleLabel: NSTextField!
     private var strategyTitleLabel: NSTextField!
     private var strategySubLabel: NSTextField!
@@ -82,8 +83,28 @@ final class AccountPolicySheet: NSObject {
     let saveButton = button(L10n.t("common.save", fallback: "保存"), target: nil, action: #selector(save))
 
     deinit {
+        unregisterObservers()
+    }
+
+    private func registerObservers() {
+        guard languageObserver == nil else { return }
+        languageObserver = NotificationCenter.default.addObserver(
+            forName: L10n.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                self?.syncLocalizedChrome()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
+            }
+        }
+    }
+
+    private func unregisterObservers() {
         if let languageObserver {
             NotificationCenter.default.removeObserver(languageObserver)
+            self.languageObserver = nil
         }
     }
 
@@ -250,20 +271,11 @@ final class AccountPolicySheet: NSObject {
             popup.cell?.focusRingType = .none
         }
         resizeSheetToFit()
-        languageObserver = NotificationCenter.default.addObserver(
-            forName: L10n.didChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                self?.syncLocalizedChrome()
-            } else {
-                DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
-            }
-        }
+        registerObservers()
     }
 
     private func syncLocalizedChrome() {
+        guard !isClosed, app != nil else { return }
         let title = L10n.t("policy.title", fallback: "备用推荐配置")
         window.title = title
         titleLabel.stringValue = title
@@ -354,15 +366,25 @@ final class AccountPolicySheet: NSObject {
     }
 
     func show(in parent: NSWindow, onDismiss: @escaping () -> Void) {
+        guard let app else { return }
+        isClosed = false
+        registerObservers()
         self.onDismiss = onDismiss
         resizeSheetToFit()
         app.presentRetainedSheet(controller: self, sheet: window, in: parent) { [weak self] _ in
-            self?.onDismiss?()
+            guard let self else { return }
+            self.isClosed = true
+            self.unregisterObservers()
+            let cb = self.onDismiss
+            self.onDismiss = nil
+            cb?()
         }
     }
 
     @objc func cancel() {
         guard !saving else { return }
+        isClosed = true
+        unregisterObservers()
         window.sheetParent?.endSheet(window)
     }
 
@@ -376,7 +398,7 @@ final class AccountPolicySheet: NSObject {
     }
 
     @objc func save() {
-        guard !saving else { return }
+        guard !isClosed, !saving, let app else { return }
         guard let low = Int(reserve.stringValue.trimmingCharacters(in: .whitespaces)), (1...98).contains(low) else {
             errorLabel.stringValue = L10n.t("policy.error.reserve_range", fallback: "触发阈值请输入 1–98 之间的整数。")
             errorLabel.isHidden = false
@@ -416,12 +438,12 @@ final class AccountPolicySheet: NSObject {
             switch response {
             case .success:
                 onSaved()
-                guard let self else { return }
+                guard let self, !self.isClosed else { return }
                 self.saving = false
                 self.setFormControlsEnabled(true)
                 self.cancel()
             case .failure(let error):
-                guard let self else { return }
+                guard let self, !self.isClosed else { return }
                 self.saving = false
                 self.setFormControlsEnabled(true)
                 self.errorLabel.stringValue = AccountIdentity.maskEmailsInText(

@@ -15,11 +15,18 @@ import { AccountsManager } from '../dist/accounts.js';
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'gb-remediation-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const closables = [];
+  t.after(async () => {
+    await Promise.allSettled(closables.splice(0).map(item => (
+      typeof item?.shutdown === 'function' ? item.shutdown(5000) : typeof item?.close === 'function' ? item.close(5000) : Promise.resolve()
+    )));
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  const track = (item) => { closables.push(item); return item; };
   const state = join(dir, 'state'), gemini = join(dir, 'gemini'), conv = join(gemini, 'antigravity', 'conversations');
   const profile = join(dir, 'profile'), trash = join(dir, 'trash');
   for (const path of [state, conv, profile, trash]) await mkdir(path, { recursive: true });
-  return { dir, state, gemini, conv, profile, trash };
+  return { dir, state, gemini, conv, profile, trash, track };
 }
 function blob(input, output, timestamp = Math.floor(Date.now() / 1000) - 3) {
   return W.encodeLengthDelimited(1, Buffer.concat([W.encodeString(19, 'gemini-2.5-flash'),
@@ -35,7 +42,7 @@ function database(path, data) {
 test('F01: amount receipts never manufacture requests, tokens or dates; legacy evidence stays unchanged', async t => {
   const f = await fixture(t);
   await writeFile(join(f.state, 'usage-rate-locks.json'), JSON.stringify({ version: 1, profiles: [{ model: 'gemini-4-carbon', input: 2, output: 10, cached: .1 }], entries: { ['a'.repeat(64)]: { usd: .05, p: 0 } } }));
-  const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   const summary = await m.getUsageSummary(true);
   assert.equal(summary.all_time.totals.total_tokens, 0);
   assert.equal(summary.all_time.totals.request_count, 0);
@@ -48,7 +55,7 @@ test('F01: amount receipts never manufacture requests, tokens or dates; legacy e
 test('F02/F18: evolving rows upsert once, backfilled timestamps survive offline reads, unknown ownership stays unknown', async t => {
   const f = await fixture(t), path = join(f.conv, '11111111-1111-4111-8111-111111111111.db');
   database(path, blob(100, 50, 0));
-  const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   m.setCurrentAccountContext({ id: 'current', email: 'current@example.invalid' });
   const first = await m.getUsageSummary(true);
   assert.equal(first.all_time.totals.total_tokens, 150);
@@ -58,18 +65,18 @@ test('F02/F18: evolving rows upsert once, backfilled timestamps survive offline 
   assert.equal(second.all_time.totals.total_tokens, 200);
   assert.equal(second.all_time.totals.request_count, 1);
   await rename(path, path + '.offline');
-  const restarted = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const restarted = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   const offline = await restarted.getUsageSummary(true);
   assert.equal(offline.today.totals.total_tokens, 200);
   assert.equal(offline.unknown_time_records, 0);
-  assert.equal((await new UsageLedger(f.state).load()).length, 1);
+  assert.equal((await f.track(new UsageLedger(f.state)).load()).length, 1);
 });
 
 test('F03: corrupt/future legacy ledgers remain byte-for-byte intact with a persistent warning', async t => {
   for (const legacy of ['{broken', JSON.stringify({ version: 999, events: [] })]) {
     const f = await fixture(t); await writeFile(join(f.state, 'usage-ledger.json'), legacy);
     database(join(f.conv, '22222222-2222-4222-8222-222222222222.db'), blob(100, 50));
-    const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+    const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
     const summary = await m.getUsageSummary(true);
     assert.equal(await readFile(join(f.state, 'usage-ledger.json'), 'utf8'), legacy);
     assert.equal(existsSync(join(f.state, 'usage-ledger-v2.sqlite')), false);
@@ -120,7 +127,7 @@ test('F06/F07: verified Flash rate has a documented local validity boundary; sta
   assert.deepEqual([price.input, price.output, price.cached], [.3, 2.5, .03]);
   assert.equal(resolvePricingForTimestamp(DEFAULT_API_PRICES['gemini-2.5-flash'], Date.parse('2026-11-01T12:00:00Z') / 1000), null);
   const f = await fixture(t), path = join(f.conv, '77777777-7777-4777-8777-777777777777.db'); database(path, blob(10, 1));
-  const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   m.scanDatabaseEvents = async () => ({ events: [], generationsScanned: 0, skippedLargeRecords: 0, hasError: true, usedCached: true });
   await assert.rejects(m.archiveDatabasesBeforeClear([path]), /中止清理/);
 });
@@ -136,7 +143,7 @@ test('F14: validate the full policy patch before the first mutation', async t =>
 });
 
 test('F06: history changes require a concrete preview, keep a full before copy, reject drift and can roll back',async t=>{
- const f=await fixture(t),m=new UsageStatsManager({stateDir:f.state,geminiDir:f.gemini});
+ const f=await fixture(t),m=f.track(new UsageStatsManager({stateDir:f.state,geminiDir:f.gemini}));
  const timestamp=Math.floor(Date.now()/1000)-5;
  m.discoverDatabaseFiles=async()=>['synthetic'];
  m.scanDatabaseEvents=async()=>({events:[{event_key:'b'.repeat(64),model:'review-model',input_tokens:1000000,output_tokens:0,cached_tokens:0,total_tokens:1000000,timestamp_seconds:timestamp}],generationsScanned:1,skippedLargeRecords:0});
@@ -153,10 +160,10 @@ test('F06: history changes require a concrete preview, keep a full before copy, 
 });
 
 test('F15: indexed aggregation pins a revision and streams large history without a main-process history array',async t=>{
- const f=await fixture(t),ledger=new UsageLedger(f.state),timestamp=Math.floor(Date.now()/1000)-5;
+ const f=await fixture(t),ledger=f.track(new UsageLedger(f.state)),timestamp=Math.floor(Date.now()/1000)-5;
  const count=50001;
  for(let offset=0;offset<count;offset+=5000)await ledger.save(Array.from({length:Math.min(5000,count-offset)},(_,i)=>({event_key:(offset+i).toString(16).padStart(64,'0'),source_id:'large-fixture',generation_index:offset+i,model:'review-model',input_tokens:1,output_tokens:2,cached_tokens:3,total_tokens:6,timestamp_seconds:timestamp})));
- const m=new UsageStatsManager({stateDir:f.state,geminiDir:f.gemini});await m.savePricingTable({'review-model':{model:'review-model',input:1,output:2,cached:.1}});
+ const m=f.track(new UsageStatsManager({stateDir:f.state,geminiDir:f.gemini}));await m.savePricingTable({'review-model':{model:'review-model',input:1,output:2,cached:.1}});
  const report=await m.getUsageSummary(true);assert.equal(report.all_time.totals.total_tokens,count*6);assert.equal(m.usageLedgerEvents.size,0);
  const snapshot=report.snapshot_id;assert.equal((await m.getUsageEvents('all','',0,5,snapshot)).total,count);
  await ledger.save([{event_key:'e'.repeat(64),source_id:'large-fixture',model:'review-model',input_tokens:1,output_tokens:2,cached_tokens:3,total_tokens:6,timestamp_seconds:timestamp}]);
@@ -164,7 +171,7 @@ test('F15: indexed aggregation pins a revision and streams large history without
 });
 
 test('F02/F15: later observations reject stale writes without appending a revision for unchanged facts',async t=>{
- const f=await fixture(t),ledger=new UsageLedger(f.state);
+ const f=await fixture(t),ledger=f.track(new UsageLedger(f.state));
  const event={event_key:'c'.repeat(64),source_id:'ordered-fixture',source_observed_at:100,model:'review-model',input_tokens:100,output_tokens:50,cached_tokens:0,total_tokens:150,timestamp_seconds:Math.floor(Date.now()/1000)-5};
  await ledger.save([event]);const before=await ledger.version();
  await ledger.save([{...event,source_observed_at:200}]);assert.equal(await ledger.version(),before,'Observation-only renewal must not duplicate request revisions');
@@ -194,7 +201,7 @@ test('F04/F07: closed WAL database archives, clears and restores cleanly despite
   const old = new Date(Date.now() - 10 * 86400000);
   for (const suffix of ['', '-wal', '-shm']) await utimes(source + suffix, old, old);
 
-  const usage = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
+  const usage = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
   const maintenance = new CacheMaintenance(f.profile, f.trash, async () => false, {
     geminiDir: f.gemini,
     stateDir: f.state,
@@ -218,49 +225,60 @@ test('usage calibration: gemini-3.8-flash-control priced, event_aliases prevents
   const legacyKey = 'f'.repeat(64);
   const v2Key = 'e'.repeat(64);
   const ledger = new UsageLedger(f.state);
-  // Seed legacy duplicate without db_file + upgraded v2 event linked via legacy_event_key
-  await ledger.save([
-    { event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
-    { event_key: v2Key, source_id: 'src-1', generation_index: 1, legacy_event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
-  ]);
+  const m = f.track(new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini }));
+  let firstMgr;
+  let secondMgr;
+  try {
+    // Seed legacy duplicate without db_file + upgraded v2 event linked via legacy_event_key
+    await ledger.save([
+      { event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
+      { event_key: v2Key, source_id: 'src-1', generation_index: 1, legacy_event_key: legacyKey, model: 'gemini-3.8-flash-control', input_tokens: 1000, output_tokens: 500, cached_tokens: 0, total_tokens: 1500, timestamp_seconds: ts },
+    ]);
 
-  const m = new UsageStatsManager({ stateDir: f.state, geminiDir: f.gemini });
-  const count50k = Array.from({ length: 50001 }, (_, i) => ({
-    event_key: (i + 100).toString(16).padStart(64, '0'),
-    source_id: 'pad',
-    generation_index: i + 100,
-    model: 'gemini-3.8-flash-control',
-    input_tokens: 1,
-    output_tokens: 0,
-    cached_tokens: 0,
-    total_tokens: 1,
-    timestamp_seconds: ts,
-  }));
-  for (let i = 0; i < count50k.length; i += 5000) await ledger.save(count50k.slice(i, i + 5000));
+    const count50k = Array.from({ length: 50001 }, (_, i) => ({
+      event_key: (i + 100).toString(16).padStart(64, '0'),
+      source_id: 'pad',
+      generation_index: i + 100,
+      model: 'gemini-3.8-flash-control',
+      input_tokens: 1,
+      output_tokens: 0,
+      cached_tokens: 0,
+      total_tokens: 1,
+      timestamp_seconds: ts,
+    }));
+    for (let i = 0; i < count50k.length; i += 5000) await ledger.save(count50k.slice(i, i + 5000));
 
-  const s = await m.getUsageSummary(true);
-  assert.equal(s.all_time.totals.total_tokens, 50001 + 1500, 'event_aliases must deduplicate upgraded legacy rows without db_file');
-  assert.equal(s.unpriced_models, 0);
-  assert.equal(s.priced_models, 1);
+    const s = await m.getUsageSummary(true);
+    assert.equal(s.all_time.totals.total_tokens, 50001 + 1500, 'event_aliases must deduplicate upgraded legacy rows without db_file');
+    assert.equal(s.unpriced_models, 0);
+    assert.equal(s.priced_models, 1);
 
-  // Verify same-email context update keeps observation floor across both consumer and enterprise_vertex
-  m.setCurrentAccountContext({ id: 'user@example.invalid', email: 'user@example.invalid', account_type: 'consumer' });
-  const beforeSec = m.accountContextObservedAtSec;
-  await new Promise(r => setTimeout(r, 1100));
-  m.setCurrentAccountContext({ id: 'uuid-1234', email: 'user@example.invalid', account_type: 'consumer' });
-  assert.equal(m.accountContextObservedAtSec, beforeSec);
-  m.setCurrentAccountContext({ id: 'uuid-1234', email: 'user@example.invalid', account_type: 'enterprise_vertex' });
-  assert.equal(m.accountContextObservedAtSec, beforeSec, 'same email switching between consumer and enterprise_vertex must keep observation floor');
+    // Verify same-email context update keeps observation floor across both consumer and enterprise_vertex
+    m.setCurrentAccountContext({ id: 'user@example.invalid', email: 'user@example.invalid', account_type: 'consumer' });
+    const beforeSec = m.accountContextObservedAtSec;
+    await new Promise(r => setTimeout(r, 1100));
+    m.setCurrentAccountContext({ id: 'uuid-1234', email: 'user@example.invalid', account_type: 'consumer' });
+    assert.equal(m.accountContextObservedAtSec, beforeSec);
+    m.setCurrentAccountContext({ id: 'uuid-1234', email: 'user@example.invalid', account_type: 'enterprise_vertex' });
+    assert.equal(m.accountContextObservedAtSec, beforeSec, 'same email switching between consumer and enterprise_vertex must keep observation floor');
 
-  // Verify persisted observation timeline survives manager restart for events after observation
-  const f2 = await fixture(t);
-  const firstMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
-  firstMgr.setCurrentAccountContext({ id: 'acc-live', email: 'live@example.invalid', account_type: 'enterprise_vertex' });
-  await new Promise(r => setTimeout(r, 1100));
-  const eventTs = Math.floor(Date.now() / 1000);
-  database(join(f2.conv, '33333333-3333-4333-8333-333333333333.db'), blob(100, 50, eventTs));
-  const secondMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
-  const resAfterRestart = await secondMgr.getUsageSummary(true, 'acc-live');
-  assert.equal(resAfterRestart.all_time.totals.total_tokens, 150);
-  assert.equal(resAfterRestart.all_time.totals.request_count, 1);
+    // Verify persisted observation timeline survives manager restart for events after observation
+    const f2 = await fixture(t);
+    firstMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
+    firstMgr.setCurrentAccountContext({ id: 'acc-live', email: 'live@example.invalid', account_type: 'enterprise_vertex' });
+    await new Promise(r => setTimeout(r, 1100));
+    const eventTs = Math.floor(Date.now() / 1000);
+    database(join(f2.conv, '33333333-3333-4333-8333-333333333333.db'), blob(100, 50, eventTs));
+    secondMgr = new UsageStatsManager({ stateDir: f2.state, geminiDir: f2.gemini });
+    const resAfterRestart = await secondMgr.getUsageSummary(true, 'acc-live');
+    assert.equal(resAfterRestart.all_time.totals.total_tokens, 150);
+    assert.equal(resAfterRestart.all_time.totals.request_count, 1);
+  } finally {
+    await Promise.allSettled([
+      ledger.close(5000),
+      m.shutdown(5000),
+      firstMgr?.shutdown(5000),
+      secondMgr?.shutdown(5000),
+    ]);
+  }
 });

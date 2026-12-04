@@ -419,6 +419,15 @@ struct NativeCoreFixesDriver {
                 "environments": [["environmentId": "ssh:stale-host", "hostLabel": "stale-host", "lifecycleState": "online"]]
             ])
             check(assistant.backendEnvironmentNodes.contains(where: { $0.environmentId == "ssh:new-host" }) && !assistant.backendEnvironmentNodes.contains(where: { $0.environmentId == "ssh:stale-host" }), "VC-P1-08: stale environmentsRevision must not overwrite newer nodes")
+            check(assistant.lastEnvironmentsPayloadRevision == 5, "1.3.1: lastEnvironmentsPayloadRevision must track revision of applied environments payload")
+            assistant.syncEnvironmentsFromPayload(["environmentsRevision": 6], notifyUI: false)
+            check(assistant.environmentsRevision == 6 && assistant.lastEnvironmentsPayloadRevision == 5, "1.3.1: revision-only payload without environments must not advance lastEnvironmentsPayloadRevision")
+            check(assistant.backendEnvironmentNodes.contains(where: { $0.environmentId == "ssh:new-host" }), "1.3.1: revision-only payload must keep existing backendEnvironmentNodes")
+            assistant.syncEnvironmentsFromPayload([
+                "environmentsRevision": 6,
+                "environments": [["environmentId": "ssh:new-host-v6", "hostLabel": "new-host-v6", "lifecycleState": "online"]]
+            ], notifyUI: false)
+            check(assistant.lastEnvironmentsPayloadRevision == 6, "1.3.1: full environments payload must advance lastEnvironmentsPayloadRevision")
 
             // VC-P1-08 (4): fetchAccountList pending waiter receives fresh refetch snapshot
             var fetchRound = 0

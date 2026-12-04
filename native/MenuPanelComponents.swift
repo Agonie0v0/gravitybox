@@ -449,11 +449,14 @@ final class MenuSegmentedTabsView: NSView {
             topHighlight.stroke()
         case .secondaryRange:
             let fill = isDark
-                ? Design.blue.withAlphaComponent(0.20)
-                : Design.blue.withAlphaComponent(0.10)
+                ? Design.blue.withAlphaComponent(0.24)
+                : NSColor.white.withAlphaComponent(0.92)
             fill.setFill()
             thumbPath.fill()
-            Design.blue.withAlphaComponent(isDark ? 0.36 : 0.20).setStroke()
+            let stroke = isDark
+                ? Design.activeBlue.withAlphaComponent(0.42)
+                : Design.blue.withAlphaComponent(0.26)
+            stroke.setStroke()
             thumbPath.lineWidth = 0.8
             thumbPath.stroke()
         case .compactToggle:
@@ -1170,9 +1173,9 @@ final class MenuExpandableAccountCardView: NSBox {
 
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        nameLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(650), for: .horizontal)
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let nameMinW = nameLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 76)
-        nameMinW.priority = NSLayoutConstraint.Priority(640)
+        nameMinW.priority = NSLayoutConstraint.Priority(240)
         nameMinW.isActive = true
         tierBadge.setContentHuggingPriority(.required, for: .horizontal)
         tierBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -1180,13 +1183,13 @@ final class MenuExpandableAccountCardView: NSBox {
         statusBadge.setContentHuggingPriority(.required, for: .horizontal)
         statusBadge.setContentCompressionResistancePriority(.required, for: .horizontal)
         sshPresenceBadge.setContentHuggingPriority(.required, for: .horizontal)
-        sshPresenceBadge.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(550), for: .horizontal)
+        sshPresenceBadge.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(260), for: .horizontal)
         let sshMaxW = sshPresenceBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 84)
         sshMaxW.priority = NSLayoutConstraint.Priority(999)
         sshMaxW.isActive = true
         sshPresenceBadge.isHidden = true
         emailLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        emailLabel.lineBreakMode = .byTruncatingMiddle
+        emailLabel.lineBreakMode = .byTruncatingTail
         emailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timestampLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         timestampLabel.lineBreakMode = .byTruncatingTail
@@ -1555,7 +1558,13 @@ final class MenuExpandableAccountCardView: NSBox {
     deinit { hoverMotion.cancel() }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { hoverMotion.cancel() }
+        if window == nil {
+            hoverMotion.cancel()
+            if hoverProgress != 0 {
+                hoverProgress = 0
+                needsDisplay = true
+            }
+        }
     }
 }
 

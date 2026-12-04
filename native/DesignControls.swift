@@ -38,6 +38,16 @@ class DesignButton: NSButton {
             invalidateIntrinsicContentSize()
         }
     }
+    var softAccentTint: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
+    var softAccentForeground: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
 
     var isActivitySpinning: Bool { false }
 
@@ -261,6 +271,15 @@ class DesignButton: NSButton {
             if isEnabled {
                 Design.drawSpecularBevel(in: rect, cornerRadius: cornerR, isDark: isDark)
             }
+        } else if let accentTint = softAccentTint {
+            let enableScale: CGFloat = isEnabled ? 1.0 : 0.45
+            let fillAlpha: CGFloat = (isDark ? (0.14 + 0.07 * hp - 0.03 * pp) : (0.10 + 0.06 * hp - 0.02 * pp)) * enableScale
+            let strokeAlpha: CGFloat = (isDark ? (0.34 + 0.10 * hp) : (0.32 + 0.10 * hp)) * enableScale
+            accentTint.withAlphaComponent(max(0, fillAlpha)).setFill()
+            path.fill()
+            accentTint.withAlphaComponent(max(0, strokeAlpha)).setStroke()
+            path.lineWidth = 0.85
+            path.stroke()
         } else {
             // 主窗口轻玻璃立体胶囊按钮（与左侧毛玻璃导航栏和菜单栏质感拉齐）
             let enableScale: CGFloat = isEnabled ? 1.0 : (isActivitySpinning ? 0.88 : 0.45)
@@ -327,6 +346,8 @@ class DesignButton: NSButton {
             } else {
                 baseFg = hp > 0.25 ? Design.primary : Design.secondary
             }
+        } else if let accentFg = softAccentForeground ?? softAccentTint {
+            baseFg = accentFg
         } else {
             baseFg = Design.primary
         }
@@ -1224,6 +1245,7 @@ final class DesignSegmentedControl: NSControl {
     private var segmentButtons: [SegmentButton] = []
     private let segmentStack = NSStackView()
     private var _selectedSegment: Int = 0
+    var allowsNoSelection: Bool = false
     private var slidePosition: CGFloat = 0
     private let slideMotion = DesignMotion()
     private let compact: Bool
@@ -1477,6 +1499,17 @@ final class DesignSegmentedControl: NSControl {
 
     private func setSelected(_ index: Int, animated: Bool) {
         guard !labels.isEmpty else { return }
+        if allowsNoSelection && index < 0 {
+            _selectedSegment = -1
+            slideMotion.cancel()
+            for btn in segmentButtons {
+                btn.isSelectedSegment = false
+                btn.setAccessibilityValue(0)
+            }
+            needsDisplay = true
+            return
+        }
+        let wasDeselected = _selectedSegment < 0
         let clamped = max(0, min(labels.count - 1, index))
         _selectedSegment = clamped
         for (idx, btn) in segmentButtons.enumerated() {
@@ -1484,7 +1517,7 @@ final class DesignSegmentedControl: NSControl {
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
         }
         let targetPos = CGFloat(clamped)
-        if animated {
+        if animated && !wasDeselected {
             slideMotion.animate(in: self, from: slidePosition, to: targetPos, curve: .spring, threshold: 0.01) { [weak self] pos in
                 self?.slidePosition = pos
                 self?.needsDisplay = true
@@ -1557,6 +1590,7 @@ final class DesignSegmentedControl: NSControl {
         outerPath.lineWidth = 0.5
         outerPath.stroke()
 
+        if _selectedSegment < 0 { return }
         let thumbRect = interpolatedThumbRect().insetBy(dx: 0.5, dy: 0.5)
         guard thumbRect.width > 1 && thumbRect.height > 1 else { return }
         let thumbPath = NSBezierPath(roundedRect: thumbRect, xRadius: thumbRadius, yRadius: thumbRadius)

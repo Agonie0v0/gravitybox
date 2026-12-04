@@ -251,6 +251,7 @@ final class DashboardPage: NSObject {
     private var requestGeneration: Int = 0
     var lastMetricsFetchTime: Date = .distantPast
     var lastSuccessfulSummary: [String: Any]?
+    private var lastRenderedSummary: [String: Any]?
     private var cachedSummariesByEnv: [String: [String: Any]] = [:]
     private var cachedSummaryFetchTimeByEnv: [String: Date] = [:]
     private var lastRenderedContextKey: String = "all"
@@ -286,12 +287,18 @@ final class DashboardPage: NSObject {
         debugPortTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         debugPortTitleLabel.lineBreakMode = .byTruncatingTail
         debugPortBodyLabel.font = .systemFont(ofSize: 11, weight: .regular)
-        debugPortBodyLabel.maximumNumberOfLines = 1
-        debugPortBodyLabel.lineBreakMode = .byTruncatingTail
+        debugPortBodyLabel.maximumNumberOfLines = 2
+        debugPortBodyLabel.lineBreakMode = .byWordWrapping
+        debugPortBodyLabel.usesSingleLineMode = false
+        debugPortBodyLabel.cell?.wraps = true
+        debugPortBodyLabel.cell?.truncatesLastVisibleLine = true
         debugPortBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        debugPortBodyLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         let debugCopyCol = vertical([debugPortTitleLabel, debugPortBodyLabel], spacing: 2)
         debugCopyCol.alignment = .leading
+        debugCopyCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         debugCopyCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(debugPortBodyLabel, in: debugCopyCol)
         safeRelaunchButton.controlSize = .small
         safeRelaunchButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         safeRelaunchButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
@@ -299,7 +306,9 @@ final class DashboardPage: NSObject {
         safeRelaunchButton.setContentHuggingPriority(.required, for: .horizontal)
         safeRelaunchButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         safeRelaunchButton.toolTip = nil
-        let debugRow = horizontal([debugIconBox, debugCopyCol, flexibleSpace(), safeRelaunchButton], spacing: 10)
+        let debugSpacer = flexibleSpace()
+        debugSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let debugRow = horizontal([debugIconBox, debugCopyCol, debugSpacer, safeRelaunchButton], spacing: 10)
         debugRow.alignment = .centerY
         debugRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
         let debugBanner = group([debugRow], inset: 14)
@@ -1055,6 +1064,14 @@ final class DashboardPage: NSObject {
         EnvironmentScope(rawEnvironmentId: app.overviewEnvironmentKey)
     }
 
+    /// 当用户点击总览「刷新配额」遇到失败或恢复时，立即将前端刷新错误状态同步到总览状态行（零额外 RPC）。
+    func syncLiveQuotaRefreshStatus() {
+        guard app.selectedOverviewRemoteSession() == nil else { return }
+        let envId = currentOverviewEnvironmentId()
+        guard let summary = cachedSummariesByEnv[envId] ?? lastSuccessfulSummary ?? lastRenderedSummary else { return }
+        renderSummary(summary, isStaleFallback: false)
+    }
+
     @objc func refreshActiveQuota() {
         if let remote = app.selectedOverviewRemoteSession() {
             app.refreshRemoteQuota(
@@ -1495,7 +1512,10 @@ final class DashboardPage: NSObject {
         requestGeneration += 1
         let gen = requestGeneration
 
-        var payload: [String: Any] = ["command": "dashboard_summary"]
+        var payload: [String: Any] = [
+            "command": "dashboard_summary",
+            "skipLiveQuotaProbe": (app.configuration?.value.quotaRefreshMinutes ?? 0) == 0
+        ]
         if requestedEnvId != "all" {
             payload["environmentId"] = requestedEnvId
         }
@@ -2007,6 +2027,9 @@ final class DashboardPage: NSObject {
     }()
 
     func renderSummary(_ result: [String: Any], isStaleFallback: Bool) {
+        if !isStaleFallback {
+            lastRenderedSummary = result
+        }
         let signpost = PerformanceSignpost.begin("DashboardRenderSummary")
         defer { PerformanceSignpost.end("DashboardRenderSummary", signpost) }
         let resultEnvId = summaryEnvironmentId(result)
@@ -2096,7 +2119,14 @@ final class DashboardPage: NSObject {
                 let isStale = acc["isStale"] as? Bool == true
 
                 let isConnected = acc["isLiveVerified"] as? Bool == true
-                let refreshErr = acc["quotaRefreshError"] as? String ?? ""
+                let activeAccId = ((acc["currentAccountId"] as? String) ?? (acc["activeAccountId"] as? String) ?? (acc["id"] as? String) ?? app.activeAccountId)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let serverRefreshErr = (acc["quotaRefreshError"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let singleErr = (!activeAccId.isEmpty ? (app.singleAccountRefreshErrors[activeAccId] ?? "") : "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErrRaw = (app.quotaRefreshError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErr = (!globalErrRaw.isEmpty && !InterfaceText.isMultiAccountSummary(globalErrRaw)) ? globalErrRaw : ""
+                let refreshErr = !singleErr.isEmpty ? singleErr : (!serverRefreshErr.isEmpty ? serverRefreshErr : globalErr)
                 let liveEmail = (acc["liveAccountEmail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 // B02: one source of truth for the badge title, its tint and the visible status

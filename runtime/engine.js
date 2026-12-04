@@ -102,7 +102,7 @@
   }
   if (options.translationEnabled === false) {
     if (globalThis[KEY]) {
-      if (globalThis[KEY].state?.()?.runtimeId === options.runtimeId && globalThis[KEY].getLanguageMode?.() === 'en') {
+      if (globalThis[KEY].state?.()?.runtimeId === options.runtimeId && globalThis[KEY].state?.()?.hudOnly === true && globalThis[KEY].getLanguageMode?.() === 'en') {
         globalThis[KEY].update?.(options.dictionary);
         globalThis.__GRAVITYBOX_ATTACH_HUD__?.();
         return;
@@ -176,7 +176,7 @@
   /* PROTECTED keeps user content, code and editors in English. `[data-testid="conversation-row-sidebar"]`
      is the container the app really uses for the conversation list: its title <span> is NOT inside
      `a[href^="/c/"]`, so relying on the anchor alone left conversation titles translatable. */
-  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"],[data-testid="aux-pane-floating-composer-trigger"],[data-testid="feed-card-latest-reply"],[data-testid="feed-card-now-doing"],[data-testid="feed-card-blocker"],[data-testid="feed-details-plan-content"],[data-testid="agent-remote-session-search-result"],[data-testid="session-ref-snippet"],[data-testid="session-ref-title"],[data-testid="session-speaker-label"],[data-testid="chat-mention-chip"],[data-testid="credential-host-chips"]';
+  const PROTECTED_CORE = 'script,style,code,pre,input,textarea,svg,canvas,.file-tree,[data-message-id],[contenteditable]:not([contenteditable="false"]),[data-gravitybox-protect],[data-message-author-role],[data-testid*="message"]:not([data-testid="cascade-system-message-toolbar"]),[data-testid*="conversation-title"],[data-testid="conversation-row-sidebar"],[data-testid*="conversation-row"],[data-testid*="artifact"]:not([data-testid^="shortcut-row-"]),[data-testid="planner-response-text"],[data-testid="user-input-step"],[data-testid="breadcrumb-segment"],[data-testid="project-header"],[data-testid="project-selector-trigger"],a[href^="/c/"],a[href*="/c/"],.monaco-editor,.xterm,.markdown,.markdown-frontmatter,.markdown-alert-title,.notebook-markdown-cell,.prose,[role="log"],.chat-message,.message-content,.conversation-title,.terminal,.output-view,.debug-console,.code-view,.artifact-container,.model-item,.gravitybox-project-name,[data-testid*="attachment"],[data-testid*="file-chip"],[data-testid*="context-chip"],[data-testid="side-question-followup-user"],[data-testid="voice-transcript-summary"],[data-testid="coordinator-card-latest-line"],[data-testid="coordinator-worker-card"] .truncate,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[role="tree"],[role="treeitem"],[data-uri]:not([data-testid="comment-pill"]),[data-testid="file-title-name"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="branch-pill-label"],[data-testid="branch-option"],[data-testid="branch-repo-label"],[data-testid^="terminal-cwd-"],[data-testid="bottom-terminal-panel-title"],[data-testid="webview-download-filename"],[data-testid="entity-pill"],[data-testid="user-message-document-chip"],[data-testid="pill-comment-anchor-text"],[data-testid="side-question-tab-header-name"],[data-testid="subagent-tab-header-title"],[data-testid="project-selector-item"],[data-testid^="github-repo-option-"],[data-testid^="gcp-project-combobox-option-"],[data-testid="ssh-host-project-item"],[data-testid^="wsl-connect-"],[data-testid^="new-tab-result-"],[data-testid^="fastpick-item-"][data-item-id*="://"],[data-testid^="fastpick-item-"][data-item-id^="/"],[data-testid="changed-file-row"],[data-testid="background-task-row"],[data-testid="overview-decorator-row"],[data-testid="browser-subagent-row"],[data-testid^="sidebar-agent-row-"],[data-testid="aux-pane-floating-composer-trigger"],[data-testid="feed-card-latest-reply"],[data-testid="feed-card-now-doing"],[data-testid="feed-card-blocker"],[data-testid="feed-details-plan-content"],[data-testid="agent-remote-session-search-result"],[data-testid="session-ref-snippet"],[data-testid="session-ref-title"],[data-testid="session-speaker-label"],[data-testid="chat-mention-chip"],[data-testid="credential-host-chips"],[data-testid="workspace-trust-folder"],[data-testid="session-live-thinking-body"],[data-testid="live-browser-tab-address"],[data-testid="automation-command-text"],[data-testid="dynamic-oauth-callback-uri"]';
   const PROTECTED = PROTECTED_CORE + ',[data-testid*="model"]:not([data-testid^="shortcut-row-"])';
   const SETTINGS_MODEL_PROTECTED = '[data-testid*="model-selector"],[data-testid*="model-picker"],[data-testid*="model-option"],[data-testid*="model-item"],[data-testid*="model-name"],[data-testid*="custom-model"]';
   const SETTINGS_MODEL_WIDGET = '[role="combobox"],[aria-haspopup],[role="menu"],[role="listbox"],[role="option"]';
@@ -1884,9 +1884,33 @@
       replace: (_, a, d) => `新增 ${a} 行，删除 ${d} 行`
     },
     {
+      key: "Sign in to {name} ({surface})",
+      pattern: /^Sign\s+in\s+to\s+([^?!{}\n]{1,120})\s+\((Remote|Cloud)\)$/i,
+      replace: (_, name, surface) => `登录到 ${nestedLabel(name)}（${/^cloud$/i.test(surface) ? '云端' : '远程'}）`
+    },
+    {
       key: "{name} (Remote)",
       pattern: /^(.+?)\s+\(Remote\)$/i,
       replace: (_, name) => `${nestedLabel(name)}（远程）`
+    },
+    {
+      key: "{name} (Cloud)",
+      pattern: /^(.+?)\s+\(Cloud\)$/i,
+      replace: (_, name) => `${nestedLabel(name)}（云端）`
+    },
+    {
+      key: "No server is listening on port {port} inside the {surface} workspace. Start it, or ask the agent to, then retry.",
+      pattern: /^No\s+server\s+is\s+listening\s+on\s+port\s+(\d+)\s+inside\s+the\s+(remote|cloud)\s+workspace\.\s+Start\s+it,\s+or\s+ask\s+the\s+agent\s+to,\s+then\s+retry\.?$/i,
+      replace: (_, port, surface) => `${/^cloud$/i.test(surface) ? '云端' : '远程'}工作区内端口 ${port} 上没有正在监听的服务。请启动服务，或让智能体启动后再重试。`
+    },
+    {
+      key: "No {surface} {kind}",
+      pattern: /^No\s+(remote|cloud)\s+(projects|workspaces|conversations|environments|tasks|sessions|hosts)$/i,
+      replace: (_, surface, kind) => {
+        const s = /^cloud$/i.test(surface) ? '云端' : '远程';
+        const map = { projects: '项目', workspaces: '工作区', conversations: '对话', environments: '运行环境', tasks: '任务', sessions: '会话', hosts: '主机' };
+        return `暂无${s}${map[kind.toLowerCase()] || kind}`;
+      }
     },
     {
       key: "Account this MCP server uses: {name}",
@@ -2762,6 +2786,147 @@
       pattern: /^Create\s+plugin,\s*([^?!{}\n]{1,120})$/i,
       guard: (_, m) => !/\.\s|\.$/.test(m[1]),
       replace: (_, n) => `创建插件，${n}`
+    },
+    // 18. 2.38.0 新增动态模板
+    {
+      key: "{count}% used",
+      pattern: /^(\d+(?:\.\d+)?)%\s+used$/i,
+      replace: (_, n) => `已用 ${n}%`
+    },
+    {
+      key: "{count}% of the context window used",
+      pattern: /^(\d+(?:\.\d+)?)%\s+of\s+the\s+context\s+window\s+used$/i,
+      replace: (_, n) => `已使用 ${n}% 的上下文窗口`
+    },
+    {
+      key: "Context window {count}% full",
+      pattern: /^Context\s+window\s+(\d+(?:\.\d+)?)%\s+full$/i,
+      replace: (_, n) => `上下文窗口已用 ${n}%`
+    },
+    {
+      key: "Context window about {count}% full, compacted since the last response",
+      pattern: /^Context\s+window\s+about\s+(\d+(?:\.\d+)?)%\s+full,\s+compacted\s+since\s+the\s+last\s+response$/i,
+      replace: (_, n) => `上下文窗口约已用 ${n}%，自上次回复后已压缩`
+    },
+    {
+      key: "Use banked reset ({count} left)",
+      pattern: /^Use\s+banked\s+reset\s+\((\d+)\s+left\)$/i,
+      replace: (_, n) => `使用备用重置（剩余 ${n} 次）`
+    },
+    {
+      key: "{count} banked resets",
+      pattern: /^(\d+)\s+banked\s+resets?$/i,
+      replace: (_, n) => `${n} 次备用重置`
+    },
+    {
+      key: "Saved Gemini API key ending in {suffix}",
+      pattern: /^Saved\s+Gemini\s+API\s+key\s+ending\s+in\s+([^\s?!{}\n]{1,32})$/i,
+      replace: (_, s) => `已保存尾号为 ${s} 的 Gemini API 密钥`
+    },
+    {
+      key: "Trust folders in {name}?",
+      pattern: /^Trust\s+folders\s+in\s+([^?!{}\n]{1,120})\?$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `是否信任 ${n} 中的文件夹？`
+    },
+    {
+      key: "Always allow {app} (still asks before deleting or sending)",
+      pattern: /^Always\s+allow\s+([^?!{}\n]{1,120})\s+\(still\s+asks\s+before\s+deleting\s+or\s+sending\)$/i,
+      replace: (_, n) => `始终允许 ${n}（删除或发送前仍会询问）`
+    },
+    {
+      key: "Always isn't offered for {app}: it can reach your messages, files or the web.",
+      pattern: /^Always\s+isn['’]t\s+offered\s+for\s+([^?!{}\n]{1,120}):\s+it\s+can\s+reach\s+your\s+messages,\s+files\s+or\s+the\s+web\.?$/i,
+      replace: (_, n) => `不支持对 ${n} 设为“始终”：它可访问您的消息、文件或网络。`
+    },
+    {
+      key: "You're in control — the agent has stopped. Finish in {app}, then message the agent if you want it to continue.",
+      pattern: /^You['’]re\s+in\s+control\s+—\s+the\s+agent\s+has\s+stopped\.\s+Finish\s+in\s+([^?!{}\n]{1,120}),\s+then\s+message\s+the\s+agent\s+if\s+you\s+want\s+it\s+to\s+continue\.?$/i,
+      replace: (_, n) => `已由您接管 — 智能体已停止。请在 ${n} 中完成操作，如需智能体继续请再向其发消息。`
+    },
+    {
+      key: "· verified by {name}",
+      pattern: /^·\s+verified\s+by\s+([^?!{}\n]{1,120})$/i,
+      replace: (_, n) => `· 已由 ${n} 验证`
+    },
+    {
+      key: "Verified by {name}",
+      pattern: /^Verified\s+by\s+([^?!{}\n]{1,120})$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `已由 ${n} 验证`
+    },
+    {
+      key: "Upload all local ({count})",
+      pattern: /^Upload\s+all\s+local\s+\((\d+)\)$/i,
+      replace: (_, n) => `上传全部本地技能 (${n})`
+    },
+    {
+      key: "Upload {name} to Remote",
+      pattern: /^Upload\s+([^?!{}\n]{1,120})\s+to\s+Remote$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `将 ${n} 上传至远程`
+    },
+    {
+      key: "No cookies found for {site} in Chrome.",
+      pattern: /^No\s+cookies\s+found\s+for\s+([^?!{}\n]{1,120})\s+in\s+Chrome\.?$/i,
+      guard: (_, m) => !/^the\s+selected\s+sites$/i.test(m[1].trim()) && !/\.\s|\.$/.test(m[1]),
+      replace: (_, s) => `未在 Chrome 中找到 ${s} 的 Cookie。`
+    },
+    {
+      key: "No sites match “{query}”.",
+      pattern: /^No\s+sites\s+match\s+[“"](.+?)[”"]\.?$/i,
+      replace: (_, q) => `没有匹配“${q}”的站点。`
+    },
+    {
+      key: "Marked {count} conversations as read",
+      pattern: /^Marked\s+(\d+)\s+conversations?\s+as\s+read$/i,
+      replace: (_, n) => `已将 ${n} 个对话标记为已读`
+    },
+    {
+      key: "Edit {name} in chat",
+      pattern: /^Edit\s+([^?!{}\n]{1,120})\s+in\s+chat$/i,
+      guard: (_, m) => !/\.\s|\.$/.test(m[1]),
+      replace: (_, n) => `在对话中编辑 ${n}`
+    },
+    {
+      key: "Show {count} more ({remaining} remaining)",
+      pattern: /^Show\s+(\d+)\s+more\s+\(([\d,]+)\s+remaining\)$/i,
+      replace: (_, n, r) => `再显示 ${n} 项（剩余 ${r} 项）`
+    },
+    {
+      key: "Changes take effect after restarting {app}.",
+      pattern: /^Changes\s+take\s+effect\s+after\s+restarting\s+([^?!{}\n]{1,80}?)\.?$/i,
+      replace: (_, a) => `重启 ${a} 后更改生效。`
+    },
+    {
+      key: "Chrome: {profile}",
+      pattern: /^Chrome:\s*([^?!{}\n]{1,120})$/i,
+      replace: (_, p) => `Chrome：${p}`
+    },
+    {
+      key: "{name} has stopped; other agents keep working. The tab is yours until you select Done.",
+      pattern: /^([^?!{}\n]{1,120})\s+has\s+stopped;\s+other\s+agents\s+keep\s+working\.\s+The\s+tab\s+is\s+yours\s+until\s+you\s+select\s+Done\.?$/i,
+      replace: (_, a) => `${a} 已停止，其他智能体仍在继续工作。在选择“完成”前，此标签页归您控制。`
+    },
+    {
+      key: "{name} waits while you use its tab; other agents keep working. Select Done to hand the tab back.",
+      pattern: /^([^?!{}\n]{1,120})\s+waits\s+while\s+you\s+use\s+its\s+tab;\s+other\s+agents\s+keep\s+working\.\s+Select\s+Done\s+to\s+hand\s+the\s+tab\s+back\.?$/i,
+      replace: (_, a) => `在您操作此标签页期间，${a} 将暂停等待，其他智能体继续工作。选择“完成”即可交还控制权。`
+    },
+    {
+      key: "Keyboard input for {name}",
+      pattern: /^Keyboard\s+input\s+for\s+([^?!{}\n]{1,120})$/i,
+      replace: (_, n) => `${n} 的键盘输入`
+    },
+    {
+      key: "Live tab of {name}",
+      pattern: /^Live\s+tab\s+of\s+([^?!{}\n]{1,120})$/i,
+      replace: (_, n) => `${n} 的实时标签页`
+    },
+    {
+      key: ", expires {date}",
+      pattern: /^,\s+expires\s+([^?!{}\n]{1,80})$/i,
+      replace: (_, d) => `，到期时间 ${d}`
     }
   ];
 
@@ -3526,7 +3691,7 @@
      a node between "translatable" and "protected", so a reconcile pass is requested; the reconcile
      walks only the recorded nodes instead of re-scanning the changed node's whole subtree. */
   const STATIC_PROTECTED_OBS_SELECTOR =
-    '[data-gravitybox-protect],.monaco-editor,.xterm,[data-message-id],[data-message-author-role],[data-testid="planner-response-text"],.markdown,.prose,pre,code,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[contenteditable]:not([contenteditable="false"]),[role="tree"],[role="treeitem"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"])';
+    '[data-gravitybox-protect],.monaco-editor,.xterm,[data-message-id],[data-message-author-role],[data-testid="planner-response-text"],.markdown,.prose,pre,code,.code-block,.code-line,.line-content,[data-line-tokens],.notebook-code-cell,.notebook-code-input,.notebook-output-text,[data-testid="csv-scroll-viewport"],[data-testid="lsp-reference-item"],[contenteditable]:not([contenteditable="false"]),[role="tree"],[role="treeitem"],[data-file-uri][data-line-number]:not([data-testid="comment-box-row"]):not([data-testid="comment-thread-row"]),[data-testid="workspace-trust-folder"],[data-testid="session-live-thinking-body"],[data-testid="live-browser-tab-address"],[data-testid="automation-command-text"],[data-testid="dynamic-oauth-callback-uri"]';
   observer = new MutationObserver(mutations => {
     if (!scanning) checkRoute();
     if (routeExcluded) return;

@@ -19,10 +19,13 @@ export const WINDOWS_ONLY_PATHS = new Set([
   'tools/smoke-test-win-package.mjs',
   'tools/install-win.ps1',
   'tools/scoop/gravitybox.json.tmpl',
+  'tools/scoop/README.md',
+  'tools/scoop/sync-scoop-bucket.yml.example',
   'tools/update-scoop-manifest.mjs',
   'test/windows-platform.test.mjs',
   '.github/workflows/ci-windows.yml',
   '.github/workflows/package-windows.yml',
+  '.github/workflows/sync-scoop-bucket.yml',
 ]);
 
 /** Excludes Finder/Explorer metadata, Windows-only tooling/workflows, and README screenshot previews from the macOS/core code release digest. */

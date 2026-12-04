@@ -1,10 +1,13 @@
+import { useEffect, useState } from 'react';
 import {
+  ArrowDownCircle,
   BarChart2,
   ExternalLink,
   Info,
   LayoutGrid,
   Moon,
   Settings,
+  Star,
   Sun,
   Users,
 } from 'lucide-react';
@@ -12,6 +15,8 @@ import { BrandMark } from '../components/BrandMark';
 import { Modal } from '../components/Modal';
 import { ToastBanner } from '../components/Toast';
 import { useApp } from '../context/AppContext';
+import { formatReleaseNoteLines, recordUpdateModalStarShown, shouldShowUpdateModalStar } from '../lib/starPrompt';
+import { openExternalUrl } from '../lib/tauri';
 import type { PageKey } from '../lib/types';
 import { AboutPage } from '../pages/AboutPage';
 import { AccountsPage } from '../pages/AccountsPage';
@@ -27,6 +32,9 @@ const NAV_ITEMS: Array<{ key: PageKey; labelKey: string; Icon: typeof LayoutGrid
   { key: 'about', labelKey: 'nav.about', Icon: Info },
 ];
 
+const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
+const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+
 export function MainWindow() {
   const {
     t,
@@ -37,12 +45,50 @@ export function MainWindow() {
     setActivePage,
     reachable,
     status,
+    updateCheck,
+    updateModalOpen,
+    openUpdateModal,
+    closeUpdateModal,
+    starPromptDismissed,
+    markStarClicked,
     openAntigravity,
     maskText,
     toast,
+    showToast,
     clearToast,
     confirmDialog,
   } = useApp();
+
+  const [starWriteFailed, setStarWriteFailed] = useState(false);
+  const hasAvailableUpdate = updateCheck.status === 'available' && Boolean(updateCheck.latestVersion);
+  const latestTag = updateCheck.latestVersion
+    ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
+    : '';
+  const showModalStar =
+    hasAvailableUpdate &&
+    !starWriteFailed &&
+    shouldShowUpdateModalStar(updateCheck.latestVersion, starPromptDismissed);
+
+  useEffect(() => {
+    if (updateModalOpen && showModalStar && updateCheck.latestVersion) {
+      const persisted = recordUpdateModalStarShown(updateCheck.latestVersion);
+      if (!persisted) {
+        setStarWriteFailed(true);
+      }
+    }
+  }, [updateModalOpen, showModalStar, updateCheck.latestVersion]);
+
+  const openReleasePage = () => {
+    const target = updateCheck.releaseUrl && updateCheck.releaseUrl.startsWith('https://github.com/')
+      ? updateCheck.releaseUrl
+      : RELEASES_URL;
+    void openExternalUrl(target).catch((e) => showToast(String(e), true));
+  };
+
+  const openStarRepo = () => {
+    markStarClicked();
+    void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true));
+  };
 
   const statusDotColor = !reachable
     ? 'var(--danger)'
@@ -131,6 +177,24 @@ export function MainWindow() {
             </button>
           </div>
 
+          {hasAvailableUpdate && (
+            <button
+              type="button"
+              className="gb-nav-item"
+              style={{
+                fontSize: 12.5,
+                height: 32,
+                background: 'var(--blue-soft)',
+                color: 'var(--blue-text)',
+                fontWeight: 600,
+              }}
+              onClick={openUpdateModal}
+            >
+              <ArrowDownCircle size={14} />
+              <span>{t('sidebar.install_update')}</span>
+            </button>
+          )}
+
           <button
             type="button"
             className="gb-nav-item"
@@ -155,6 +219,135 @@ export function MainWindow() {
       </main>
 
       <ToastBanner toast={toast} onClose={clearToast} maskText={maskText} />
+
+      {/* Unified Release Update Sheet */}
+      <Modal
+        open={updateModalOpen && hasAvailableUpdate}
+        onClose={closeUpdateModal}
+        maxWidth={452}
+        ariaLabelledBy="gb-update-sheet-title"
+      >
+        {hasAvailableUpdate && (
+          <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <div
+                  style={{
+                    width: 36,
+                    height: 36,
+                    borderRadius: 9.5,
+                    background: 'var(--pill-neutral-bg)',
+                    border: '0.75px solid var(--pill-neutral-border)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                >
+                  <BrandMark size={21} />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                  <h3 id="gb-update-sheet-title" style={{ margin: 0, fontSize: 16, fontWeight: 700 }}>
+                    {t('update.sheet.title_available')}
+                  </h3>
+                  <span className="gb-pill gb-pill-blue tabular">{latestTag}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="gb-focusable"
+                onClick={openReleasePage}
+                style={{
+                  border: 'none',
+                  borderRadius: 4,
+                  background: 'transparent',
+                  color: 'var(--blue-text)',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  padding: '2px 4px',
+                  flexShrink: 0,
+                }}
+              >
+                {t('update.sheet.full_notes')}
+              </button>
+            </div>
+
+            <div
+              className="gb-subcard"
+              style={{
+                padding: '12px 14px',
+                maxHeight: 210,
+                overflowY: 'auto',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 7,
+              }}
+            >
+              {formatReleaseNoteLines(updateCheck.changelog, t('update.default_changelog')).map((item, idx) =>
+                item.bullet ? (
+                  <div
+                    key={idx}
+                    style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12.5, lineHeight: 1.5 }}
+                  >
+                    <span
+                      style={{
+                        width: 5.5,
+                        height: 5.5,
+                        borderRadius: '50%',
+                        background: 'var(--blue)',
+                        marginTop: 7,
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span>{item.text}</span>
+                  </div>
+                ) : (
+                  <div key={idx} style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary)', marginTop: idx === 0 ? 0 : 3 }}>
+                    {item.text}
+                  </div>
+                ),
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <div>
+                {showModalStar && (
+                  <button
+                    type="button"
+                    className="gb-btn gb-btn-sm"
+                    onClick={openStarRepo}
+                    style={{
+                      background: 'var(--warning-soft)',
+                      borderColor: 'var(--warning-border)',
+                      color: 'var(--warning)',
+                      fontWeight: 500,
+                    }}
+                  >
+                    <Star size={12} fill="currentColor" />
+                    <span>{t('update.sheet.star_cta')}</span>
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                <button type="button" className="gb-btn" onClick={closeUpdateModal}>
+                  {t('update.sheet.later')}
+                </button>
+                <button
+                  type="button"
+                  className="gb-btn gb-btn-primary"
+                  onClick={() => {
+                    openReleasePage();
+                    closeUpdateModal();
+                  }}
+                >
+                  {t('update.sheet.download_on_github')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Global Confirmation Dialog */}
       <Modal

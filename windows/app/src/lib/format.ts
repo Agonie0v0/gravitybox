@@ -35,6 +35,33 @@ function formatStandaloneGemini(stripped: string): string | null {
   return `Gemini ${ver} ${code}`;
 }
 
+function humanizeKnownModelSlug(slug: string): string | null {
+  const mGemini = /^gemini-(\d+(?:\.\d+)?)-([a-z][a-z0-9]*(?:-[a-z0-9]+)*)$/i.exec(slug);
+  if (mGemini) {
+    const ver = mGemini[1];
+    const rest = mGemini[2]
+      .split('-')
+      .map((s) => (s ? s[0].toUpperCase() + s.slice(1) : s))
+      .join(' ');
+    return `Gemini ${ver} ${rest}`;
+  }
+  const mClaude = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/i.exec(slug);
+  if (mClaude) {
+    const family = mClaude[1][0].toUpperCase() + mClaude[1].slice(1).toLowerCase();
+    const ver = mClaude[3] ? `${mClaude[2]}.${mClaude[3]}` : mClaude[2];
+    return `Claude ${family} ${ver}`;
+  }
+  const mGpt = /^gpt-(\d+(?:\.\d+)?[a-z]?)(?:-([a-z0-9-]+))?$/i.exec(slug);
+  if (mGpt) {
+    const ver = mGpt[1];
+    const rest = mGpt[2]
+      ? ' ' + mGpt[2].split('-').map((s) => (s === 'mini' ? 'mini' : s ? s[0].toUpperCase() + s.slice(1) : s)).join(' ')
+      : '';
+    return `GPT-${ver}${rest}`;
+  }
+  return null;
+}
+
 export function modelDisplayName(identifier: string): string {
   const trimmed = identifier.trim();
   if (!trimmed) return identifier;
@@ -51,7 +78,7 @@ export function modelDisplayName(identifier: string): string {
         const baseRaw = trimmed.slice(0, idx).trim();
         const innerRaw = trimmed.slice(idx + open.length, -close.length).trim();
         if (baseRaw && innerRaw) {
-          const baseDisplay = CATALOG_NAMES[baseRaw.toLowerCase()] ?? baseRaw;
+          const baseDisplay = CATALOG_NAMES[baseRaw.toLowerCase()] ?? humanizeKnownModelSlug(baseRaw.toLowerCase()) ?? baseRaw;
           if (EFFORT_SET.has(innerRaw.toLowerCase())) return baseDisplay;
           return `${baseDisplay} ${innerRaw}`;
         }
@@ -77,13 +104,24 @@ export function modelDisplayName(identifier: string): string {
   for (const [suffix, label] of suffixTable) {
     if (stripped.endsWith(suffix)) {
       const baseKey = stripped.slice(0, -suffix.length);
-      const baseName = CATALOG_NAMES[baseKey] ?? formatStandaloneGemini(baseKey);
+      const baseName = CATALOG_NAMES[baseKey] ?? formatStandaloneGemini(baseKey) ?? humanizeKnownModelSlug(baseKey);
       if (baseName) return label ? `${baseName} ${label}` : baseName;
     }
   }
 
+  const effortStripped = stripped.replace(THINKING_SUFFIX_RE, '');
+  if (effortStripped && effortStripped !== stripped) {
+    const baseName =
+      CATALOG_NAMES[effortStripped] ??
+      formatStandaloneGemini(effortStripped) ??
+      humanizeKnownModelSlug(effortStripped);
+    if (baseName) return baseName;
+  }
+
   const standalone = formatStandaloneGemini(stripped);
   if (standalone) return standalone;
+  const humanized = humanizeKnownModelSlug(stripped);
+  if (humanized) return humanized;
   return trimmed;
 }
 

@@ -21,7 +21,8 @@ import {
 const POPOVER_WIDTHS = {
   session: 296,
   tokens: 296,
-  context: 344,
+  context: 296,
+  contextWide: 344,
 };
 
 function isRawNumber(value) {
@@ -194,6 +195,7 @@ function parseColorAlphaToken(token) {
   if (token === undefined || token === null) return 1;
   const trimmed = String(token).trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? clampUnit(pct / 100) : NaN;
@@ -205,6 +207,7 @@ function parseColorAlphaToken(token) {
 function parseRgbChannelToken(token) {
   const trimmed = String(token || '').trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? clampColorByte((pct / 100) * 255) : NaN;
@@ -216,6 +219,7 @@ function parseRgbChannelToken(token) {
 function parseUnitOrPercent(token, percentScale = 1) {
   const trimmed = String(token || '').trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? (pct / 100) * percentScale : NaN;
@@ -224,8 +228,58 @@ function parseUnitOrPercent(token, percentScale = 1) {
   return Number.isFinite(num) ? num : NaN;
 }
 
+function parseHslPercentUnit(token) {
+  const trimmed = String(token || '').trim();
+  if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
+  const rawNum = trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed;
+  const pct = parseFloat(rawNum);
+  return Number.isFinite(pct) ? pct / 100 : NaN;
+}
+
+function parseHueDegrees(token) {
+  const trimmed = String(token || '').trim().toLowerCase();
+  if (!trimmed) return NaN;
+  if (trimmed === 'none') return 0;
+  const match = trimmed.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i);
+  if (!match) return NaN;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val)) return NaN;
+  const unit = match[2] || 'deg';
+  if (unit === 'rad') return (val * 180) / Math.PI;
+  if (unit === 'grad') return val * 0.9;
+  if (unit === 'turn') return val * 360;
+  return val;
+}
+
+function hslToRgbBytes(hDeg, sUnit, lUnit) {
+  const h = (((hDeg % 360) + 360) % 360) / 360;
+  const s = clampUnit(sUnit);
+  const l = clampUnit(lUnit);
+  if (s === 0) {
+    const gray = clampColorByte(l * 255);
+    return { r: gray, g: gray, b: gray };
+  }
+  const hueToRgb = (p, q, t) => {
+    let tt = t;
+    if (tt < 0) tt += 1;
+    if (tt > 1) tt -= 1;
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+    if (tt < 1 / 2) return q;
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return {
+    r: clampColorByte(hueToRgb(p, q, h + 1 / 3) * 255),
+    g: clampColorByte(hueToRgb(p, q, h) * 255),
+    b: clampColorByte(hueToRgb(p, q, h - 1 / 3) * 255),
+  };
+}
+
 /**
- * 解析 CSS 颜色字符串（Hex / rgb / rgba / color(srgb...) / color(srgb-linear...) / oklab / oklch）
+ * 解析 CSS 颜色字符串（Hex / rgb / rgba / hsl / hsla / color(srgb...) / color(srgb-linear...) / oklab / oklch）
  * @param {string} raw
  * @returns {{ r: number, g: number, b: number, a: number } | null}
  */
@@ -281,6 +335,26 @@ export function parseCssColor(raw) {
     return { r, g, b, a };
   }
 
+  const hslMatch = s.match(/^hsla?\(\s*([^)]+)\s*\)$/);
+  if (hslMatch) {
+    const body = hslMatch[1].trim();
+    const slashParts = body.split('/');
+    if (slashParts.length > 2) return null;
+    const hslPart = slashParts[0].trim();
+    const alphaToken = slashParts.length === 2 ? slashParts[1] : undefined;
+    const channels = hslPart.includes(',')
+      ? hslPart.split(',').map((t) => t.trim())
+      : hslPart.split(/\s+/);
+    if (channels.length !== 3 && !(channels.length === 4 && alphaToken === undefined)) return null;
+    const hDeg = parseHueDegrees(channels[0]);
+    const sUnit = parseHslPercentUnit(channels[1]);
+    const lUnit = parseHslPercentUnit(channels[2]);
+    const a = parseColorAlphaToken(channels.length === 4 ? channels[3] : alphaToken);
+    if (![hDeg, sUnit, lUnit, a].every(Number.isFinite)) return null;
+    const { r, g, b } = hslToRgbBytes(hDeg, sUnit, lUnit);
+    return { r, g, b, a };
+  }
+
   const colorSpaceMatch = s.match(/^color\(\s*(srgb|srgb-linear)\s+([^)]+)\s*\)$/);
   if (colorSpaceMatch) {
     const space = colorSpaceMatch[1];
@@ -324,11 +398,7 @@ export function parseCssColor(raw) {
       bLab = parseUnitOrPercent(parts[2], 0.4);
     } else {
       const C = parseUnitOrPercent(parts[1], 0.4);
-      const hStr = parts[2].trim();
-      let hDeg = parseFloat(hStr);
-      if (hStr.endsWith('rad')) hDeg = (parseFloat(hStr) * 180) / Math.PI;
-      else if (hStr.endsWith('grad')) hDeg = parseFloat(hStr) * 0.9;
-      else if (hStr.endsWith('turn')) hDeg = parseFloat(hStr) * 360;
+      const hDeg = parseHueDegrees(parts[2]);
       const rad = (hDeg * Math.PI) / 180;
       aLab = C * Math.cos(rad);
       bLab = C * Math.sin(rad);
@@ -475,8 +545,8 @@ function createDefaultMetrics(conversationId = 'default', sessionRevision = 1) {
       capacityTokensCompact: '—',
       usedRatio: 0,
       usedRatioFormatted: '0%',
-      stepCacheRatio: 0,
-      stepCacheRatioFormatted: '0%',
+      stepCacheRatio: null,
+      stepCacheRatioFormatted: '',
       breakdown: {
         cachedContextTokens: 0,
         cachedContextFormatted: '0 tok',
@@ -548,6 +618,7 @@ export class HudInstance {
     this.lastCenteringSig = '';
     this.activePopoverId = null;
     this.pinnedPopoverId = null;
+    this.contextPopoverNeedsWideLayout = false;
     this.hoverEnterTimer = null;
     this.hoverLeaveTimer = null;
     this.turnClockTimer = null;
@@ -1146,21 +1217,25 @@ export class HudInstance {
 
   readRootCssVar(name) {
     if (typeof document === 'undefined' || !document.documentElement) return '';
-    const root = document.documentElement;
+    const targets = [this.host, document.body, document.documentElement].filter(Boolean);
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      try {
-        const cs = window.getComputedStyle(root);
-        if (cs && typeof cs.getPropertyValue === 'function') {
-          const val = String(cs.getPropertyValue(name) || '').trim();
-          if (val) return val;
-        }
-      } catch {}
+      for (const el of targets) {
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs && typeof cs.getPropertyValue === 'function') {
+            const val = String(cs.getPropertyValue(name) || '').trim();
+            if (val) return val;
+          }
+        } catch {}
+      }
     }
-    if (root.style && typeof root.style.getPropertyValue === 'function') {
-      try {
-        const inlineVal = String(root.style.getPropertyValue(name) || '').trim();
-        if (inlineVal) return inlineVal;
-      } catch {}
+    for (const el of targets) {
+      if (el.style && typeof el.style.getPropertyValue === 'function') {
+        try {
+          const inlineVal = String(el.style.getPropertyValue(name) || '').trim();
+          if (inlineVal) return inlineVal;
+        } catch {}
+      }
     }
     return '';
   }
@@ -1195,34 +1270,33 @@ export class HudInstance {
     if (isDark ? !rawCard : !rawBg && !rawCard) return false;
 
     const probeCs = this.readThemeProbeStyles();
-    let cardRgba = probeCs ? parseCssColor(probeCs.backgroundColor) : null;
-    if (!cardRgba || cardRgba.a <= 0) {
-      if (!isDark) {
-        const bgFallback = rawBg ? parseCssColor(rawBg) : null;
-        const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
-        if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
-          cardRgba = {
-            r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
-            g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
-            b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
-            a: 1,
-          };
-        } else {
-          cardRgba = bgFallback || raisedFallback;
-        }
+    let cardRgba;
+    if (probeCs) {
+      cardRgba = parseCssColor(probeCs.backgroundColor);
+    } else if (!isDark) {
+      const bgFallback = rawBg ? parseCssColor(rawBg) : null;
+      const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
+      if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
+        cardRgba = {
+          r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
+          g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
+          b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
+          a: 1,
+        };
       } else {
-        cardRgba = parseCssColor(rawCard);
+        cardRgba = bgFallback || raisedFallback;
       }
+    } else {
+      cardRgba = parseCssColor(rawCard);
     }
     if (!cardRgba || cardRgba.a < 0.98) {
       return false;
     }
 
     if (!isDark) {
-      let bgRgba = probeCs ? parseCssColor(probeCs.borderTopColor) : null;
-      if ((!bgRgba || bgRgba.a <= 0) && rawBg) {
-        bgRgba = parseCssColor(rawBg);
-      }
+      const bgRgba = probeCs
+        ? parseCssColor(probeCs.borderTopColor)
+        : (rawBg ? parseCssColor(rawBg) : null);
       if (bgRgba && bgRgba.a > 0) {
         if (bgRgba.a < 0.98 || perceivedLuminance(bgRgba) < 128) {
           return false;
@@ -1234,15 +1308,16 @@ export class HudInstance {
 
     const lum = perceivedLuminance(cardRgba);
     if (isDark ? lum >= 128 : lum < 128) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
     const rawFg = this.readRootCssVar('--foreground');
-    let fgRgba = probeCs ? parseCssColor(probeCs.color) : null;
-    if ((!fgRgba || fgRgba.a <= 0) && rawFg) {
-      fgRgba = parseCssColor(rawFg);
-    }
-    if (rawFg && (!fgRgba || fgRgba.a < 0.7)) {
+    const fgRgba = probeCs
+      ? parseCssColor(probeCs.color)
+      : (rawFg ? parseCssColor(rawFg) : null);
+    if ((rawFg || (fgRgba && fgRgba.a > 0)) && (!fgRgba || fgRgba.a < 0.7)) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
@@ -1250,20 +1325,63 @@ export class HudInstance {
       ? { r: 244, g: 244, b: 246, a: 1 }
       : { r: 10, g: 10, b: 12, a: 1 };
     const resolvedFg = fgRgba && fgRgba.a >= 0.7 ? alphaCompositeColor(fgRgba, cardRgba) : fallbackFg;
-    if (computeContrastRatio(cardRgba, resolvedFg) < 4.0) {
+    if (computeContrastRatio(cardRgba, resolvedFg) < 4.5) {
+      this.lastNativeDarkOled = false;
       return false;
     }
 
     const rawSecFg = this.readRootCssVar('--secondary-foreground') || this.readRootCssVar('--muted-foreground');
-    if (rawSecFg) {
-      const secRgba = parseCssColor(rawSecFg);
-      if (secRgba && secRgba.a > 0) {
-        const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
-        if (computeContrastRatio(cardRgba, resolvedSec) < 2.8) {
-          return false;
-        }
+    const probeSecRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
+    if (rawSecFg || (probeSecRgba && probeSecRgba.a > 0)) {
+      const secRgba = probeCs ? probeSecRgba : parseCssColor(rawSecFg);
+      if (!secRgba || secRgba.a <= 0) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+      const resolvedSec = alphaCompositeColor(secRgba, cardRgba);
+      if (computeContrastRatio(cardRgba, resolvedSec) < 4.0) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+    } else {
+      const fallbackSec = isDark
+        ? { r: 161, g: 161, b: 170, a: 1 }
+        : { r: 82, g: 82, b: 91, a: 1 };
+      if (computeContrastRatio(cardRgba, fallbackSec) < 4.0) {
+        this.lastNativeDarkOled = false;
+        return false;
       }
     }
+
+    const rawMutedFg = this.readRootCssVar('--muted-foreground');
+    const probeMutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
+    if (rawMutedFg || (probeMutedRgba && probeMutedRgba.a > 0)) {
+      const mutedRgba = probeCs ? probeMutedRgba : parseCssColor(rawMutedFg);
+      if (!mutedRgba || mutedRgba.a <= 0) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+      const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
+      if (computeContrastRatio(cardRgba, resolvedMuted) < 2.5) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+    } else {
+      const fallbackMutedBase = isDark
+        ? { r: 142, g: 142, b: 152, a: 1 }
+        : { r: 113, g: 113, b: 122, a: 1 };
+      const effectiveFallbackMuted = {
+        r: fallbackMutedBase.r * 0.8 + resolvedFg.r * 0.2,
+        g: fallbackMutedBase.g * 0.8 + resolvedFg.g * 0.2,
+        b: fallbackMutedBase.b * 0.8 + resolvedFg.b * 0.2,
+        a: 1,
+      };
+      if (computeContrastRatio(cardRgba, effectiveFallbackMuted) < 2.5) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+    }
+    this.lastNativeDarkOled = Boolean(isDark && lum < 12);
     return true;
   }
 
@@ -1363,7 +1481,12 @@ export class HudInstance {
         } catch {}
       }
       if (!resolvedByComputed) {
-        const probeCs = this.readThemeProbeStyles();
+        const hasHostThemeTokens = Boolean(
+          this.readRootCssVar('--background') ||
+          this.readRootCssVar('--onyx-raised') ||
+          this.readRootCssVar('--card')
+        );
+        const probeCs = hasHostThemeTokens ? this.readThemeProbeStyles() : null;
         let probeBg = null;
         if (probeCs) {
           for (const candidate of [probeCs.borderTopColor, probeCs.borderColor, probeCs.backgroundColor]) {
@@ -1400,8 +1523,20 @@ export class HudInstance {
       if (this.host.getAttribute('data-theme-sync') !== 'native') {
         this.host.setAttribute('data-theme-sync', 'native');
       }
-    } else if (this.host.getAttribute('data-theme-sync') !== null) {
-      this.host.removeAttribute?.('data-theme-sync');
+      if (this.lastNativeDarkOled) {
+        if (this.host.getAttribute('data-theme-oled') !== 'true') {
+          this.host.setAttribute('data-theme-oled', 'true');
+        }
+      } else if (this.host.getAttribute('data-theme-oled') !== null) {
+        this.host.removeAttribute?.('data-theme-oled');
+      }
+    } else {
+      if (this.host.getAttribute('data-theme-sync') !== null) {
+        this.host.removeAttribute?.('data-theme-sync');
+      }
+      if (this.host.getAttribute('data-theme-oled') !== null) {
+        this.host.removeAttribute?.('data-theme-oled');
+      }
     }
     const meterFillEl = this.getShadowEl('#hud-meter-fill');
     if (meterFillEl && this.lastMetrics?.context?.hasUsageData) {
@@ -1669,7 +1804,7 @@ export class HudInstance {
         <div class="hud-popover-inner">
           <div class="hud-popover-header">
             <span class="hud-popover-title">
-              <span class="hud-status-dot" style="margin-right:2px" aria-hidden="true"></span>
+              <span class="hud-status-dot" aria-hidden="true"></span>
               <span id="pop-session-title">${this.t('popSessionTitle')}</span>
             </span>
             <span class="hud-popover-badge" id="pop-session-badge">${this.t('popSessionBadge', { turns: 0, steps: 0 })}</span>
@@ -1818,9 +1953,20 @@ export class HudInstance {
               </span>
               <span class="hud-popover-val" id="val-seg-msg">0 tok</span>
             </div>
+            <div class="hud-popover-row" id="row-ctx-step-cache">
+              <span class="hud-popover-label" id="lbl-ctx-step-cache">${this.t('lblCtxStepCache')}</span>
+              <span class="hud-popover-val" id="val-ctx-step-cache">—</span>
+            </div>
+          </div>
+          <div class="hud-popover-divider-dashed" id="divider-ctx-summary" aria-hidden="true"></div>
+          <div class="hud-popover-grid">
             <div class="hud-popover-row" id="row-ctx-peak">
               <span class="hud-popover-label" id="lbl-ctx-peak">${this.t('lblCtxPeak')}</span>
               <span class="hud-popover-val" id="val-ctx-peak">0 tok</span>
+            </div>
+            <div class="hud-popover-row" id="row-ctx-compactions">
+              <span class="hud-popover-label" id="lbl-ctx-compactions">${this.t('lblCtxCompactions')}</span>
+              <span class="hud-popover-val" id="val-ctx-compactions">—</span>
             </div>
             <div class="hud-popover-row" id="row-ctx-model">
               <span class="hud-popover-label" id="lbl-ctx-model">${this.t('lblCtxModel')}</span>
@@ -1915,12 +2061,19 @@ export class HudInstance {
     if (modelShortEl) modelShortEl.textContent = '';
     const stagesWrapEl = this.getShadowEl('#hud-ctx-stages-wrap');
     if (stagesWrapEl) stagesWrapEl.setAttribute('hidden', '');
+    this.contextPopoverNeedsWideLayout = false;
+    this.getShadowEl('#hud-popover-context')?.setAttribute?.('data-layout-width', 'compact');
     const stagesListEl = this.getShadowEl('#hud-ctx-stages-list');
     if (stagesListEl) {
       stagesListEl.textContent = '';
       stagesListEl.innerHTML = '';
     }
     this.getShadowEl('#row-ctx-model')?.removeAttribute?.('hidden');
+    this.getShadowEl('#row-ctx-compactions')?.removeAttribute?.('hidden');
+    const stepCacheResetEl = this.getShadowEl('#val-ctx-step-cache');
+    if (stepCacheResetEl) stepCacheResetEl.textContent = '—';
+    const compactionsResetEl = this.getShadowEl('#val-ctx-compactions');
+    if (compactionsResetEl) compactionsResetEl.textContent = '—';
     const latestTpsEl = this.getShadowEl('#val-tps-latest');
     if (latestTpsEl) {
       latestTpsEl.textContent = '—';
@@ -2054,6 +2207,16 @@ export class HudInstance {
   formatCompactTurnDuration(sec, locale = this.locale) {
     const resolved = locale === true ? 'en' : locale === false ? 'zh-Hans' : (locale || this.locale);
     return formatTurnDurationCompact(sec, resolved);
+  }
+
+  formatBareCompactDuration(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0s';
+    const rounded = Math.max(0, Math.round(sec));
+    if (rounded < 60) return `${rounded}s`;
+    const hours = Math.floor(rounded / 3600);
+    const minutes = Math.floor((rounded % 3600) / 60);
+    if (hours > 0) return `${hours}h${minutes > 0 ? `${minutes}m` : ''}`;
+    return `${minutes}m`;
   }
 
   stopTurnClock() {
@@ -2416,7 +2579,7 @@ export class HudInstance {
     const compactTickDur = this.formatCompactTurnDuration(elapsedSec, this.locale);
     const tickTurnLabel =
       this.lastMetrics?.availability === 'remote_unbridged'
-        ? this.t('remoteObservedDur', { dur: compactTickDur })
+        ? this.t('remoteObservedDur', { dur: this.formatBareCompactDuration(elapsedSec) })
         : compactTickDur;
     this.setTurnDurationText(tickTurnLabel);
     const valTurnDurEl = this.getShadowEl('#val-turn-dur');
@@ -2587,6 +2750,7 @@ export class HudInstance {
     const isPendingTps =
       s.outputTpsPending === true ||
       s.outputTpsFormatted === '计算中...' ||
+      s.outputTpsFormatted === '计算中…' ||
       s.outputTpsFormatted === 'Calculating...' ||
       s.outputTpsFormatted === 'Measuring…' ||
       (isWorkingNow && !(Number(s.samples?.timed) > 0) && s.outputTpsFormatted === '—');
@@ -3006,9 +3170,29 @@ export class HudInstance {
     setTxt('#val-seg-tool', hasContextUsage ? formatTokenCount(b.uncachedContextTokens ?? b.toolTokens, b.uncachedContextFormatted || b.toolTokensCompact) : '—');
     setTxt('#lbl-seg-msg', this.t('lblSegMsg'));
     setTxt('#val-seg-msg', hasContextUsage ? formatTokenCount(b.latestOutputTokens ?? b.messageTokens, b.latestOutputFormatted || b.messageTokensCompact) : '—');
+    setTxt('#lbl-ctx-step-cache', this.t('lblCtxStepCache'));
+    if (!hasContextUsage || c.stepCacheRatio === null) {
+      setTxt('#val-ctx-step-cache', '—');
+    } else {
+      const cachedStepTok = Number(b.cachedContextTokens ?? b.systemTokens);
+      const usedStepTok = Number(c.usedTokens);
+      let stepCacheRatio = isRawNumber(c.stepCacheRatio) ? Number(c.stepCacheRatio) : null;
+      if (stepCacheRatio === null && Number.isFinite(cachedStepTok) && cachedStepTok >= 0 && Number.isFinite(usedStepTok) && usedStepTok > 0) {
+        stepCacheRatio = Math.max(0, Math.min(1, cachedStepTok / usedStepTok));
+      }
+      setTxt(
+        '#val-ctx-step-cache',
+        stepCacheRatio !== null
+          ? formatPopoverPercent(stepCacheRatio, c.stepCacheRatioFormatted)
+          : (typeof c.stepCacheRatioFormatted === 'string' && c.stepCacheRatioFormatted.trim()
+            ? c.stepCacheRatioFormatted.trim()
+            : '—')
+      );
+    }
 
     const effectivePeakCompCount = effectiveModelCompCount;
     const peakRow = q('#row-ctx-peak');
+    const compPopText = formatDetailCompactNumber(effectivePeakCompCount);
     if (peakRow) {
       setTxt('#lbl-ctx-peak', showMultiModel ? this.t('lblCtxModelPeak') : this.t('lblCtxPeak'));
       const hasPeakData = hasContextUsage || (isRawNumber(c.peakContextTokens) && c.peakContextTokens > 0);
@@ -3019,10 +3203,23 @@ export class HudInstance {
           c.peakContextTokens ?? c.usedTokens,
           c.peakContextFormatted || c.usedTokensFormatted
         );
-        const compPopText = formatDetailCompactNumber(effectivePeakCompCount);
+        // 单模型状态下由独立「上下文压缩」行展示，不再在峰值后重复拼接；多模型阶段列表开启时隐藏独立行并保留模型峰值压缩后缀
         const compSuffix =
-          effectivePeakCompCount > 0 ? this.t('ctxPeakCompSuffix', { count: compPopText }) : '';
+          showMultiModel && effectivePeakCompCount > 0 ? this.t('ctxPeakCompSuffix', { count: compPopText }) : '';
         setTxt('#val-ctx-peak', `${peakVal}${compSuffix}`);
+      }
+    }
+    const compactionsRow = q('#row-ctx-compactions');
+    if (compactionsRow) {
+      setTxt('#lbl-ctx-compactions', this.t('lblCtxCompactions'));
+      if (showMultiModel) {
+        compactionsRow.setAttribute('hidden', '');
+      } else {
+        compactionsRow.removeAttribute('hidden');
+        setTxt(
+          '#val-ctx-compactions',
+          hasTelemetry ? this.t('ctxCompactionsCount', { count: compPopText }) : '—'
+        );
       }
     }
     const modelRow = q('#row-ctx-model');
@@ -3047,6 +3244,17 @@ export class HudInstance {
         this.renderModelStagesList(stagesListEl, [], isDark);
       }
     }
+
+    const nextContextWide = Boolean(
+      hasTelemetry && (showMultiModel || (hasActiveRole && Boolean(validShortLabel)))
+    );
+    const contextWidthChanged = this.contextPopoverNeedsWideLayout !== nextContextWide;
+    this.contextPopoverNeedsWideLayout = nextContextWide;
+    const popContextForWidth = q('#hud-popover-context');
+    if (popContextForWidth) {
+      popContextForWidth.setAttribute('data-layout-width', nextContextWide ? 'wide' : 'compact');
+    }
+    const shouldForcePopoverReposition = contextWidthChanged && this.activePopoverId === 'context';
 
     // 7. 同步多语言无障碍标签 (aria-label) 与可核查精确整数摘要 (data-exact-summary)
     const toolbarEl = q('.hud-container');
@@ -3127,6 +3335,8 @@ export class HudInstance {
     }
 
     if (unavailable) {
+      this.contextPopoverNeedsWideLayout = false;
+      popContext?.setAttribute?.('data-layout-width', 'compact');
       const isLoad = metrics.availability === 'loading';
       const isNewConv = metrics.conversationId === 'default';
       const sessionEmptyLabel = isLoad
@@ -3156,7 +3366,8 @@ export class HudInstance {
       stagesWrapEl?.setAttribute('hidden', '');
       this.renderModelStagesList(stagesListEl, [], isDark);
       modelRow?.removeAttribute('hidden');
-      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-peak']) setTxt(sel, '—');
+      compactionsRow?.removeAttribute('hidden');
+      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-turn-dur','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
     } else if (isRemoteUnbridged) {
       const cleanHost = typeof metrics.remoteHostLabel === 'string' ? metrics.remoteHostLabel.trim() : '';
       const hostLabel = cleanHost
@@ -3168,7 +3379,7 @@ export class HudInstance {
           : 0;
       const hasObservedDur = isWorkingNow || observedSec > 0;
       const durText = hasObservedDur
-        ? this.t('remoteObservedDur', { dur: this.formatCompactTurnDuration(observedSec, locale) })
+        ? this.t('remoteObservedDur', { dur: this.formatBareCompactDuration(observedSec) })
         : this.t('statusRemoteUnbridged');
       const sep = locale === 'en' ? ': ' : '：';
       if (capSession) {
@@ -3191,10 +3402,11 @@ export class HudInstance {
       stagesWrapEl?.setAttribute('hidden', '');
       this.renderModelStagesList(stagesListEl, [], isDark);
       modelRow?.removeAttribute('hidden');
-      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-peak']) setTxt(sel, '—');
+      compactionsRow?.removeAttribute('hidden');
+      for (const sel of ['#hud-txt-tokens .hud-tok-total','#hud-txt-tokens .hud-cache-val','#hud-txt-context','#pop-session-badge','#pop-tokens-badge','#val-cache-hit','#val-uncached-in','#val-cached-read','#val-output-tok','#val-est-cost','#val-cache-saved','#val-model-dur','#val-tool-dur','#val-ttft','#val-tps','#val-ttft-latest','#val-tps-latest','#val-ctx-step-cache','#val-ctx-peak','#val-ctx-compactions']) setTxt(sel, '—');
       setTxt('#val-turn-dur', hasObservedDur ? durationText(observedSec, locale) : '—');
     }
-    if (this.activePopoverId) this.repositionActivePopover(false);
+    if (this.activePopoverId) this.repositionActivePopover(shouldForcePopoverReposition);
   }
 
   renderModelStagesList(listEl, stages, isDark) {
@@ -3473,6 +3685,14 @@ export class HudInstance {
           },
           { signal }
         );
+        const inner = popover.querySelector?.('.hud-popover-inner');
+        inner?.addEventListener?.(
+          'scroll',
+          () => {
+            this.syncPopoverScrollCue(popover, inner);
+          },
+          { signal, passive: true }
+        );
       });
     }
 
@@ -3522,11 +3742,11 @@ export class HudInstance {
     if (!container || !container.classList) return;
 
     let nextTier = 'full';
-    if (width > 0 && width < 260) {
+    if (width > 0 && width <= 260) {
       nextTier = 'micro';
       container.classList.add('is-ultra-compact', 'is-micro-compact');
       container.classList.remove('is-compact', 'is-mid-compact');
-    } else if (width >= 260 && width < 360) {
+    } else if (width > 260 && width < 360) {
       nextTier = 'ultra';
       container.classList.add('is-ultra-compact');
       container.classList.remove('is-compact', 'is-mid-compact', 'is-micro-compact');
@@ -3686,6 +3906,25 @@ export class HudInstance {
     }
   }
 
+  resolvePopoverWidth(id) {
+    if (id === 'context') {
+      return this.contextPopoverNeedsWideLayout ? POPOVER_WIDTHS.contextWide : POPOVER_WIDTHS.context;
+    }
+    return POPOVER_WIDTHS[id] || 296;
+  }
+
+  syncPopoverScrollCue(popover, inner) {
+    if (!popover?.classList || !inner) return;
+    const scrollH = typeof inner.scrollHeight === 'number' ? inner.scrollHeight : 0;
+    const clientH = typeof inner.clientHeight === 'number' ? inner.clientHeight : 0;
+    const scrollTop = typeof inner.scrollTop === 'number' ? inner.scrollTop : 0;
+    if (scrollH > clientH + 2 && scrollTop + clientH < scrollH - 2) {
+      popover.classList.add('is-scrollable');
+    } else {
+      popover.classList.remove('is-scrollable');
+    }
+  }
+
   repositionActivePopover(force = false) {
     if (!this.shadow || !this.activePopoverId) return;
     const id = this.activePopoverId;
@@ -3694,7 +3933,7 @@ export class HudInstance {
     const arrow = this.getShadowEl(`#arrow-${id}`);
     if (!capsule || !popover) return;
 
-    const standardWidth = POPOVER_WIDTHS[id] || 296;
+    const standardWidth = this.resolvePopoverWidth(id);
     const calcFn =
       typeof computeUpwardPopoverPosition === 'function'
         ? computeUpwardPopoverPosition
@@ -3705,6 +3944,21 @@ export class HudInstance {
         : globalThis.__GRAVITYBOX_HUD_POPOVER__?.applyPopoverGeometry;
 
     if (typeof calcFn === 'function') {
+      // 5-01: 先依据分栏约束计算实际目标宽度并同步 .is-narrow，再用该受限宽度测量内容高度，
+      // 避免先把 popover.style.width 覆写为 standardWidth 后又因命中几何缓存而残留溢出。
+      const initialPos = calcFn(capsule, standardWidth, 195, 12, 8, 12);
+      const targetWidth =
+        initialPos && typeof initialPos.width === 'number' && initialPos.width > 0
+          ? initialPos.width
+          : standardWidth;
+      if (popover.style && popover.style.width !== `${targetWidth}px`) {
+        popover.style.width = `${targetWidth}px`;
+      }
+      if (targetWidth <= 230) {
+        popover.classList?.add?.('is-narrow');
+      } else {
+        popover.classList?.remove?.('is-narrow');
+      }
       const inner = this.getShadowEl(`#hud-popover-${id} .hud-popover-inner`);
       const innerHeight = typeof inner?.scrollHeight === 'number' && inner.scrollHeight > 40 ? inner.scrollHeight : 0;
       const rawHeight = innerHeight || (typeof popover.scrollHeight === 'number' && popover.scrollHeight > 40 ? popover.scrollHeight : 0);
@@ -3713,6 +3967,7 @@ export class HudInstance {
       if (typeof applyFn === 'function') {
         applyFn(popover, arrow, pos, { force });
       }
+      this.syncPopoverScrollCue(popover, inner);
     }
   }
 
@@ -3739,7 +3994,7 @@ export class HudInstance {
       if (typeof resetGeoFn === 'function') {
         resetGeoFn(pop);
       }
-      if (pop.classList) pop.classList.remove('is-visible');
+      if (pop.classList) pop.classList.remove('is-visible', 'is-scrollable');
       pop.setAttribute('hidden', '');
     });
   }
@@ -3783,6 +4038,7 @@ export class HudInstance {
     this.lastCenteringSig = '';
     this.activePopoverId = null;
     this.pinnedPopoverId = null;
+    this.contextPopoverNeedsWideLayout = false;
   }
 }
 

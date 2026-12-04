@@ -792,7 +792,6 @@ export function normalizedModelFromStored(
     recommended: model.recommended,
     max_tokens: model.max_tokens,
     max_output_tokens: model.max_output_tokens,
-    supported_mime_types: model.supported_mime_types,
   };
 }
 
@@ -1751,6 +1750,16 @@ export function localizeStoredQuotaForIpc(quota: QuotaData | null | undefined): 
         ...quota.refresh_state,
         error: localizeStoredQuotaError(String(quota.refresh_state.error)),
       },
+    };
+  }
+  if (Array.isArray(next.models) && next.models.some((m) => m && Object.prototype.hasOwnProperty.call(m, 'supported_mime_types'))) {
+    next = {
+      ...next,
+      models: next.models.map((m) => {
+        if (!m || !Object.prototype.hasOwnProperty.call(m, 'supported_mime_types')) return m;
+        const { supported_mime_types: _unused, ...rest } = m;
+        return rest;
+      }),
     };
   }
   return next;

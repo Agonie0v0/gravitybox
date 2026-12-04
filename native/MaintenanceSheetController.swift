@@ -4,7 +4,7 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
     static let sheetWidth: CGFloat = 620
     static let sheetHeight: CGFloat = 464
 
-    unowned let app: Assistant
+    private weak var app: Assistant?
     let sheet = SheetWindow(
         contentRect: NSRect(x: 0, y: 0, width: MaintenanceSheetController.sheetWidth, height: MaintenanceSheetController.sheetHeight),
         styleMask: [.titled, .closable],
@@ -13,6 +13,7 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
     )
     var cachePage: CachePage
     var onDismiss: (() -> Void)?
+    private var isClosed = false
 
     init(app: Assistant) {
         self.app = app
@@ -23,7 +24,14 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
         sheet.delegate = self
         sheet.title = L10n.t("maintenance.sheet_title")
         sheet.isReleasedWhenClosed = false
-        sheet.onCancelOperation = { [weak self] in self?.closeSheet() }
+        sheet.onCancelOperation = { [weak self] in
+            guard let self else { return }
+            if let pop = self.cachePage.detailPopover, pop.isShown || self.cachePage.activePopoverKind != nil {
+                self.cachePage.dismissDetailPopover(restoreFocus: true)
+                return
+            }
+            self.closeSheet()
+        }
 
         page.sheetDoneButton.target = self
         page.sheetDoneButton.action = #selector(closeSheet)
@@ -59,12 +67,17 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
         ])
         sheet.isOpaque = false
         sheet.backgroundColor = .clear
+        sheet.minSize = NSSize(width: Self.sheetWidth, height: 420)
+        sheet.maxSize = NSSize(width: Self.sheetWidth, height: 700)
+        sheet.contentMinSize = NSSize(width: Self.sheetWidth, height: 420)
+        sheet.contentMaxSize = NSSize(width: Self.sheetWidth, height: 700)
         sheet.contentView = surface
         Design.applyControls(surface)
     }
 
     func show(in parent: NSWindow, onDismiss: (() -> Void)? = nil) {
-        guard sheet.sheetParent == nil else { return }
+        guard let app, sheet.sheetParent == nil else { return }
+        isClosed = false
         let clampedHeight = min(Self.sheetHeight, max(448, parent.frame.height - 36))
         sheet.setContentSize(NSSize(width: Self.sheetWidth, height: clampedHeight))
         self.onDismiss = onDismiss
@@ -74,8 +87,12 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
         cachePage.sheetDoneButton.isEnabled = !cachePage.busy
         cachePage.update(force: true)
         app.presentRetainedSheet(controller: self, sheet: sheet, in: parent) { [weak self] _ in
-            self?.cachePage.dismissDetailPopover()
-            self?.onDismiss?()
+            guard let self else { return }
+            self.isClosed = true
+            self.cachePage.dismissDetailPopover()
+            let cb = self.onDismiss
+            self.onDismiss = nil
+            cb?()
         }
     }
 
@@ -86,6 +103,7 @@ final class MaintenanceSheetController: NSObject, NSWindowDelegate {
             #endif
             return
         }
+        isClosed = true
         cachePage.dismissDetailPopover()
         sheet.sheetParent?.endSheet(sheet)
     }

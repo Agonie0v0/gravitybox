@@ -350,6 +350,8 @@ function buildMetricsPayload(scenario, locale = 'zh-Hans') {
     isFallbackCapacity: false,
     usedRatio: 0.662,
     usedRatioFormatted: '66%',
+    stepCacheRatio: 0.994,
+    stepCacheRatioFormatted: '99.4%',
     breakdown: {
       cachedContextTokens: 337000,
       cachedContextRatio: 65.8,
@@ -512,7 +514,7 @@ export async function captureHudScreenshots({ outDir = defaultOutDir } = {}) {
           const bootPayload = {
             origin,
             path: '/',
-            dictionary: { version: '2.36.0', entries: {} },
+            dictionary: { version: '2.38.0', entries: {} },
             conservative: true,
             runtimeId: `hud-shot-${fileName}`,
             shortcutEnabled: false,

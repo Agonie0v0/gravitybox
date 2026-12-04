@@ -1,5 +1,5 @@
 import type { QuotaGroupView, QuotaWindowView } from '../lib/quota';
-import { formatBarTitle } from '../lib/quota';
+import { formatBarTitleParts } from '../lib/quota';
 import type { ResolvedLocale } from '../lib/i18n';
 import { BrandIcons } from './ModelIcon';
 
@@ -21,6 +21,7 @@ function barTone(pct: number | null, stale: boolean): { fill: string; textColor:
 
 export function QuotaMeterRow({
   title,
+  periodSuffix,
   brands,
   showBrands = true,
   window: win,
@@ -28,6 +29,7 @@ export function QuotaMeterRow({
   compact = false,
 }: {
   title: string;
+  periodSuffix?: string | null;
   brands?: Array<'gemini' | 'claude' | 'openai'>;
   showBrands?: boolean;
   window: QuotaWindowView;
@@ -37,6 +39,7 @@ export function QuotaMeterRow({
   const { fill, textColor } = barTone(win.percentage, win.stale);
   const pct = win.percentage;
   const fillWidth = pct === null ? 0 : pct === 0 ? 0 : Math.max(2, Math.min(100, pct));
+  const fullTitle = periodSuffix ? `${title} · ${periodSuffix}` : title;
 
   return (
     <div
@@ -67,18 +70,30 @@ export function QuotaMeterRow({
           }}
         >
           {showBrands && <BrandIcons brands={brands} fallbackName={title} size={compact ? 14 : 15} isDark={isDark} />}
-          <span
+          <div
             style={{
+              display: 'flex',
+              alignItems: 'baseline',
+              minWidth: 0,
+              flex: 1,
               fontSize: compact ? 12 : 12.5,
               fontWeight: 600,
               color: 'var(--text)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
             }}
+            title={fullTitle}
           >
-            {title}
-          </span>
+            <span className="gb-ellipsis-text" style={{ minWidth: 0 }}>
+              {title}
+            </span>
+            {periodSuffix && (
+              <span
+                className="gb-quota-period-suffix"
+                style={{ flexShrink: 0, whiteSpace: 'nowrap', marginLeft: 4 }}
+              >
+                · {periodSuffix}
+              </span>
+            )}
+          </div>
         </div>
         <div
           style={{
@@ -144,7 +159,7 @@ export function QuotaMeterRow({
 export function QuotaGroupsGrid({
   coreGroups,
   standaloneGroups,
-  locale,
+  locale: _locale,
   isDark,
   compact = false,
 }: {
@@ -165,16 +180,20 @@ export function QuotaGroupsGrid({
             gap: compact ? 12 : 16,
           }}
         >
-          {group.windows.map((win) => (
-            <QuotaMeterRow
-              key={`${group.key}-${win.id}`}
-              title={formatBarTitle(group, win, locale)}
-              brands={group.brands}
-              window={win}
-              isDark={isDark}
-              compact={compact}
-            />
-          ))}
+          {group.windows.map((win) => {
+            const parts = formatBarTitleParts(group, win);
+            return (
+              <QuotaMeterRow
+                key={`${group.key}-${win.id}`}
+                title={parts.modelName}
+                periodSuffix={parts.periodLabel}
+                brands={group.brands}
+                window={win}
+                isDark={isDark}
+                compact={compact}
+              />
+            );
+          })}
         </div>
       ))}
 
@@ -189,16 +208,20 @@ export function QuotaGroupsGrid({
             }}
           >
             {standaloneGroups.map((group) =>
-              group.windows.map((win) => (
-                <QuotaMeterRow
-                  key={`${group.key}-${win.id}`}
-                  title={formatBarTitle(group, win, locale)}
-                  brands={group.brands}
-                  window={win}
-                  isDark={isDark}
-                  compact={compact}
-                />
-              )),
+              group.windows.map((win) => {
+                const parts = formatBarTitleParts(group, win);
+                return (
+                  <QuotaMeterRow
+                    key={`${group.key}-${win.id}`}
+                    title={parts.modelName}
+                    periodSuffix={parts.periodLabel}
+                    brands={group.brands}
+                    window={win}
+                    isDark={isDark}
+                    compact={compact}
+                  />
+                );
+              }),
             )}
           </div>
         </>

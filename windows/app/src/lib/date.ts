@@ -89,6 +89,69 @@ export function startOfMonthLocal(year: number, monthIndex0: number): Date {
   return new Date(year, monthIndex0, 1, 12, 0, 0, 0);
 }
 
+export const CUSTOM_DATE_PRESETS = [
+  'this_week',
+  'last_week',
+  'this_month',
+  'last_month',
+  'this_year',
+] as const;
+
+export type CustomDatePreset = (typeof CUSTOM_DATE_PRESETS)[number];
+
+export function getSystemFirstWeekday(): 0 | 1 {
+  try {
+    const tag =
+      (typeof navigator !== 'undefined' && navigator.language) ||
+      Intl.DateTimeFormat().resolvedOptions().locale;
+    if (tag && typeof Intl.Locale === 'function') {
+      const loc = new Intl.Locale(tag) as Intl.Locale & {
+        getWeekInfo?: () => { firstDay?: number };
+        weekInfo?: { firstDay?: number };
+      };
+      const info = typeof loc.getWeekInfo === 'function' ? loc.getWeekInfo() : loc.weekInfo;
+      if (info && typeof info.firstDay === 'number') {
+        return info.firstDay === 7 ? 0 : 1;
+      }
+    }
+  } catch {
+    // Fallback to ISO Monday when Intl weekInfo is unavailable
+  }
+  return 1;
+}
+
+export function getCustomDatePresetRange(
+  preset: CustomDatePreset,
+  reference: Date = new Date(),
+  _locale: ResolvedLocale = 'zh-Hans',
+  firstDayOfWeek: 0 | 1 = getSystemFirstWeekday(),
+): { start: string; end: string } {
+  const today = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate(), 12, 0, 0, 0);
+  const weekOffset = (today.getDay() - firstDayOfWeek + 7) % 7;
+  if (preset === 'this_week') {
+    const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - weekOffset, 12, 0, 0, 0);
+    return { start: formatIsoDay(start), end: formatIsoDay(today) };
+  }
+  if (preset === 'last_week') {
+    const thisWeekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - weekOffset, 12, 0, 0, 0);
+    const start = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 7, 12, 0, 0, 0);
+    const end = new Date(thisWeekStart.getFullYear(), thisWeekStart.getMonth(), thisWeekStart.getDate() - 1, 12, 0, 0, 0);
+    return { start: formatIsoDay(start), end: formatIsoDay(end) };
+  }
+  if (preset === 'this_month') {
+    const firstOfMonth = new Date(today.getFullYear(), today.getMonth(), 1, 12, 0, 0, 0);
+    return { start: formatIsoDay(firstOfMonth), end: formatIsoDay(today) };
+  }
+  if (preset === 'last_month') {
+    const firstOfCurrent = new Date(today.getFullYear(), today.getMonth(), 1, 12, 0, 0, 0);
+    const lastOfPrev = new Date(firstOfCurrent.getFullYear(), firstOfCurrent.getMonth(), 0, 12, 0, 0, 0);
+    const firstOfPrev = new Date(lastOfPrev.getFullYear(), lastOfPrev.getMonth(), 1, 12, 0, 0, 0);
+    return { start: formatIsoDay(firstOfPrev), end: formatIsoDay(lastOfPrev) };
+  }
+  const firstOfYear = new Date(today.getFullYear(), 0, 1, 12, 0, 0, 0);
+  return { start: formatIsoDay(firstOfYear), end: formatIsoDay(today) };
+}
+
 export function buildMonthGrid(
   year: number,
   monthIndex0: number,

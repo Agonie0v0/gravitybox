@@ -147,7 +147,7 @@ enum QuotaPresentation {
             return countdown
         }
         var resetText: String {
-            if known && stale { return resetCountdown.isEmpty ? staleResetText : "\(resetCountdown) · \(staleResetText)" }
+            if known && stale { return resetCountdown.isEmpty ? staleResetText : "\(staleResetText) · \(resetCountdown)" }
             if known { return resetCountdown }
             return ""
         }
@@ -207,7 +207,7 @@ enum QuotaPresentation {
                 countdown = resetCountdown
             }
             if isStale {
-                return countdown.isEmpty ? staleResetText : "\(countdown) · \(staleResetText)"
+                return countdown.isEmpty ? staleResetText : "\(staleResetText) · \(countdown)"
             }
             return countdown
         }
@@ -223,7 +223,7 @@ enum QuotaPresentation {
 
         var resetText: String {
             if percentage != nil && stale {
-                return resetCountdown.isEmpty ? staleResetText : "\(resetCountdown) · \(staleResetText)"
+                return resetCountdown.isEmpty ? staleResetText : "\(staleResetText) · \(resetCountdown)"
             }
             if percentage != nil {
                 return resetCountdown
@@ -280,6 +280,13 @@ enum QuotaPresentation {
         var primaryPercentage: Int? {
             windows.first(where: { $0.percentage != nil && !$0.stale })?.percentage
                 ?? windows.first(where: { $0.percentage != nil })?.percentage
+        }
+
+        var isDisplayableGroup: Bool {
+            guard isStandalone else { return true }
+            let normAvail = availability.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normState = quotaState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normAvail != "disabled" && !(normState == "not_reported" && primaryPercentage == nil)
         }
 
         func barTitle(for window: GroupWindow) -> String {
@@ -415,7 +422,8 @@ enum QuotaPresentation {
         var geminiPrimary: PrimaryWindow { primaryWindow(gemini5h, model: geminiModel) }
         var claudePrimary: PrimaryWindow { primaryWindow(claude5h, model: claudeModel) }
         var displayGroups: [QuotaGroup] {
-            !quotaGroups.isEmpty ? quotaGroups : synthesizedGroups
+            let groups = !quotaGroups.isEmpty ? quotaGroups : synthesizedGroups
+            return groups.filter(\.isDisplayableGroup)
         }
         var coreGroups: [QuotaGroup] {
             displayGroups.filter { !$0.isStandalone }

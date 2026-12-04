@@ -1532,14 +1532,15 @@ import Cocoa
             sha256URL: nil
         ))
         aboutPage.refreshUpdateState()
-        check(!aboutPage.installNowBtn.isHidden && aboutPage.updateStatusLabel.stringValue.contains("v1.1.0"), "About page must display inline update prompt and 立即更新 button when update is available")
-        check(assistant.installUpdateButton?.isHidden == false && assistant.installUpdateButton?.title == "安装更新" && assistant.installUpdateButton?.badgeText == "v1.1.0" && assistant.installUpdateButton?.isUpdatePrompt == true, "Sidebar must display 安装更新 prompt capsule above 打开 Antigravity when update is available")
+        check(!aboutPage.installNowBtn.isHidden && aboutPage.installNowBtn.title == "查看更新" && aboutPage.updateStatusLabel.stringValue.contains("v1.1.0"), "About page must display inline update prompt and 查看更新 button when update is available")
+        check(aboutPage.updateMetaLabel.isHidden && aboutPage.updateMetaLabel.stringValue.isEmpty, "About page must omit published date metadata when update is available")
+        check(assistant.installUpdateButton?.isHidden == false && assistant.installUpdateButton?.title == "发现新版本" && assistant.installUpdateButton?.badgeText == "" && assistant.installUpdateButton?.isUpdatePrompt == true, "Sidebar must display clean 发现新版本 prompt capsule without version suffix above 打开 Antigravity when update is available")
         if let installBtn = assistant.installUpdateButton, let openBtn = assistant.launchApplicationButton, let bStack = installBtn.superview as? NSStackView {
             let installIdx = bStack.arrangedSubviews.firstIndex(of: installBtn) ?? -1
             let openIdx = bStack.arrangedSubviews.firstIndex(of: openBtn) ?? -1
-            check(installIdx >= 0 && openIdx == installIdx + 1, "安装更新 capsule must sit directly above 打开 Antigravity in sidebar bottomStack")
+            check(installIdx >= 0 && openIdx == installIdx + 1, "发现新版本 capsule must sit directly above 打开 Antigravity in sidebar bottomStack")
         }
-        // Capture Hero/Overview with sidebar 安装更新 capsule visible
+        // Capture Hero/Overview with sidebar 发现新版本 capsule visible
         assistant.selectPage(0); window.setFrame(NSRect(origin: window.frame.origin, size: NSSize(width: 960, height: 640)), display: true); pump()
         for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
@@ -1547,7 +1548,7 @@ import Cocoa
             try capture(window.contentView!, output.appendingPathComponent("\(theme)-hero-install-update-capsule.png"))
         }
         assistant.selectPage(4); pump()
-        check(aboutPage.releaseNotesBtn.title == "更新日志 ↗" && !aboutPage.releaseNotesBtn.isHidden, "About page must display 更新日志 ↗ button when release is available")
+        check(aboutPage.releaseNotesBtn.isHidden, "About page must hide standalone releaseNotesBtn since release notes live inside UpdateSheetController")
         if let rel = assistant.updateManager.availableRelease {
             let formattedNotes = AppUpdateManager.formatReleaseNotes(rel.changelog)
             check(formattedNotes.contains("• 新增 GitHub Release 检查更新"), "Release notes formatter must format markdown list items into bullets")
@@ -1663,14 +1664,65 @@ import Cocoa
             dmgURL: nil,
             sha256URL: nil
         )
-        assistant.updateManager.simulateDownloading(sampleRelease)
+        assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 45, completedBytes: 18_874_368, totalBytes: 41_943_040)
         aboutPage.refreshUpdateState()
-        check(aboutPage.cancelDownloadBtn.isHidden == false && aboutPage.updateMetaLabel.stringValue == "下载中", "About page downloading state must show cancel button and 下载中")
+        check(aboutPage.cancelDownloadBtn.isHidden == false && aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看进度" && aboutPage.updateMetaLabel.stringValue == "下载中 45%", "About page downloading state must show 查看进度, cancel button and 下载中 45%")
 
         let fakeReadyDMG = state.appendingPathComponent("fake-ready.dmg")
         assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
         aboutPage.refreshUpdateState()
-        check(aboutPage.installNowBtn.isHidden == false && aboutPage.updateMetaLabel.stringValue == "已校验", "About page readyToInstall state must show installNowBtn and 已校验")
+        check(aboutPage.installNowBtn.isHidden == false && aboutPage.installNowBtn.title == "查看更新" && aboutPage.updateMetaLabel.isHidden, "About page readyToInstall state must show 查看更新 and omit redundant verified badge")
+
+        // Verify UpdateSheetController 4 states & non-intrusive Star policy (3-version cap + click-to-dismiss)
+        do {
+            var starCfg = AppConfiguration()
+            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Fresh config must allow Star CTA for v1.3.2")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "v1.3.2") == true, "Recording v1.3.2 exposure must return true")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.2") == false, "Duplicate v1.3.2 exposure must not consume another slot")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.3") == true, "Recording v1.3.3 exposure must succeed")
+            check(starCfg.recordUpdateSheetStarShown(forVersion: "1.3.4") == true, "Recording v1.3.4 exposure must succeed")
+            check(starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.4"), "Already-shown version must stay eligible within same release")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.5"), "4th distinct version must auto-hide Star CTA")
+            starCfg = AppConfiguration()
+            check(starCfg.markStarPromptDismissed() == true, "Clicking Star must mark starPromptDismissed")
+            check(!starCfg.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "Clicked Star must immediately hide Star CTA for all versions")
+
+            assistant.configuration.value.starPromptDismissed = false
+            assistant.configuration.value.starPromptShownVersions = []
+            aboutPage.refreshStarButtonAppearance()
+            check(aboutPage.githubStarBtn.softAccentTint != nil, "About Star button must use warm accent before clicked")
+
+            // State 1: Available (not downloaded) -> pure release notes, no Star button
+            assistant.updateManager.simulateRelease(sampleRelease)
+            assistant.presentUpdateSheet(); pump()
+            let updateSheet = assistant.updateSheetController!
+            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesAvailable, "Clicking sidebar/about update must open UpdateSheetController in notesAvailable mode")
+            check(updateSheet.notesTitleLabel.stringValue == "发现新版本" && updateSheet.notesVersionPill.title == "v1.1.0" && updateSheet.fullNotesLinkBtn.title == "完整日志 ↗", "UpdateSheet notesAvailable header must show title, version badge, and top-right 完整日志 ↗")
+            check(updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "立即更新", "Un-downloaded update notes sheet must hide Star button and show 立即更新")
+
+            // State 2: Downloading -> blue progress + Star button
+            assistant.updateManager.simulateDownloading(sampleRelease, progressPercent: 60, completedBytes: 25_165_824, totalBytes: 41_943_040)
+            pump()
+            check(updateSheet.displayMode == .progressDownloading && !updateSheet.progressStarBtn.isHidden && updateSheet.progressActionBtn.title == "取消下载", "Downloading state in sheet must show progress, Star CTA and 取消下载")
+            check(assistant.configuration.value.starPromptShownVersions == ["1.1.0"], "Showing Star CTA in update sheet must record version exposure")
+
+            // State 3: Download completed while sheet open -> progressReady with blue 已就绪 pill & 重启并安装
+            assistant.updateManager.simulateReadyToInstall(sampleRelease, dmgURL: fakeReadyDMG)
+            pump()
+            check(updateSheet.displayMode == .progressReady && !updateSheet.progressReadyPill.isHidden && updateSheet.progressActionBtn.title == "重启并安装", "Completed download in sheet must show 已就绪 pill and 重启并安装")
+
+            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after download flow")
+
+            // State 4: Pre-downloaded silent ready -> opens directly in notesPreDownloadedReady with Star CTA + 重启并安装
+            assistant.presentUpdateSheet(); pump()
+            check(window.activeSheetWindow === updateSheet.sheet && updateSheet.displayMode == .notesPreDownloadedReady, "Opening sheet for pre-downloaded release must enter notesPreDownloadedReady")
+            check(updateSheet.notesTitleLabel.stringValue == "更新已就绪" && !updateSheet.notesStarBtn.isHidden && updateSheet.notesPrimaryBtn.title == "重启并安装", "Pre-downloaded sheet must show 更新已就绪, Star CTA, and 重启并安装")
+
+            // Clicking Star permanently hides CTA in sheet and softens About Star button
+            assistant.recordStarPromptClicked(); pump()
+            check(assistant.configuration.value.starPromptDismissed == true && updateSheet.notesStarBtn.isHidden && aboutPage.githubStarBtn.softAccentTint == nil, "Clicking Star must permanently hide sheet CTA and soften About Star button")
+            updateSheet.closeSheet(); waitForSheetDetach(on: window, description: "UpdateSheetController close after pre-downloaded verification")
+        }
 
         assistant.updateManager.simulateFailed("本地校验异常")
         aboutPage.refreshUpdateState()
@@ -1679,11 +1731,12 @@ import Cocoa
         check(!aboutPage.versionSpecLabel.stringValue.isEmpty, "About page versionSpecLabel must not be empty")
         check(aboutPage.versionSpecLabel.stringValue.contains("Antigravity") && !aboutPage.versionSpecLabel.stringValue.contains("Build "), "About page versionSpecLabel must display Antigravity version without Build number")
         let aboutTexts = allTextValues(aboutPage.view)
-        check(aboutTexts.contains("自动检查更新") && aboutTexts.contains("运行信息") && aboutTexts.contains("目标应用") && aboutTexts.contains("GravityBox 数据目录"), "Simplified About page must render 自动检查更新, 运行信息, 目标应用 and GravityBox 数据目录")
+        check(aboutTexts.contains("自动检查更新") && aboutTexts.contains("运行信息") && aboutTexts.contains("开源与支持") && aboutTexts.contains("目标应用") && aboutTexts.contains("GravityBox 数据目录"), "Simplified About page must render 自动检查更新, 运行信息, 开源与支持, 目标应用 and GravityBox 数据目录")
         let aboutArchPill = "macOS · \(AppUpdateManager.releaseArchSuffix)"
         check(!aboutTexts.contains("系统环境") && !aboutTexts.contains("构建与环境") && !aboutTexts.contains("本地数据与隐私原则") && !aboutTexts.contains(aboutArchPill) && !aboutTexts.contains { $0.contains("查看历史发行版本") }, "Simplified About page must omit redundant OS, build, privacy, arch pill and Releases subtitle rows")
         check(aboutPage.revealDataBtn.title == "在访达中显示", "About page revealDataBtn title must be 在访达中显示")
-        check(aboutPage.githubReleasesBtn.title == "GitHub ↗", "About page githubReleasesBtn title must be GitHub ↗")
+        check(aboutPage.githubIssuesBtn.title == "Issues", "About page githubIssuesBtn title must be Issues")
+        check(aboutPage.githubStarBtn.title == "Star", "About page githubStarBtn title must be Star")
 
         assistant.updateManager.simulateRelease(nil)
         aboutPage.refreshUpdateState()
@@ -2082,9 +2135,9 @@ import Cocoa
             let page = UsagePage(app: isolated)
             pump()
             fail = true; page.fetch(force: true); pump()
-            check(page.statusSummary.stringValue.contains("读取失败"), "Failure feedback must be present")
+            check(!page.readErrorBannerBox.isHidden && (page.readErrorBannerLabel.stringValue.contains("读取失败") || page.readErrorBannerLabel.stringValue.contains("刷新失败")), "Failure feedback must be present in top readErrorBannerBox")
             fail = false; page.fetch(force: true); pump()
-            check(!page.statusSummary.stringValue.contains("读取失败"), "Same snapshot success must clear an earlier failure")
+            check(page.readErrorBannerBox.isHidden && page.readErrorBannerLabel.stringValue.isEmpty, "Same snapshot success must clear an earlier failure")
             page.periodSegment.selectedSegment = 1
             fail = true; page.fetch(force: true); pump()
             check(!page.exportButton.isEnabled, "A period mismatch must disable stale export")
@@ -2172,6 +2225,9 @@ import Cocoa
                     ],
                     "gemini-4-hydrogen": [
                         "input": 1.5, "output": 7.5, "cached": 0.075, "cacheWrite": 0,
+                        "contextTiers": [
+                            ["thresholdTokens": 200000, "input": 3.0, "output": 15.0, "cached": 0.15, "cacheWrite": 0]
+                        ],
                         "provenance": ["platform": "Google Cloud 标准 Global API", "checkedAt": "2026-11-13", "sourceUrl": "https://cloud.google.com/model-garden/pricing?hl=en"]
                     ]
                 ],
@@ -2186,6 +2242,7 @@ import Cocoa
             check(pricingSheet.summaryPill.title.hasPrefix("已同步 ") && pricingSheet.summaryPill.title.hasSuffix("· 2 款"), "PricingSyncSheetController pill must display latest sync time and active count: \(pricingSheet.summaryPill.title)")
             check(!pricingSheet.historicalNoteLabel.isHidden && pricingSheet.historicalNoteLabel.stringValue.contains("已下架模型"), "PricingSyncSheetController must explain historical pricing retention")
             check(pricingSheet.renderedSummaryLines.contains { $0.contains("官方定价 2026-11-12 · 优惠至 2026-12-31") } && !pricingSheet.renderedSummaryLines.contains { $0.contains("核对 2026") }, "PricingSyncSheetController must use Plan 1 date wording")
+            check(pricingSheet.renderedSummaryLines.contains { $0.contains("缓存写 限免") && $0.contains(">200K 阶梯") }, "PricingSyncSheetController must display zero-rate cacheWrite free label and contextTiers: \(pricingSheet.renderedSummaryLines)")
             try capture(pricingSheet.sheet.contentView!, output.appendingPathComponent("light-pricing-sheet.png"))
             pricingSheet.apply(payload: [
                 "synced": false,
@@ -4893,18 +4950,18 @@ import Cocoa
                 m2Window.orderOut(nil)
             }
 
-            // 1. 纯本机单账号（无 SSH 环境、无思考变体）：吸顶上下文栏自动隐藏并收起至 52pt，顶部恢复 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment")
+            // 1. 纯本机单账号（无 SSH 环境、无思考变体）：单行吸顶 52pt，合并作用域胶囊隐藏，顶部保留 [刷新] 与 [导出...] 纯文字按钮且零 tooltip
+            check(m2Usage.contextBarRow.isHidden == true && m2Usage.scopeButton.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Pure-local single-account UsagePage must hide contextBarRow, scopeButton, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment")
             check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Pure-local UsagePage sticky header height must stay 52pt")
             check(
                 !m2Usage.refreshButton.iconOnly
                     && m2Usage.refreshButton.title == L10n.t("common.refresh")
                     && m2Usage.refreshButton.image == nil
                     && m2Usage.refreshButton.toolTip == nil
-                    && m2Usage.refreshButton.frame.size == NSSize(width: 78, height: 28)
+                    && m2Usage.refreshButton.frame.size == NSSize(width: 72, height: 28)
                     && m2Usage.refreshButton.spinner.superview === m2Usage.refreshButton
                     && !(m2Usage.refreshButton.accessibilityLabel() ?? "").isEmpty,
-                "M2: UsagePage refreshButton must be 78x28 text button with embedded spinner, accessibilityLabel, and nil toolTip"
+                "M2: UsagePage refreshButton must be 72x28 text button with embedded spinner, accessibilityLabel, and nil toolTip"
             )
             check(
                 m2Usage.exportButton.title == L10n.t("usage.export_btn")
@@ -4927,37 +4984,52 @@ import Cocoa
             pureLocalLog.closeSheet()
             waitForSheetDetach(on: m2Window, description: "M2 pure-local UsageLogController to detach")
 
-            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：吸顶 86pt（28pt 上下文栏驻留 StickyHeaderScrollView.headerHost）、EnvironmentContextPill + 占比轻文本与 accountPopup 分列左右、tokensDetail 去重、去 SSH 前缀
+            // 2. 注入混合本机 + ssh:demo（离线 demo-ssh-host）报表：v1.3.1 维持单行吸顶 52pt（无第二行上下文栏），环境与账号合并进顶栏 scopeButton，分组菜单含各环境占比与账号列表
             m2Mode = .mixedSsh
             m2Usage.fetch(force: true)
             pump()
             m2Window.contentView?.layoutSubtreeIfNeeded()
 
-            check(!m2Usage.contextBarRow.isHidden && !m2Usage.environmentPill.isHidden && !m2Usage.shareNoteLabel.isHidden && !m2Usage.accountPopup.isHidden, "M2: Mixed SSH UsagePage must reveal contextBarRow, environmentPill, shareNoteLabel, and accountPopup")
-            check(abs(m2Usage.contextBarRow.frame.height - 28.0) <= 0.5, "M2: UsagePage contextBarRow height must be 28pt (got \(m2Usage.contextBarRow.frame.height))")
-            if let stickyScroll = m2Usage.view as? StickyHeaderScrollView,
-               let docStack = stickyScroll.documentView?.subviews.first as? NSStackView,
-               let firstCard = docStack.arrangedSubviews.first(where: { $0 is DesignCardBox }) {
-                check(m2Usage.contextBarRow.superview === stickyScroll.headerHost, "M2: UsagePage contextBarRow must be hosted inside StickyHeaderScrollView.headerHost")
-                check(abs(stickyScroll.headerHost.frame.height - 86.0) <= 0.5, "M2: UsagePage sticky header height must expand to 86pt when contextBarRow is visible (got \(stickyScroll.headerHost.frame.height))")
-                let barFrame = m2Usage.contextBarRow.convert(m2Usage.contextBarRow.bounds, to: stickyScroll)
-                let cardFrame = firstCard.convert(firstCard.bounds, to: stickyScroll)
-                check(barFrame.maxY <= cardFrame.minY + 0.5, "M2: UsagePage sticky contextBarRow must sit above the first card (barMaxY=\(barFrame.maxY), cardMinY=\(cardFrame.minY))")
+            check(m2Usage.contextBarRow.isHidden == true && !m2Usage.scopeButton.isHidden && !m2Usage.environmentPill.isHidden && !m2Usage.accountPopup.isHidden, "M2: Mixed SSH UsagePage must keep contextBarRow hidden and reveal merged scopeButton")
+            if let stickyScroll = m2Usage.view as? StickyHeaderScrollView {
+                check(abs(stickyScroll.headerHost.frame.height - 52.0) <= 0.5, "M2: UsagePage sticky header height must stay single-row 52pt even with SSH+accounts (got \(stickyScroll.headerHost.frame.height))")
             } else {
-                check(false, "M2: UsagePage view must be StickyHeaderScrollView containing first DesignCardBox")
+                check(false, "M2: UsagePage view must be StickyHeaderScrollView")
             }
-            check(m2Usage.accountPopup.superview?.identifier?.rawValue == "usage-context-bar", "M2: Mixed SSH UsagePage must host accountPopup inside usage-context-bar")
+            check(m2Usage.scopeButton.superview?.identifier?.rawValue == "usage-filter-cluster", "M2: Mixed SSH UsagePage must host merged scopeButton inside usage-filter-cluster")
+            check(m2Usage.scopeButton.title == L10n.t("ssh.scope.all", fallback: "全部") && !m2Usage.scopeButton.isActiveState && m2Usage.scopeButton.toolTip == nil && abs(m2Usage.scopeButton.frame.height - 26.0) <= 0.5, "M2: scopeButton must be 26pt compact pill with pure 全部 title, inactive default state, and nil toolTip (title=\(m2Usage.scopeButton.title), h=\(m2Usage.scopeButton.frame.height))")
+            let m2ScopeMenuTitles = m2Usage.buildScopeMenu().items.map { $0.attributedTitle?.string ?? $0.title }
+            check(m2ScopeMenuTitles.contains { $0.contains("本机") && $0.contains("64%") }, "M2: scopeButton menu must show 本机 64%: \(m2ScopeMenuTitles)")
+            check(m2ScopeMenuTitles.contains { $0.contains("demo-ssh-host") && $0.contains("36%") } && m2ScopeMenuTitles.allSatisfy { !$0.contains("SSH:") && !$0.contains("SSH ·") }, "M2: scopeButton menu must show clean demo-ssh-host and 36% share without SSH prefix: \(m2ScopeMenuTitles)")
+            check(m2ScopeMenuTitles.contains("remote@example.invalid"), "M2: scopeButton menu must include account remote@example.invalid: \(m2ScopeMenuTitles)")
             check(m2Usage.environmentPill.style == .headerPill && m2Usage.environmentPill.pillHeight == 26 && m2Usage.environmentPill.triggerButton.toolTip == nil && m2Usage.environmentPill.triggerButton.acceptsFirstMouse(for: nil), "M2: UsagePage environmentPill must use .headerPill 26pt self-drawn triggerButton with nil toolTip and acceptsFirstMouse")
             check(m2Usage.environmentPill.displayTitle == L10n.t("ssh.scope.all", fallback: "全部") && !m2Usage.environmentPill.displayTitle.contains("100%") && !m2Usage.environmentPill.displayTitle.contains("●") && m2Usage.environmentPill.triggerButton.itemKind == .all, "M2: UsagePage environmentPill collapsed displayTitle must be pure 全部 without 100% or dot")
-            let m2PillMenuTitles = m2Usage.environmentPill.buildMenu().items.map { $0.attributedTitle?.string ?? $0.title }
-            check(m2PillMenuTitles.contains { $0.contains("本机") && $0.contains("64%") }, "M2: environmentPill menu must show 本机 64%: \(m2PillMenuTitles)")
-            check(m2PillMenuTitles.contains { $0.contains("demo-ssh-host") && $0.contains("36%") } && m2PillMenuTitles.allSatisfy { !$0.contains("SSH:") && !$0.contains("SSH ·") }, "M2: environmentPill menu must show clean demo-ssh-host and 36% share without SSH prefix: \(m2PillMenuTitles)")
-            check(m2Usage.shareNoteLabel.stringValue.contains("本机 64%") && m2Usage.shareNoteLabel.stringValue.contains("SSH 36%"), "M2: Mixed all-env UsagePage shareNoteLabel must show 本机 64% · SSH 36% (got \(m2Usage.shareNoteLabel.stringValue))")
             check(!m2Usage.tokensDetail.stringValue.contains("本机 64%") && !m2Usage.tokensDetail.stringValue.contains("SSH 36%"), "M2: Mixed all-env UsagePage tokensDetail must deduplicate share note (got \(m2Usage.tokensDetail.stringValue))")
             let m2AccCell = m2Usage.accountPopup.cell as? DesignPopUpCell
             check(m2AccCell?.visualStyle == .headerPill && m2AccCell?.customHeight == 26 && m2AccCell?.fitsSelectedTitleOnly == true && m2AccCell?.isActiveState == false && m2Usage.accountPopup.toolTip == nil, "M2: accountPopup must use .headerPill 26pt DesignPopUpCell with fitsSelectedTitleOnly, inactive default state, and nil toolTip")
             check(m2Usage.accountPopup.constraints.first(where: { $0.identifier == "usage-popup-max-width" })?.constant == 210, "M2: accountPopup maxWidth constraint must be 210")
             check(m2Usage.accountPopup.itemTitles.contains("remote@example.invalid"), "M2: accountPopup must list available accounts")
+
+            // 作用域简称规则单测（第一段切分、重名回退、最长 10/12 字符、隐私遮挡兼容）
+            check(UsagePage.scopeAccountShortLabel("alex.chen@example.invalid", others: ["sam.lee@example.test"]) == "alex", "M2: scopeAccountShortLabel should take first token when unique")
+            check(UsagePage.scopeAccountShortLabel("alex.chen@example.invalid", others: ["alex.wu@example.test"]) == "alex.chen", "M2: scopeAccountShortLabel should fall back to full local part on first-token clash")
+            check(UsagePage.scopeAccountShortLabel("verylongaccountname@example.invalid", others: []).count == 10 && UsagePage.scopeAccountShortLabel("verylongaccountname@example.invalid", others: []).hasSuffix("…"), "M2: scopeAccountShortLabel must cap at 10 chars with ellipsis")
+            check(UsagePage.scopeEnvironmentShortLabel("demo-ssh-host") == "demo-ssh-ho…", "M2: scopeEnvironmentShortLabel must cap at 12 chars with ellipsis")
+
+            // 悬停柱状图回归断言：展示悬停详情行时，右侧「今日用量」标题顶边位置必须保持 0px 位移，不得被挤下一行
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleBeforeHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            m2Usage.trendChart.onHoverPoint?(UsageTrendChartView.Point(label: "20时", tokens: 0, tooltipLabel: "今日 20:00", isFuture: true))
+            pump()
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleDuringHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            check(!m2Usage.trendHoverDetailLabel.isHidden, "Hovering trend chart point must show trendHoverDetailLabel")
+            check(abs(titleDuringHover.minY - titleBeforeHover.minY) <= 0.5, "Hovering trend bar must not shift trendTitleLabel vertically (before=\(titleBeforeHover.minY), during=\(titleDuringHover.minY))")
+            m2Usage.trendChart.onHoverPoint?(nil)
+            pump()
+            m2Window.contentView?.layoutSubtreeIfNeeded()
+            let titleAfterHover = m2Usage.trendTitleLabel.convert(m2Usage.trendTitleLabel.bounds, to: m2Usage.view)
+            check(abs(titleAfterHover.minY - titleBeforeHover.minY) <= 0.5, "Leaving trend bar must keep trendTitleLabel vertically anchored (before=\(titleBeforeHover.minY), after=\(titleAfterHover.minY))")
 
             let findViewById: (NSView, String) -> NSView? = { root, id in
                 var queue: [NSView] = [root]
@@ -4976,41 +5048,41 @@ import Cocoa
                 }
                 headerRow.superview?.layoutSubtreeIfNeeded()
                 headerRow.layoutSubtreeIfNeeded()
-                let titleFrame = titleView.convert(titleView.bounds, to: headerRow)
-                let periodFrame = page.periodSegment.convert(page.periodSegment.bounds, to: headerRow)
-                let refreshFrame = page.refreshButton.convert(page.refreshButton.bounds, to: headerRow)
-                let exportFrame = page.exportButton.convert(page.exportButton.bounds, to: headerRow)
+                page.updateHeaderFold()
+                headerRow.layoutSubtreeIfNeeded()
+                check(page.contextBarRow.isHidden, "\(label): contextBarRow must stay permanently hidden in v1.3.1 single-row header")
+                if let stickyScroll = page.view as? StickyHeaderScrollView {
+                    check(abs(stickyScroll.headerHost.frame.height - 52.0) <= 0.5, "\(label): sticky header height must stay 52pt (got \(stickyScroll.headerHost.frame.height))")
+                }
                 let headerMidY = headerRow.bounds.midY
-                for (name, rect) in [("title", titleFrame), ("period", periodFrame), ("refresh", refreshFrame), ("export", exportFrame)] {
+                var ordered: [(String, NSRect)] = [("title", titleView.convert(titleView.bounds, to: headerRow))]
+                if !page.scopeButton.isHidden {
+                    ordered.append(("scope", page.scopeButton.convert(page.scopeButton.bounds, to: headerRow)))
+                }
+                if !page.periodSegment.isHidden {
+                    ordered.append(("period", page.periodSegment.convert(page.periodSegment.bounds, to: headerRow)))
+                }
+                ordered.append(("more", page.customRangeButton.convert(page.customRangeButton.bounds, to: headerRow)))
+                ordered.append(("refresh", page.refreshButton.convert(page.refreshButton.bounds, to: headerRow)))
+                ordered.append(("export", page.exportButton.convert(page.exportButton.bounds, to: headerRow)))
+                for (name, rect) in ordered {
                     check(rect.width > 10 && rect.height >= 20, "\(label): \(name) must have non-zero geometry (got \(rect))")
                     check(abs(rect.midY - headerMidY) <= 4.0, "\(label): \(name) must align on single horizontal header row (midY=\(rect.midY), headerMidY=\(headerMidY))")
                 }
-                check(titleFrame.maxX <= periodFrame.minX + 0.5, "\(label): page-title must not collide with periodSegment (\(titleFrame.maxX) vs \(periodFrame.minX))")
-                check(periodFrame.maxX <= refreshFrame.minX + 0.5, "\(label): periodSegment must not collide with refreshButton (\(periodFrame.maxX) vs \(refreshFrame.minX))")
-                check(refreshFrame.maxX <= exportFrame.minX + 0.5, "\(label): refreshButton must not collide with exportButton (\(refreshFrame.maxX) vs \(exportFrame.minX))")
-                check(exportFrame.maxX <= headerRow.bounds.width + 0.5, "\(label): exportButton must not overflow headerRow width (\(exportFrame.maxX) vs \(headerRow.bounds.width))")
-                if let contextBar = findViewById(page.view, "usage-context-bar") as? NSStackView, !page.contextBarRow.isHidden {
-                    let pillFrame = page.environmentPill.convert(page.environmentPill.bounds, to: contextBar)
-                    let accFrame = page.accountPopup.convert(page.accountPopup.bounds, to: contextBar)
-                    check(pillFrame.maxX <= accFrame.minX + 0.5, "\(label): environmentPill must not collide with accountPopup (\(pillFrame.maxX) vs \(accFrame.minX))")
-                    if !page.shareNoteLabel.isHidden {
-                        let shareFrame = page.shareNoteLabel.convert(page.shareNoteLabel.bounds, to: contextBar)
-                        check(pillFrame.maxX <= shareFrame.minX + 0.5 && shareFrame.maxX <= accFrame.minX + 0.5, "\(label): shareNoteLabel must sit cleanly between environmentPill and accountPopup")
-                    }
-                    if !page.effortModeSegment.isHidden {
-                        let effortFrame = page.effortModeSegment.convert(page.effortModeSegment.bounds, to: contextBar)
-                        check(page.effortModeSegment.superview?.identifier?.rawValue == "usage-context-bar", "\(label): effortModeSegment must live inside usage-context-bar")
-                        check(effortFrame.width > 60 && abs(effortFrame.midY - contextBar.bounds.midY) <= 4.0, "\(label): effortModeSegment must stay centered in contextBar (rect=\(effortFrame))")
-                        if !page.accountPopup.isHidden {
-                            check(accFrame.maxX <= effortFrame.minX + 0.5, "\(label): accountPopup must not collide with effortModeSegment (\(accFrame.maxX) vs \(effortFrame.minX))")
-                        }
-                        if !page.environmentPill.isHidden {
-                            check(pillFrame.maxX <= effortFrame.minX + 0.5, "\(label): environmentPill must not collide with effortModeSegment (\(pillFrame.maxX) vs \(effortFrame.minX))")
-                        }
-                        check(effortFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): effortModeSegment must not overflow usage-context-bar (\(effortFrame.maxX) vs \(contextBar.bounds.width))")
-                    }
-                    check(accFrame.maxX <= contextBar.bounds.width + 0.5, "\(label): accountPopup must not overflow usage-context-bar (\(accFrame.maxX) vs \(contextBar.bounds.width))")
-                    check(accFrame.width <= 210.5, "\(label): accountPopup width must stay within 210pt (got \(accFrame.width))")
+                for idx in 1..<ordered.count {
+                    let prev = ordered[idx - 1]
+                    let cur = ordered[idx]
+                    check(prev.1.maxX <= cur.1.minX + 0.5, "\(label): \(prev.0) must not collide with \(cur.0) (\(prev.1.maxX) vs \(cur.1.minX))")
+                }
+                if let last = ordered.last {
+                    check(last.1.maxX <= headerRow.bounds.width + 0.5, "\(label): \(last.0) must not overflow headerRow width (\(last.1.maxX) vs \(headerRow.bounds.width))")
+                }
+                if !page.effortModeSegment.isHidden, let breakdownHeader = findViewById(page.view, "usage-breakdown-header") as? NSStackView {
+                    breakdownHeader.layoutSubtreeIfNeeded()
+                    let effortFrame = page.effortModeSegment.convert(page.effortModeSegment.bounds, to: breakdownHeader)
+                    check(page.effortModeSegment.superview?.identifier?.rawValue == "usage-breakdown-header", "\(label): effortModeSegment must live inside usage-breakdown-header")
+                    check(effortFrame.width > 60 && abs(effortFrame.midY - breakdownHeader.bounds.midY) <= 4.0, "\(label): effortModeSegment must stay centered in breakdownHeader (rect=\(effortFrame))")
+                    check(effortFrame.maxX <= breakdownHeader.bounds.width + 0.5, "\(label): effortModeSegment must not overflow breakdownHeader (\(effortFrame.maxX) vs \(breakdownHeader.bounds.width))")
                 }
             }
 
@@ -5075,13 +5147,14 @@ import Cocoa
                 m2Usage.accountChanged(m2Usage.accountPopup)
                 waitUntil(step: 0.01, description: "M2 switch accountPopup to acc-remote") { !m2Usage.loading && summaryRequests.last?["accountId"] as? String == "acc-remote" }
                 check((m2Usage.accountPopup.cell as? DesignPopUpCell)?.isActiveState == true, "M2: accountPopup selecting acc-remote must activate headerPill isActiveState")
+                check(m2Usage.scopeButton.isActiveState && m2Usage.scopeButton.title == "demo-ssh-ho… · remote", "M2: scopeButton must activate and show abbreviated env·account title (got '\(m2Usage.scopeButton.title)')")
             } else {
                 check(false, "M2: accountPopup must contain acc-remote option")
             }
             check(summaryRequests.last?["environmentId"] as? String == "ssh:demo" && summaryRequests.last?["accountId"] as? String == "acc-remote", "M2: Orthogonal account switch must send both environmentId and accountId")
             check(m2Usage.exportButton.isEnabled, "M2: Matching filtered report must keep exportButton enabled")
 
-            // 880pt 最小窗口宽度（英文选中超长环境、超长账号与 4 元素并发）单行顶栏与吸顶上下文栏零挤压/零溢出验证
+            // 880pt 最小窗口宽度（英文选中超长环境、超长账号与 4 元素并发）：验证单行顶栏自适应折叠、折叠后「更多」弹层展示「常用」分组、拉宽后自动展开
             m2IncludeEffortVariants = true
             L10n.shared.setLanguage("en", notify: false)
             let m2UsageEnLong = UsagePage(app: m2Host)
@@ -5091,6 +5164,21 @@ import Cocoa
             waitUntil(step: 0.01, description: "M2 English long-selected UsagePage fetch") { !m2UsageEnLong.loading && !m2UsageEnLong.effortModeSegment.isHidden }
             m2Window.contentView?.layoutSubtreeIfNeeded()
             assertCompactSingleLineHeaderLayout(m2UsageEnLong, "M2 English 880pt-min header (selected long items + effort)")
+            if m2UsageEnLong.isPeriodSegmentFolded {
+                check(m2UsageEnLong.periodSegment.isHidden && m2UsageEnLong.customRangeButton.title == L10n.t("usage.period.today"), "M2: Folded header must hide periodSegment and show current period on customRangeButton (got '\(m2UsageEnLong.customRangeButton.title)')")
+                m2UsageEnLong.openCustomRangePopover()
+                if let popVC = m2UsageEnLong.customRangePopoverController {
+                    popVC.view.layoutSubtreeIfNeeded()
+                    check(findViewById(popVC.view, "usage-custom-common-section") != nil, "M2: Folded popover must include usage-custom-common-section")
+                    m2UsageEnLong.dismissCustomRangePopover()
+                } else {
+                    check(false, "M2: Folded openCustomRangePopover must build popover controller")
+                }
+                m2Window.setContentSize(NSSize(width: 820, height: 580))
+                m2Window.contentView?.layoutSubtreeIfNeeded()
+                m2UsageEnLong.updateHeaderFold()
+                check(!m2UsageEnLong.isPeriodSegmentFolded && !m2UsageEnLong.periodSegment.isHidden && m2UsageEnLong.customRangeButton.title == L10n.t("usage.period.more"), "M2: Widening window must unfold periodSegment and restore More title (got '\(m2UsageEnLong.customRangeButton.title)')")
+            }
             m2IncludeEffortVariants = false
             m2Window.contentView = m2Usage.view
             m2Window.setContentSize(NSSize(width: 960, height: 640))
@@ -5101,7 +5189,7 @@ import Cocoa
             m2Mode = .mismatchEnv
             m2Usage.fetch(force: true)
             pump()
-            check(!m2Usage.exportButton.isEnabled && !m2Usage.footerBox.isHidden, "M2: Mismatched selectedEnvironmentId must disable exportButton and show warning banner")
+            check(!m2Usage.exportButton.isEnabled && !m2Usage.readErrorBannerBox.isHidden, "M2: Mismatched selectedEnvironmentId must disable exportButton and show warning banner")
 
             m2Mode = .mixedSsh
             let reqCountBeforeSyncRev = summaryRequests.count
@@ -5214,9 +5302,9 @@ import Cocoa
                 m2Usage.accountChanged(m2Usage.accountPopup)
             }
             m2Usage.applyExternalFilter(environmentId: "all")
-            waitUntil(step: 0.01, description: "M2 return to pure-local report") { !m2Usage.loading && m2Usage.contextBarRow.isHidden }
-            check(m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Returning to pure-local single-account report must hide contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment again")
-            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Returning to pure-local report must collapse sticky header back to 52pt")
+            waitUntil(step: 0.01, description: "M2 return to pure-local report") { !m2Usage.loading && m2Usage.scopeButton.isHidden }
+            check(m2Usage.scopeButton.isHidden == true && m2Usage.contextBarRow.isHidden == true && m2Usage.environmentPill.isHidden == true && m2Usage.shareNoteLabel.isHidden == true && m2Usage.accountPopup.isHidden == true && m2Usage.effortModeSegment.isHidden == true, "M2: Returning to pure-local single-account report must hide scopeButton, contextBarRow, environmentPill, shareNoteLabel, accountPopup, and effortModeSegment again")
+            check(abs(((m2Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "M2: Returning to pure-local report must keep sticky header at 52pt")
         }
 
         // UsagePage & UsageLogController: Token card bottom context chips (<=2 SSH inline, >=3 SSH [+N 台] overflow), fitsSelectedTitleOnly accountPopup, unattributed option & zero-record notice
@@ -5368,12 +5456,14 @@ import Cocoa
             u3Window.contentView = u3Page.view
             u3Page.view.layoutSubtreeIfNeeded()
             u3Page.update(force: true)
-            waitUntil(step: 0.01, description: "UsagePage v5 context bar initial fetch") { !u3Page.loading && !u3Page.contextBarRow.isHidden && !u3Page.environmentPill.isHidden && !u3Page.accountPopup.isHidden }
+            waitUntil(step: 0.01, description: "UsagePage v5 merged scope initial fetch") { !u3Page.loading && !u3Page.scopeButton.isHidden && !u3Page.environmentPill.isHidden && !u3Page.accountPopup.isHidden }
 
-            // 1. 1 台 SSH 时，首张卡正上方 28pt 上下文栏展示 EnvironmentContextPill 与 [本机 40% · SSH 60%]，accountPopup 为 .headerPill 26pt 轻胶囊（fitsSelectedTitleOnly=true, maxWidth=210, toolTip=nil），彻底移除「未关联账号」选项与提示横幅
-            let u3MenuTitles = u3Page.environmentPill.buildMenu().items.map { $0.attributedTitle?.string ?? $0.title }
-            check(u3MenuTitles.contains { $0.contains("本机") && $0.contains("40%") }, "UsagePage environmentPill menu must include 本机 40%: \(u3MenuTitles)")
-            check(u3MenuTitles.contains { $0.contains("demo-ssh-host") && $0.contains("60%") } && u3MenuTitles.allSatisfy { !$0.contains("SSH:") }, "UsagePage environmentPill menu must list clean hostname demo-ssh-host with 60% without SSH prefix: \(u3MenuTitles)")
+            // 1. 1 台 SSH 时，维持单行顶栏（contextBarRow 永久隐藏），合并作用域胶囊展示全部、菜单内含 [本机 40% / demo-ssh-host 60%] 与账号列表，彻底移除「未关联账号」选项与提示横幅
+            check(u3Page.contextBarRow.isHidden, "UsagePage v1.3.1 must keep contextBarRow hidden")
+            let u3ScopeTitles = u3Page.buildScopeMenu().items.map { $0.attributedTitle?.string ?? $0.title }
+            check(u3ScopeTitles.contains { $0.contains("本机") && $0.contains("40%") }, "UsagePage scopeButton menu must include 本机 40%: \(u3ScopeTitles)")
+            check(u3ScopeTitles.contains { $0.contains("demo-ssh-host") && $0.contains("60%") } && u3ScopeTitles.allSatisfy { !$0.contains("SSH:") }, "UsagePage scopeButton menu must list clean hostname demo-ssh-host with 60% without SSH prefix: \(u3ScopeTitles)")
+            check(u3Page.scopeButton.title == L10n.t("ssh.scope.all", fallback: "全部") && !u3Page.scopeButton.isActiveState, "UsagePage scopeButton must show pure 全部 when unfiltered (got '\(u3Page.scopeButton.title)')")
             check(u3Page.environmentPill.style == .headerPill && u3Page.environmentPill.pillHeight == 26 && u3Page.environmentPill.displayTitle == L10n.t("ssh.scope.all", fallback: "全部") && !u3Page.environmentPill.displayTitle.contains("100%"), "UsagePage environmentPill must use .headerPill 26pt and pure 全部 collapsed title")
             check(u3Page.shareNoteLabel.stringValue.contains("本机 40%") && u3Page.shareNoteLabel.stringValue.contains("SSH 60%"), "UsagePage shareNoteLabel must show 本机 40% · SSH 60% (got \(u3Page.shareNoteLabel.stringValue))")
             let u3AccCell = u3Page.accountPopup.cell as? DesignPopUpCell
@@ -5902,6 +5992,11 @@ import Cocoa
             check(prefs.proxyRelaunchBtn.isHidden, "Active + overriddenByShell must hide proxyRelaunchBtn")
             check(prefs.proxySubtitleLabel.stringValue.contains("Shell") && prefs.proxySubtitleLabel.stringValue.contains("9999"), "Active + overriddenByShell must explain shell override")
 
+            SystemProxyResolver.testRunningProxyStateOverride = .unknown
+            prefs.update()
+            check(prefs.proxyRelaunchBtn.isHidden, "Active + unknown must conservatively hide proxyRelaunchBtn")
+            check(prefs.proxySubtitleLabel.stringValue.contains("7891"), "Active + unknown must display target proxy URL")
+
             // Switch to manual mode (empty field -> shows manual input container without snapping back)
             autoreleasepool {
                 let prefsHostWin = makeHeadlessHostWindow(width: 780, height: 640)
@@ -5987,14 +6082,15 @@ import Cocoa
                 ("matched", httpHttpsRaw, .matched(activeUrl: "http://127.0.0.1:7891")),
                 ("missing", httpHttpsRaw, .missing),
                 ("mismatch", httpHttpsRaw, .mismatch(actualUrl: "http://127.0.0.1:1087", expectedUrl: "http://127.0.0.1:7891")),
-                ("overriddenByShell", httpHttpsRaw, .overriddenByShell(lsActualUrl: "http://127.0.0.1:9999", appInjectedUrl: "http://127.0.0.1:7891", expectedUrl: "http://127.0.0.1:7891"))
+                ("overriddenByShell", httpHttpsRaw, .overriddenByShell(lsActualUrl: "http://127.0.0.1:9999", appInjectedUrl: "http://127.0.0.1:7891", expectedUrl: "http://127.0.0.1:7891")),
+                ("unknown", httpHttpsRaw, .unknown)
             ] {
                 SystemProxyResolver.testSystemProxySettingsOverride = rawMap
                 SystemProxyResolver.testRunningProxyStateOverride = runState
                 enPrefs.update()
                 assertNoHan(enPrefs.proxySubtitleLabel.stringValue, "state=\(label)")
             }
-            check(enPrefs.proxyRelaunchBtn.isHidden, "English overriddenByShell must hide relaunch button")
+            check(enPrefs.proxyRelaunchBtn.isHidden, "English unknown must hide relaunch button")
             enPrefs.proxyModePopup.selectItem(at: 2)
             enPrefs.proxyModeChanged()
             assertNoHan(enPrefs.proxySubtitleLabel.stringValue, "manual prompt")
@@ -7085,17 +7181,17 @@ import Cocoa
             check(SystemProxyResolver.redactProxyUrl("http://127.0.0.1:7890") == "http://127.0.0.1:7890", "P0-6: credential-free HTTP proxy must remain unchanged")
             check(SystemProxyResolver.redactProxyUrl("https://proxy.local:8443") == "https://proxy.local:8443", "P0-6: credential-free HTTPS proxy must remain unchanged")
             check(SystemProxyResolver.redactProxyUrl("http://[::1]:7890") == "http://[::1]:7890", "P0-6: IPv6 credential-free proxy must remain unchanged")
-            check(SystemProxyResolver.redactProxyUrl("http://alice:s3cr3t@127.0.0.1:7890") == "http://alice:[REDACTED]@127.0.0.1:7890", "P0-6: user:pass must redact password")
-            check(SystemProxyResolver.redactProxyUrl("http://alice:p@ss:123@127.0.0.1:8080") == "http://alice:[REDACTED]@127.0.0.1:8080", "P0-6: password containing @ and : must redact cleanly")
+            check(SystemProxyResolver.redactProxyUrl("http://alice:s3cr3t@127.0.0.1:7890") == "http://[REDACTED]@127.0.0.1:7890", "P0-6: user:pass must redact full userinfo")
+            check(SystemProxyResolver.redactProxyUrl("http://alice:p@ss:123@127.0.0.1:8080") == "http://[REDACTED]@127.0.0.1:8080", "P0-6: password containing @ and : must redact cleanly")
             check(SystemProxyResolver.redactProxyUrl("http://tok_xyz@127.0.0.1:7890") == "http://[REDACTED]@127.0.0.1:7890", "P0-6: bare token userinfo must be redacted")
             check(SystemProxyResolver.redactProxyUrl("http://:secret@127.0.0.1:7890") == "http://[REDACTED]@127.0.0.1:7890", "P0-6: empty-user password must be redacted")
-            check(SystemProxyResolver.redactProxyUrl("socks5://bob:pw@127.0.0.1:1080") == "socks5://bob:[REDACTED]@127.0.0.1:1080", "P0-6: socks5 credentials must be redacted")
+            check(SystemProxyResolver.redactProxyUrl("socks5://bob:pw@127.0.0.1:1080") == "socks5://[REDACTED]@127.0.0.1:1080", "P0-6: socks5 credentials must be redacted")
 
             let emptySnap = SystemProxyResolver.readSystemProxySnapshot(rawSettings: [:])
             let credRes = SystemProxyResolver.resolve(mode: .manual, manualUrl: "http://alice:s3cr3t@127.0.0.1:7890", snapshot: emptySnap)
             if case .active(let httpUrl, let httpsUrl, _, let displayUrl) = credRes {
                 check(httpUrl == "http://alice:s3cr3t@127.0.0.1:7890" && httpsUrl == "http://alice:s3cr3t@127.0.0.1:7890", "P0-6: launch URLs must preserve full credentials for env injection")
-                check(displayUrl == "http://alice:[REDACTED]@127.0.0.1:7890" && !displayUrl.contains("s3cr3t"), "P0-6: displayUrl must redact password (got \(displayUrl))")
+                check(displayUrl == "http://[REDACTED]@127.0.0.1:7890" && !displayUrl.contains("s3cr3t") && !displayUrl.contains("alice"), "P0-6: displayUrl must redact full userinfo (got \(displayUrl))")
                 let env = SystemProxyResolver.launchEnvironment(for: credRes)
                 check(env["HTTP_PROXY"] == "http://alice:s3cr3t@127.0.0.1:7890" && env["HTTPS_PROXY"] == "http://alice:s3cr3t@127.0.0.1:7890", "P0-6: launchEnvironment must keep real credentials")
             } else {
@@ -7109,7 +7205,7 @@ import Cocoa
                 languageServerEnvs: [["HTTPS_PROXY": "http://alice:s3cr3t@127.0.0.1:7890"]]
             )
             if case .matched(let activeUrl) = matchedState {
-                check(activeUrl == "http://alice:[REDACTED]@127.0.0.1:7890" && !activeUrl.contains("s3cr3t"), "P0-6: .matched activeUrl must be redacted (got \(activeUrl))")
+                check(activeUrl == "http://[REDACTED]@127.0.0.1:7890" && !activeUrl.contains("s3cr3t") && !activeUrl.contains("alice"), "P0-6: .matched activeUrl must redact full userinfo (got \(activeUrl))")
             } else {
                 check(false, "P0-6: expected .matched state (got \(matchedState))")
             }
@@ -7127,6 +7223,99 @@ import Cocoa
             } else {
                 check(false, "P0-6: expected .overriddenByShell state (got \(overrideState))")
             }
+
+            // [8-01] SystemProxy aggregation & unreadable env distinction
+            let expectedProxy = "http://127.0.0.1:7890"
+            let unreadableAppOnly = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: []
+            )
+            check(unreadableAppOnly == .unknown, "8-01: app=nil(unreadable) with no ls must classify as .unknown (got \(unreadableAppOnly))")
+
+            let unreadableAppWithMatchedLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(unreadableAppWithMatchedLs == .unknown, "8-01: app=nil(unreadable) + ls=.matched must classify as .unknown (got \(unreadableAppWithMatchedLs))")
+
+            let matchedAppWithUnreadableLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": expectedProxy],
+                languageServerEnvs: [nil]
+            )
+            check(matchedAppWithUnreadableLs == .unknown, "8-01: app=.matched + ls=nil(unreadable) must classify as .unknown (got \(matchedAppWithUnreadableLs))")
+
+            let missingAppWithMatchedLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: [:],
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(missingAppWithMatchedLs == .missing, "8-01: app=.missing + ls=.matched must classify as .missing (got \(missingAppWithMatchedLs))")
+
+            let mismatchAppWithMissingLs = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": "http://127.0.0.1:1087"],
+                languageServerEnvs: [[:]]
+            )
+            check(
+                mismatchAppWithMissingLs == .mismatch(actualUrl: "http://127.0.0.1:1087", expectedUrl: expectedProxy),
+                "8-01: app=.mismatch + ls=.missing must classify as .mismatch (got \(mismatchAppWithMissingLs))"
+            )
+
+            let bothMatched = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: ["HTTPS_PROXY": expectedProxy],
+                languageServerEnvs: [["HTTPS_PROXY": expectedProxy]]
+            )
+            check(bothMatched == .matched(activeUrl: expectedProxy), "8-01: app=.matched + ls=.matched must classify as .matched (got \(bothMatched))")
+
+            let noProcesses = SystemProxyResolver.classifyRunningProxyState(
+                expectedHttp: expectedProxy,
+                expectedHttps: expectedProxy,
+                appEnv: nil,
+                languageServerEnvs: [],
+                hasMainProcess: false
+            )
+            check(noProcesses == .notRunning, "8-01: no main process and no ls must classify as .notRunning (got \(noProcesses))")
+            check(SystemProxyResolver.parseProcArgs2Environment([]) == nil, "8-01: empty procargs2 buffer must return nil instead of empty env")
+
+            // [3-01] DashboardPage dashboard_summary must pass skipLiveQuotaProbe aligned with quotaRefreshMinutes
+            let dashManualState = state.appendingPathComponent("dash-skip-live-probe-state")
+            try FileManager.default.createDirectory(at: dashManualState, withIntermediateDirectories: true)
+            let dashManualHost = Assistant(state: dashManualState)
+            dashManualHost.configuration = try ConfigurationStore(state: dashManualState)
+            dashManualHost.bridge = BackendBridge(resources: state, state: dashManualState)
+            dashManualHost.reachable = true
+            var dashSummaryPayloads: [[String: Any]] = []
+            dashManualHost.bridge.fixtureReply = { payload in
+                if (payload["command"] as? String) == "dashboard_summary" {
+                    dashSummaryPayloads.append(payload)
+                }
+                return ["ok": true]
+            }
+            let dashManualPage = DashboardPage(app: dashManualHost)
+            dashManualHost.configuration.value.quotaRefreshMinutes = 0
+            dashManualPage.update(force: true)
+            pump()
+            check(
+                (dashSummaryPayloads.last?["skipLiveQuotaProbe"] as? Bool) == true,
+                "3-01: dashboard_summary must pass skipLiveQuotaProbe=true when quotaRefreshMinutes == 0"
+            )
+            dashManualHost.configuration.value.quotaRefreshMinutes = 15
+            dashManualPage.update(force: true)
+            pump()
+            check(
+                (dashSummaryPayloads.last?["skipLiveQuotaProbe"] as? Bool) == false,
+                "3-01: dashboard_summary must pass skipLiveQuotaProbe=false when quotaRefreshMinutes > 0"
+            )
         }
 
         // MARK: - P1-16 ~ P1-29 Regression Guards (Menu Consistency, Focus Rings, Accessibility, Error States & Update State)
@@ -7961,35 +8150,35 @@ import Cocoa
                 v130Win.orderOut(nil)
             }
 
-            // D3 & D4 (无变体、无速率样本): 自动隐藏开关（v130Host 含双账号，故 contextBarRow 保留 86pt 承载 accountPopup），输出速率优雅显示 "—"
-            check(v130Usage.effortModeSegment.isHidden && !v130Usage.accountPopup.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.speedMetric.stringValue == "—", "v1.3.0 D3/D4: Plain report must hide effortModeSegment while keeping accountPopup visible and show '—' speed (got '\(v130Usage.speedMetric.stringValue)')")
-            check(abs(((v130Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Multi-account plain report keeps 86pt sticky header for accountPopup")
+            // D3 & D4 (无变体、无速率样本): 自动隐藏开关，双账号通过单行顶栏 scopeButton 展示并保持 52pt 吸顶，输出速率优雅显示 "—"
+            check(v130Usage.effortModeSegment.isHidden && !v130Usage.scopeButton.isHidden && v130Usage.contextBarRow.isHidden && v130Usage.speedMetric.stringValue == "—", "v1.3.1 D3/D4: Plain report must hide effortModeSegment and contextBarRow while keeping scopeButton visible and show '—' speed (got '\(v130Usage.speedMetric.stringValue)')")
+            check(abs(((v130Usage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.1 D3: Multi-account plain report keeps single-row 52pt sticky header")
 
-            // 单账号场景：无思考变体时 contextBarRow 自动收起至 52pt；仅含思考变体时自动展开至 86pt（仅右侧显示切换器）
+            // 单账号场景：无思考变体与含思考变体均维持 52pt 单行吸顶，思考档切换器驻留「模型用量」卡片标题栏右侧
             let savedV130Accounts = v130Host.cachedAccounts
             v130Host.cachedAccounts = [savedV130Accounts[0]]
             let v130SingleUsage = UsagePage(app: v130Host)
             v130Win.contentView = v130SingleUsage.view
             waitUntil(step: 0.01, description: "v130SingleUsage plain load") { !v130SingleUsage.loading }
             v130Win.contentView?.layoutSubtreeIfNeeded()
-            check(v130SingleUsage.effortModeSegment.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.contextBarRow.isHidden, "v1.3.0 D3: Single-account plain report must hide contextBarRow and effortModeSegment")
-            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.0 D3: Single-account plain report must collapse sticky header to 52pt")
+            check(v130SingleUsage.effortModeSegment.isHidden && v130SingleUsage.scopeButton.isHidden && v130SingleUsage.contextBarRow.isHidden, "v1.3.1 D3: Single-account plain report must hide scopeButton, contextBarRow and effortModeSegment")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.1 D3: Single-account plain report must keep sticky header at 52pt")
             v130RichMode = true
             v130SingleUsage.fetch(force: true)
             waitUntil(step: 0.01, description: "v130SingleUsage rich load") { !v130SingleUsage.loading && !v130SingleUsage.effortModeSegment.isHidden }
             v130Win.contentView?.layoutSubtreeIfNeeded()
-            check(!v130SingleUsage.contextBarRow.isHidden && v130SingleUsage.accountPopup.isHidden && v130SingleUsage.environmentPill.isHidden && !v130SingleUsage.effortModeSegment.isHidden, "v1.3.0 D3: Single-account rich report must reveal contextBarRow solely for right-aligned effortModeSegment")
-            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Single-account rich report must expand sticky header to 86pt")
+            check(v130SingleUsage.contextBarRow.isHidden && v130SingleUsage.scopeButton.isHidden && !v130SingleUsage.effortModeSegment.isHidden && v130SingleUsage.effortModeSegment.superview?.identifier?.rawValue == "usage-breakdown-header", "v1.3.1 D3: Single-account rich report must host effortModeSegment in usage-breakdown-header while keeping 52pt single-row header")
+            check(abs(((v130SingleUsage.view as? StickyHeaderScrollView)?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.1 D3: Single-account rich report must stay 52pt single-row sticky header")
             v130Host.cachedAccounts = savedV130Accounts
             v130Win.contentView = v130Usage.view
 
-            // D3 & D4 (含思考变体与速率): 上下文栏吸顶展开至 86pt、右侧显示「按模型 | 按思考档」且零原生 tooltip、切换细分不发 IPC，同步重绘环图与列表并更新条目计数
+            // D3 & D4 (含思考变体与速率): 单行吸顶 52pt、「模型用量」卡片标题栏右侧显示「按模型 | 按思考档」且零原生 tooltip、切换细分不发 IPC，同步重绘环图与列表并更新条目计数
             v130RichMode = true
             v130Usage.fetch(force: true)
             waitUntil(step: 0.01, description: "v130Usage rich mode fetch") { !v130Usage.loading && v130Usage.speedMetric.stringValue == "58.6 tok/s" }
             let v130Sticky = v130Usage.view as? StickyHeaderScrollView
-            check(!v130Usage.effortModeSegment.isHidden && !v130Usage.contextBarRow.isHidden && v130Usage.effortModeSegment.superview === v130Usage.contextBarRow && v130Usage.contextBarRow.superview === v130Sticky?.headerHost, "v1.3.0 D3: Effort toggle must sit inside sticky contextBarRow hosted in StickyHeaderScrollView.headerHost")
-            check(abs((v130Sticky?.headerHost.frame.height ?? 0) - 86.0) <= 0.5, "v1.3.0 D3: Rich mode with effort variants must expand sticky header to 86pt (got \(v130Sticky?.headerHost.frame.height ?? -1))")
+            check(!v130Usage.effortModeSegment.isHidden && v130Usage.contextBarRow.isHidden && v130Usage.effortModeSegment.superview?.identifier?.rawValue == "usage-breakdown-header", "v1.3.1 D3: Effort toggle must sit inside usage-breakdown-header")
+            check(abs((v130Sticky?.headerHost.frame.height ?? 0) - 52.0) <= 0.5, "v1.3.1 D3: Rich mode with effort variants must keep single-row 52pt sticky header (got \(v130Sticky?.headerHost.frame.height ?? -1))")
             check(v130Usage.effortModeSegment.labels == ["按模型", "按思考档"] && v130Usage.effortModeSegment.toolTip == nil && !(v130Usage.effortModeSegment.accessibilityHelp() ?? "").isEmpty, "v1.3.0 D3: Effort segment must display simplified Chinese labels, nil toolTip, and non-empty accessibilityHelp")
             check(v130Usage.modelsCountLabel.stringValue == "1 个模型", "v1.3.0 D3: Folded mode must show model count '1 个模型' (got '\(v130Usage.modelsCountLabel.stringValue)')")
             check(v130Usage.donutChart.slices.count == 1, "v1.3.0 D3: Folded rich mode shows 1 donut slice")
@@ -8005,60 +8194,102 @@ import Cocoa
             if let v130Sticky {
                 v130Win.setContentSize(NSSize(width: 960, height: 420))
                 v130Sticky.layoutSubtreeIfNeeded()
-                let yBeforeScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
+                let yBeforeScroll = v130Usage.scopeButton.convert(v130Usage.scopeButton.bounds, to: v130Win.contentView).origin.y
                 v130Sticky.contentView.scroll(to: NSPoint(x: 0, y: 120))
                 v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
                 v130Sticky.layoutSubtreeIfNeeded()
                 pump()
-                let yAfterScroll = v130Usage.effortModeSegment.convert(v130Usage.effortModeSegment.bounds, to: v130Win.contentView).origin.y
-                check(v130Sticky.contentView.bounds.origin.y > 10 && abs(yAfterScroll - yBeforeScroll) <= 0.5 && !v130Sticky.headerDivider.isHidden, "v1.3.0 D3: Sticky effortModeSegment Y must stay pinned on scroll and reveal headerDivider (scrollY=\(v130Sticky.contentView.bounds.origin.y), before=\(yBeforeScroll), after=\(yAfterScroll))")
+                let yAfterScroll = v130Usage.scopeButton.convert(v130Usage.scopeButton.bounds, to: v130Win.contentView).origin.y
+                check(v130Sticky.contentView.bounds.origin.y > 10 && abs(yAfterScroll - yBeforeScroll) <= 0.5 && !v130Sticky.headerDivider.isHidden, "v1.3.1 D3: Sticky single-row header scopeButton Y must stay pinned on scroll and reveal headerDivider (scrollY=\(v130Sticky.contentView.bounds.origin.y), before=\(yBeforeScroll), after=\(yAfterScroll))")
                 v130Sticky.contentView.scroll(to: .zero)
                 v130Sticky.reflectScrolledClipView(v130Sticky.contentView)
                 v130Win.setContentSize(NSSize(width: 960, height: 680))
                 v130Sticky.layoutSubtreeIfNeeded()
             }
 
-            // D5: 自定义日期默认 7 天、非法区间拦截、单日小时柱状图、多日每日柱状图、详情弹窗只读继承
+            // D5: 融合两行自定义日期、非法区间拦截、单日小时柱状图、多日每日柱状图、官方 5h/每周多池周期与详情弹窗只读继承
             let expectedDef = UsagePage.defaultCustomDateRange()
-            v130Usage.periodSegment.selectedSegment = 4
-            v130Usage.periodChanged(v130Usage.periodSegment)
+            v130Usage.applyCustomDateRange(startDate: expectedDef.start, endDate: expectedDef.end)
             waitUntil(step: 0.01, description: "v130Usage switch to custom period") { !v130Usage.loading && v130SummaryReqs.last?["period"] as? String == "custom" }
-            check(!v130Usage.customDateRow.isHidden && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must expand customDateRow pre-filled with 7-day range")
+            check(v130Usage.currentPeriod == "custom" && v130Usage.periodSegment.selectedSegment == -1 && v130Usage.customRangeButton.isActiveState && v130Usage.customStartDate == expectedDef.start && v130Usage.customEndDate == expectedDef.end, "v1.3.0 D5: Selecting custom must activate customRangeButton and deselect 4-segment periodSegment")
             check(v130SummaryReqs.last?["startDate"] as? String == expectedDef.start && v130SummaryReqs.last?["endDate"] as? String == expectedDef.end, "v1.3.0 D5: custom usage_summary IPC must carry startDate and endDate")
 
             let countBeforeInvalid = v130SummaryReqs.count
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-26", endDate: "2026-11-20")
             pump()
-            check(!v130Usage.customDateErrorLabel.isHidden && v130Usage.customDateSummaryBadge.isHidden && v130Usage.startDatePicker.isInvalid && v130Usage.endDatePicker.isInvalid && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must show inline error, hide summary badge, mark pickers invalid, disable export, and block usage_summary IPC")
+            check(!v130Usage.requestDetailsButton.isEnabled && !v130Usage.exportButton.isEnabled && v130SummaryReqs.count == countBeforeInvalid, "v1.3.0 D5: Inverted custom range must disable requestDetails/export and block usage_summary IPC")
 
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-25", endDate: "2026-11-25")
             waitUntil(step: 0.01, description: "v130 single-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 24 }
-            check(v130Usage.customDateErrorLabel.isHidden && !v130Usage.customDateSummaryBadge.isHidden && v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.single_day") && !v130Usage.startDatePicker.isInvalid && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day badge and render 24 hourly bars")
+            check(v130Usage.requestDetailsButton.isEnabled && v130Usage.trendRangeSubtitleLabel.stringValue.contains(L10n.t("usage.custom.single_day")) && v130Usage.trendChart.points.count == 24, "v1.3.0 D5: Single-day custom range must show single-day subtitle and render 24 hourly bars")
 
-            v130Usage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            v130Usage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            v130Usage.customDatePickerChanged(v130Usage.startDatePicker)
+            v130Usage.applyCustomDateRange(startDate: "2026-11-20", endDate: "2026-11-25")
             waitUntil(step: 0.01, description: "v130 multi-day custom fetch") { !v130Usage.loading && v130Usage.trendChart.points.count == 6 }
-            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 6]) && v130Usage.startDatePicker.formattedDateString() == "2026-11-20" && v130Usage.endDatePicker.formattedDateString() == "2026-11-25", "v1.3.0 D5: DesignDatePicker formattedDateString and 6-day summary badge must stay aligned")
+            check(v130Usage.trendRangeSubtitleLabel.stringValue.contains(L10n.t("usage.custom.days_count", ["days": 6])), "v1.3.0 D5: Multi-day custom range must display 6-day subtitle")
 
-            // 测试右侧一体式微调步进与小日历 Popover 选日闭环
-            v130Usage.endDatePicker.stepDay(by: 1)
-            waitUntil(step: 0.01, description: "v130 stepper increment fetch") { !v130Usage.loading && v130Usage.customEndDate == "2026-11-26" }
-            check(v130Usage.customDateSummaryBadge.title == L10n.t("usage.custom.days_count", ["days": 7]), "v1.3.0 D5: stepDay(+1) must advance endDate and update 7-day badge")
-            v130Usage.endDatePicker.openPopover()
-            check(v130Usage.endDatePicker.activePopover != nil && v130Usage.endDatePicker.calendarController != nil, "v1.3.0 D5: openPopover must initialize DesignCalendarPopoverViewController")
-            v130Usage.startDatePicker.openPopover()
-            check(v130Usage.endDatePicker.activePopover == nil && v130Usage.startDatePicker.activePopover != nil, "v1.3.0 D5: Opening start calendar popover must dismiss end calendar popover")
-            v130Usage.startDatePicker.calendarController?.gridView.selectDate(UsagePage.parseIsoDay("2026-11-21")!)
-            waitUntil(step: 0.01, description: "v130 calendar grid pick") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-21" }
-            check(v130Usage.startDatePicker.activePopover == nil && v130Usage.customStartDate == "2026-11-21", "v1.3.0 D5: Selecting date inside calendar grid must update value and auto-dismiss popover")
-            v130Usage.startDatePicker.stepDay(by: -1)
-            v130Usage.endDatePicker.stepDay(by: -1)
-            waitUntil(step: 0.01, description: "v130 restore 20..25 range") { !v130Usage.loading && v130Usage.customStartDate == "2026-11-20" && v130Usage.customEndDate == "2026-11-25" }
+            // 验证融合方案双栏 Popover 与多池 5h/每周周期目录
+            v130Usage.openCustomRangePopover()
+            check(v130Usage.customRangePopover != nil && v130Usage.customRangePopoverController != nil, "v1.3.0 D5: openCustomRangePopover must present UsageCustomRangePopoverController")
+            v130Usage.dismissCustomRangePopover()
+            check(v130Usage.customRangePopover == nil, "v1.3.0 D5: dismissCustomRangePopover must clear popover reference")
+
+            // 验证 UsageQuotaCycleCatalog：同步合并 vs 错开分列（含 100% 未启动）
+            let cycleNow = Date(timeIntervalSince1970: 1_796_200_000)
+            let isoFmt = ISO8601DateFormatter()
+            let splitQuotaRaw: [String: Any] = [
+                "quotaGroups": [
+                    [
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 0.98, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(4 * 3600 + 48 * 60))],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.86, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(5 * 86_400 + 22 * 3600))]
+                        ]
+                    ],
+                    [
+                        "key": "claude",
+                        "displayName": "Claude/GPT",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 1.0, "stale": false],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.66, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(1 * 86_400 + 2 * 3600))]
+                        ]
+                    ]
+                ]
+            ]
+            let splitOpts = UsageQuotaCycleCatalog.buildOptions(contract: QuotaPresentation.contract(splitQuotaRaw), targetAccountId: "acc-1", now: cycleNow)
+            check(splitOpts.contains(where: { $0.id == "gemini:5h" && $0.isAvailable }), "Cycle catalog must expose available Gemini 5h")
+            check(splitOpts.contains(where: { $0.id == "idle:claude:5h" && !$0.isAvailable }), "Cycle catalog must mark 100% idle Claude 5h as unavailable")
+            check(splitOpts.contains(where: { $0.id == "gemini:weekly" && $0.isAvailable }) && splitOpts.contains(where: { $0.id == "claude:weekly" && $0.isAvailable }), "Cycle catalog must split staggered Gemini and Claude weekly cycles")
+
+            let mixedExpiredRaw: [String: Any] = [
+                "quotaGroups": [
+                    [
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 0.23, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(-3600))],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.57, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(4 * 86_400))]
+                        ]
+                    ],
+                    [
+                        "key": "claude",
+                        "displayName": "Claude/GPT",
+                        "windows": [
+                            ["id": "5h", "period": "5h", "known": true, "remaining": 0.57, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(3 * 3600))],
+                            ["id": "weekly", "period": "weekly", "known": true, "remaining": 0.78, "stale": false, "resetTime": isoFmt.string(from: cycleNow.addingTimeInterval(6 * 86_400))]
+                        ]
+                    ]
+                ]
+            ]
+            let mixedExpiredOpts = UsageQuotaCycleCatalog.buildOptions(
+                contract: QuotaPresentation.contract(mixedExpiredRaw),
+                targetAccountId: "acc-pro-backup",
+                now: cycleNow,
+                separateFamilies: false
+            )
+            check(!mixedExpiredOpts.contains(where: { $0.id == "merged:5h" }), "Cycle catalog must not merge 5h into generic cycle when sibling 5h pool is expired")
+            check(mixedExpiredOpts.contains(where: { $0.id == "claude:5h" && $0.isAvailable }), "Cycle catalog must label single active 5h sibling with its family name when other 5h pool is expired")
+            check(mixedExpiredOpts.contains(where: { $0.id == "expired:gemini:5h" && !$0.isAvailable && $0.isExpired }), "Cycle catalog must expose expired sibling 5h pool in date picker options")
 
             v130Usage.showLog()
             pump()
@@ -8094,36 +8325,39 @@ import Cocoa
             let v130EnUsage = UsagePage(app: v130Host)
             v130Win.contentView = v130EnUsage.view
             v130Win.setContentSize(NSSize(width: 670, height: 760))
-            v130EnUsage.periodSegment.selectedSegment = 4
-            v130EnUsage.periodChanged(v130EnUsage.periodSegment)
+            v130EnUsage.applyCustomDateRange(startDate: expectedDef.start, endDate: expectedDef.end)
             waitUntil(step: 0.01, description: "v130EnUsage custom fetch") { !v130EnUsage.loading }
             v130Win.contentView?.layoutSubtreeIfNeeded()
             check(v130EnUsage.effortModeSegment.labels == ["By Model", "By Effort"], "v1.3.0 D3: English effort segment must show By Model | By Effort (got \(v130EnUsage.effortModeSegment.labels))")
             check(v130EnUsage.modelsCountLabel.stringValue == "2 entries", "v1.3.0 D3: English split mode must show '2 entries' (got '\(v130EnUsage.modelsCountLabel.stringValue)')")
             if let hdr = findViewById(v130EnUsage.view, "usage-page-header") as? NSStackView,
                let titleV = hdr.arrangedSubviews.first(where: { $0.identifier?.rawValue == "page-title" }) {
-                let tF = titleV.convert(titleV.bounds, to: hdr)
-                let pF = v130EnUsage.periodSegment.convert(v130EnUsage.periodSegment.bounds, to: hdr)
-                let rF = v130EnUsage.refreshButton.convert(v130EnUsage.refreshButton.bounds, to: hdr)
-                let eF = v130EnUsage.exportButton.convert(v130EnUsage.exportButton.bounds, to: hdr)
-                check(tF.maxX <= pF.minX + 0.5 && pF.maxX <= rF.minX + 0.5 && rF.maxX <= eF.minX + 0.5 && eF.maxX <= hdr.bounds.width + 0.5, "v1.3.0 D5: 880pt English 5-segment UsagePage header must not overlap or overflow")
+                v130EnUsage.updateHeaderFold()
+                hdr.layoutSubtreeIfNeeded()
+                var frames: [NSRect] = [titleV.convert(titleV.bounds, to: hdr)]
+                if !v130EnUsage.scopeButton.isHidden {
+                    frames.append(v130EnUsage.scopeButton.convert(v130EnUsage.scopeButton.bounds, to: hdr))
+                }
+                if !v130EnUsage.periodSegment.isHidden {
+                    frames.append(v130EnUsage.periodSegment.convert(v130EnUsage.periodSegment.bounds, to: hdr))
+                }
+                frames.append(v130EnUsage.customRangeButton.convert(v130EnUsage.customRangeButton.bounds, to: hdr))
+                frames.append(v130EnUsage.refreshButton.convert(v130EnUsage.refreshButton.bounds, to: hdr))
+                frames.append(v130EnUsage.exportButton.convert(v130EnUsage.exportButton.bounds, to: hdr))
+                let nonOverlapping = zip(frames, frames.dropFirst()).allSatisfy { $0.maxX <= $1.minX + 0.5 }
+                let fitsWidth = (frames.last?.maxX ?? 0) <= hdr.bounds.width + 0.5
+                check(nonOverlapping && fitsWidth, "v1.3.0 D5: 880pt English hybrid UsagePage single-row header must not overlap or overflow (frames=\(frames), hdrW=\(hdr.bounds.width))")
             } else {
                 check(false, "v1.3.0 D5: Missing English UsagePage header")
             }
-            let endPickerFrame = v130EnUsage.endDatePicker.convert(v130EnUsage.endDatePicker.bounds, to: v130EnUsage.customDateRow)
-            check(endPickerFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateRow pickers must fit within 880pt window width")
-            let summaryBadgeFrame = v130EnUsage.customDateSummaryBadge.convert(v130EnUsage.customDateSummaryBadge.bounds, to: v130EnUsage.customDateRow)
-            check(v130EnUsage.customDateSummaryBadge.isHidden || summaryBadgeFrame.maxX <= v130EnUsage.customDateRow.bounds.width + 0.5, "v1.3.0 D5: customDateSummaryBadge must fit within 880pt window width")
-            v130EnUsage.startDatePicker.openPopover()
-            if let calVC = v130EnUsage.startDatePicker.calendarController {
-                calVC.view.layoutSubtreeIfNeeded()
-                let calLeaks = allTextValues(calVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
-                check(calLeaks.isEmpty, "v1.3.0 English DesignCalendarPopoverViewController must contain zero Chinese characters: \(calLeaks)")
-                check(calVC.monthTitleLabel.stringValue.range(of: "[A-Za-z]+ \\d{4}", options: .regularExpression) != nil, "v1.3.0 English calendar month title must match 'MMMM yyyy' (got '\(calVC.monthTitleLabel.stringValue)')")
-                calVC.todayPressed()
-                check(v130EnUsage.startDatePicker.activePopover == nil && v130EnUsage.customStartDate == UsagePage.isoDayString(from: Date()), "v1.3.0 Clicking Today in calendar popover must select today and dismiss")
+            v130EnUsage.openCustomRangePopover()
+            if let popVC = v130EnUsage.customRangePopoverController {
+                popVC.view.layoutSubtreeIfNeeded()
+                let popLeaks = allTextValues(popVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(popLeaks.isEmpty, "v1.3.0 English UsageCustomRangePopoverController must contain zero Chinese characters: \(popLeaks)")
+                v130EnUsage.dismissCustomRangePopover()
             } else {
-                check(false, "v1.3.0 English startDatePicker.openPopover must build calendarController")
+                check(false, "v1.3.0 English openCustomRangePopover must build UsageCustomRangePopoverController")
             }
             let v130EnLeaks = allTextValues(v130EnUsage.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
             check(v130EnLeaks.isEmpty, "v1.3.0 English UsagePage (incl. custom) must contain zero Chinese characters: \(v130EnLeaks)")
@@ -8306,19 +8540,13 @@ import Cocoa
                 u2bWin.orderOut(nil)
             }
             // VC-P2-40: inverted custom range disables requestDetailsButton and guards showLog
-            u2bUsage.periodSegment.selectedSegment = 4
-            u2bUsage.periodChanged(u2bUsage.periodSegment)
-            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-26")!
-            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            u2bUsage.applyCustomDateRange(startDate: "2026-11-26", endDate: "2026-11-20")
             check(!u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: invalid custom range must disable requestDetailsButton")
             u2bUsage.showLog()
             check(u2bUsage.logController == nil, "VC-P2-40: showLog must guard against inverted custom range")
 
-            // VC-P2-25: valid custom range opens UsageLogController with 5th 'custom' segment selected, clicking 0 reverts to 4 segments
-            u2bUsage.startDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-20")!
-            u2bUsage.endDatePicker.dateValue = UsagePage.parseIsoDay("2026-11-25")!
-            u2bUsage.customDatePickerChanged(u2bUsage.startDatePicker)
+            // VC-P2-25: valid custom range opens UsageLogController with 5th 'custom' segment selected, clicking 0 hides badge while keeping 5th segment returnable
+            u2bUsage.applyCustomDateRange(startDate: "2026-11-20", endDate: "2026-11-25")
             check(u2bUsage.requestDetailsButton.isEnabled, "VC-P2-40: valid custom range must re-enable requestDetailsButton")
             u2bUsage.showLog()
             pump()
@@ -8326,7 +8554,10 @@ import Cocoa
                 check(logCtrl.period.segmentCount == 5 && logCtrl.period.selectedSegment == 4, "VC-P2-25: UsageLogController under custom must show and select 5th custom segment (count=\(logCtrl.period.segmentCount), sel=\(logCtrl.period.selectedSegment))")
                 logCtrl.period.selectedSegment = 0
                 logCtrl.periodChanged()
-                check(!logCtrl.usingCustomRange && logCtrl.period.segmentCount == 4 && logCtrl.period.selectedSegment == 0 && logCtrl.customRangeBadge.isHidden, "VC-P2-25: selecting Today must revert UsageLogController to 4 segments and hide custom badge")
+                check(!logCtrl.usingCustomRange && logCtrl.period.segmentCount == 5 && logCtrl.period.selectedSegment == 0 && logCtrl.customRangeBadge.isHidden, "VC-P2-25: selecting Today must hide custom badge while keeping 5th segment returnable")
+                logCtrl.period.selectedSegment = 4
+                logCtrl.periodChanged()
+                check(logCtrl.usingCustomRange && !logCtrl.customRangeBadge.isHidden, "VC-P2-25: clicking 5th segment must restore inherited custom range")
                 logCtrl.closeSheet()
                 waitForSheetDetach(on: u2bWin, description: "u2b log detach")
             } else {
@@ -8383,6 +8614,1812 @@ import Cocoa
             check(!pref2b.proxyManualContainer.isHidden, "VC-P3-07: selecting Manual opens draft input")
             pref2b.resetAbandonedManualProxyDraft()
             check(pref2b.proxyManualContainer.isHidden, "VC-P3-07: abandoned empty manual draft must reset to effective mode")
+        }
+
+        // Visual audit Batch 1-3 regression assertions (P1-8..P1-13, P2-7..P2-11)
+        do {
+            let savedLocale = L10n.shared.currentLocale
+            defer { _ = L10n.shared.setLanguage(savedLocale, notify: false) }
+
+            let vaDir = state.appendingPathComponent("visual-audit-regression")
+            try? FileManager.default.removeItem(at: vaDir)
+            try FileManager.default.createDirectory(at: vaDir, withIntermediateDirectories: true)
+            let vaHost = Assistant(state: vaDir)
+            vaHost.configuration = try ConfigurationStore(state: vaDir)
+            vaHost.bridge = BackendBridge(resources: state, state: vaDir)
+            vaHost.reachable = true
+            let nowVa = Date().timeIntervalSince1970
+            let vaIso3h = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 3 * 3600 + 660))
+            let vaIso4d = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 4 * 86400 + 36000))
+            let vaIso1h39m = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 1 * 3600 + 2340))
+            let vaIso2d7h = ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: nowVa + 2 * 86400 + 25200))
+            let vaLongName = "Extremely Long Enterprise Developer Display Name For Overflow Stress Testing 2026"
+            vaHost.cachedAccounts = [
+                [
+                    "id": "va-acc-1",
+                    "name": vaLongName,
+                    "email": "enterprise.platform.engineering.superlong.alias@example.invalid",
+                    "subscription_tier": "ULTRA",
+                    "quota_updated_at": Int(nowVa),
+                    "quotaGroups": [
+                        [
+                            "key": "gemini",
+                            "displayName": "Gemini",
+                            "summaryLabel": "Gemini",
+                            "isStandalone": false,
+                            "windows": [
+                                ["period": "5h", "label": "5h", "known": true, "remaining": 0.84, "stale": false, "resetTime": vaIso3h],
+                                ["period": "weekly", "label": "weekly", "known": true, "remaining": 0.42, "stale": false, "resetTime": vaIso4d]
+                            ]
+                        ],
+                        [
+                            "key": "claude",
+                            "displayName": "Claude/GPT",
+                            "summaryLabel": "Claude/GPT",
+                            "isStandalone": false,
+                            "windows": [
+                                ["period": "5h", "label": "5h", "known": true, "remaining": 0.18, "stale": false, "resetTime": vaIso1h39m],
+                                ["period": "weekly", "label": "weekly", "known": true, "remaining": 0.56, "stale": false, "resetTime": vaIso2d7h]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+            vaHost.activeAccountId = "va-acc-1"
+            vaHost.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_events" {
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "today",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": "all",
+                        "snapshot_id": "va-snap",
+                        "generated_at": Int(nowVa),
+                        "total": 1,
+                        "rows": [[
+                            "model": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                            "model_id": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                            "thinking_effort": "high",
+                            "environment_kind": "ssh",
+                            "environment_id": "ssh:gpu-cluster-east-01.internal",
+                            "environment_label": "gpu-cluster-east-01.internal",
+                            "account_email": "enterprise.platform@example.invalid",
+                            "input_tokens": 12420,
+                            "output_tokens": 2428,
+                            "cached_tokens": 283720,
+                            "cache_write_tokens": 8500,
+                            "output_tps": 89.5,
+                            "timestamp_seconds": nowVa
+                        ]]
+                    ]
+                }
+                if cmd == "cache_status" {
+                    return [
+                        "ok": true,
+                        "running": false,
+                        "reclaimableBytes": 128_000_000,
+                        "safeBytes": 96_000_000,
+                        "historyBytes": 32_000_000,
+                        "protectedBytes": 64_000_000,
+                        "runtimeTargets": [],
+                        "historyTargets": [],
+                        "snapshots": [[
+                            "id": "va-snap-1",
+                            "totalBytes": 96_000_000,
+                            "fileCount": 14,
+                            "timestamp": Int(nowVa - 300),
+                            "items": ["GPUCache", "DawnGraphiteCache"]
+                        ]]
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let vaWin = makeHeadlessHostWindow(width: 880, height: 580)
+            vaHost.window = vaWin
+            defer {
+                vaWin.contentView = nil
+                vaHost.window = nil
+                vaWin.orderOut(nil)
+            }
+
+            // 1) P1-8: UsageLogController search field icon does not overlap placeholder/text rect
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let vaLog = UsageLogController(app: vaHost, period: "today")
+            vaLog.show(in: vaWin, onDismiss: {})
+            pump(0.05)
+            vaLog.sheet.contentView?.layoutSubtreeIfNeeded()
+            if let searchCell = vaLog.search.cell as? NSSearchFieldCell {
+                let sBounds = vaLog.search.bounds
+                let btnRect = searchCell.searchButtonRect(forBounds: sBounds)
+                let txtRect = searchCell.searchTextRect(forBounds: sBounds)
+                check(
+                    sBounds.width > 0 && txtRect.minX >= btnRect.maxX + 2.0,
+                    "VA-P1-8: UsageLogController searchTextRect.minX (\(txtRect.minX)) must be >= searchButtonRect.maxX + 2 (\(btnRect.maxX + 2))"
+                )
+            } else {
+                check(false, "VA-P1-8: UsageLogController search must use NSSearchFieldCell")
+            }
+            vaLog.closeSheet()
+            waitForSheetDetach(on: vaWin, description: "vaLog detach")
+
+            // 2) P1-9: MenuFloatingPanel Tab 2 stays locked to panelWidth with 65+ char account display name
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let vaMenuCtrl = vaHost.ensureMenuPanelController()
+            let vaMenuPanel = vaHost.ensureMenuPanel(hosting: vaMenuCtrl)
+            vaMenuPanel.setFrameOrigin(NSPoint(x: -24000, y: -24000))
+            vaMenuCtrl.panelWillOpen()
+            vaMenuCtrl.selectTab(2, persist: false)
+            pump(0.05)
+            vaMenuCtrl.view.layoutSubtreeIfNeeded()
+            check(
+                vaMenuPanel.frame.width <= MenuPanelController.panelWidth + 0.5,
+                "VA-P1-9: MenuFloatingPanel Tab 2 width (\(vaMenuPanel.frame.width)) must stay <= \(MenuPanelController.panelWidth + 0.5)"
+            )
+            vaMenuPanel.orderOut(nil)
+
+            // 3) P1-10: UsageEventCard attributed model string carries truncating lineBreakMode & non-empty accountLabel width >= 80
+            let vaCardHost = NSView(frame: NSRect(x: 0, y: 0, width: 656, height: 64))
+            let vaCard = UsageEventCard(frame: NSRect(x: 0, y: 0, width: 656, height: 64))
+            vaCard.translatesAutoresizingMaskIntoConstraints = false
+            vaCardHost.addSubview(vaCard)
+            NSLayoutConstraint.activate([
+                vaCard.leadingAnchor.constraint(equalTo: vaCardHost.leadingAnchor),
+                vaCard.trailingAnchor.constraint(equalTo: vaCardHost.trailingAnchor),
+                vaCard.topAnchor.constraint(equalTo: vaCardHost.topAnchor),
+                vaCard.bottomAnchor.constraint(equalTo: vaCardHost.bottomAnchor)
+            ])
+            vaCard.configure([
+                "model": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                "model_id": "claude-opus-4-6-extended-thinking-high-experimental-2026-12",
+                "thinking_effort": "high",
+                "environment_kind": "ssh",
+                "environment_id": "ssh:gpu-cluster-east-01.internal",
+                "environment_label": "gpu-cluster-east-01.internal",
+                "account_email": "enterprise.platform@example.invalid",
+                "input_tokens": 12420,
+                "output_tokens": 2428,
+                "cached_tokens": 283720,
+                "cache_write_tokens": 8500,
+                "output_tps": 89.5,
+                "timestamp_seconds": nowVa
+            ])
+            vaCardHost.layoutSubtreeIfNeeded()
+            let vaModelAttr = vaCard.modelLabel.attributedStringValue
+            let vaPara = vaModelAttr.length > 0 ? (vaModelAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle) : nil
+            let hasTruncatingBreak = vaPara?.lineBreakMode == .byTruncatingMiddle
+                || vaPara?.lineBreakMode == .byTruncatingTail
+                || vaPara?.lineBreakMode == .byTruncatingHead
+            check(hasTruncatingBreak, "VA-P1-10: UsageEventCard modelLabel attributedStringValue must specify truncating lineBreakMode")
+            check(
+                !vaCard.accountLabel.isHidden && vaCard.accountLabel.bounds.width >= 80.0,
+                "VA-P1-10: UsageEventCard non-empty accountLabel width (\(vaCard.accountLabel.bounds.width)) must be >= 80pt"
+            )
+
+            // 4) P1-11 + Unified 2x2 Summary Card: UsageCustomRangePopoverController single-line cycles + always-on 52pt summary card + folded 4-seg common bar do not truncate or jump in zh-Hans and en
+            for locale in ["zh-Hans", "en"] {
+                _ = L10n.shared.setLanguage(locale, notify: false)
+                let opts = UsageQuotaCycleCatalog.buildOptions(
+                    contract: QuotaPresentation.contract(vaHost.cachedAccounts[0]),
+                    targetAccountId: "va-acc-1",
+                    now: Date(timeIntervalSince1970: nowVa)
+                )
+                func makePopAndMeasure(
+                    activeCycleId: String?,
+                    activePreset: UsagePage.CustomDatePreset?,
+                    commonIndex: Int?,
+                    folded: Bool
+                ) -> (UsageCustomRangePopoverController, NSWindow, CGFloat, CGFloat) {
+                    let vc = UsageCustomRangePopoverController(
+                        startDate: "2026-11-26",
+                        endDate: "2026-12-02",
+                        cycleOptions: opts,
+                        activeCycleId: activeCycleId,
+                        activeCalendarPreset: activePreset
+                    )
+                    vc.activeCommonPeriodIndex = commonIndex
+                    if folded {
+                        vc.commonPeriodTitles = ["today", "7d", "30d", "all"].map { L10n.t("usage.custom.common.\($0)") }
+                    }
+                    let win = makeHeadlessHostWindow(width: 550, height: 420)
+                    win.contentViewController = vc
+                    vc.view.layoutSubtreeIfNeeded()
+                    let fit = vc.view.fittingSize
+                    win.setContentSize(NSSize(width: max(550, fit.width), height: fit.height))
+                    vc.view.layoutSubtreeIfNeeded()
+                    return (vc, win, vc.view.bounds.height, vc.cycleInfoBox.bounds.height)
+                }
+
+                // 4a) Folded narrow mode + Official cycle selected
+                let (popVC, popWin, cycleTotalH, cycleCardH) = makePopAndMeasure(
+                    activeCycleId: opts.first(where: { $0.isAvailable })?.id,
+                    activePreset: nil,
+                    commonIndex: nil,
+                    folded: true
+                )
+                check(findViewById(popVC.view, "usage-custom-common-seg") != nil, "VA-P1-11 (\(locale)): folded popover must render compact 4-segment common bar")
+                check(!popVC.cycleInfoBox.isHidden, "VA-P1-11 (\(locale)): summary card must be visible for official cycle")
+                check(cycleCardH >= 40 && cycleCardH <= 64, "VA-P1-11 (\(locale)): summary card height must stay compact without vertical stretching (got \(cycleCardH))")
+                check(cycleTotalH <= 440, "VA-P1-11 (\(locale)): folded popover height must stay compact (got \(cycleTotalH))")
+
+                // Verify single-line cycle rows fit titles without truncation and preserve subtitle tooltips
+                let expectedTitles = Set(opts.map(\.menuTitle))
+                var checkedCycleTitles = 0
+                var checkedTooltips = 0
+                func walkPopover(_ v: NSView) {
+                    if let row = v as? UsageCustomPopoverRow, let tip = row.toolTip, !tip.isEmpty {
+                        checkedTooltips += 1
+                    }
+                    if let tf = v as? NSTextField, !tf.isHidden, expectedTitles.contains(tf.stringValue) {
+                        checkedCycleTitles += 1
+                        let measuredW = ceil((tf.stringValue as NSString).size(withAttributes: [.font: tf.font ?? NSFont.systemFont(ofSize: 12)]).width)
+                        check(
+                            measuredW <= tf.bounds.width + 1.5,
+                            "VA-P1-11 (\(locale)): popover cycle title '\(tf.stringValue)' truncated (measured=\(measuredW) > bounds=\(tf.bounds.width))"
+                        )
+                    }
+                    for child in v.subviews { walkPopover(child) }
+                }
+                walkPopover(popVC.view)
+                check(checkedCycleTitles >= 4, "VA-P1-11 (\(locale)): expected >= 4 cycle titles checked, got \(checkedCycleTitles)")
+                check(checkedTooltips >= 4, "VA-P1-11 (\(locale)): expected >= 4 cycle tooltips preserved, got \(checkedTooltips)")
+                popWin.orderOut(nil)
+
+                // 4b) Common period (7d & all), Calendar preset, and Custom date keep identical always-on summary card & zero height jump
+                let (popCommon, winCommon, commonTotalH, commonCardH) = makePopAndMeasure(activeCycleId: nil, activePreset: nil, commonIndex: 1, folded: true)
+                check(!popCommon.cycleInfoBox.isHidden && commonCardH >= 40 && commonCardH <= 64, "VA-P1-11 (\(locale)): common 7d must keep compact summary card (h=\(commonCardH))")
+                check(abs(commonTotalH - cycleTotalH) <= 2.0, "VA-P1-11 (\(locale)): common 7d height (\(commonTotalH)) must match cycle height (\(cycleTotalH)) with zero jump")
+                winCommon.orderOut(nil)
+
+                let (popAll, winAll, allTotalH, allCardH) = makePopAndMeasure(activeCycleId: nil, activePreset: nil, commonIndex: 3, folded: true)
+                check(!popAll.cycleInfoBox.isHidden && allCardH >= 40 && allCardH <= 64, "VA-P1-11 (\(locale)): common all must keep compact summary card (h=\(allCardH))")
+                check(abs(allTotalH - cycleTotalH) <= 2.0, "VA-P1-11 (\(locale)): common all height (\(allTotalH)) must match cycle height (\(cycleTotalH)) with zero jump")
+                winAll.orderOut(nil)
+
+                let (popPreset, winPreset, presetTotalH, presetCardH) = makePopAndMeasure(activeCycleId: nil, activePreset: .thisWeek, commonIndex: nil, folded: true)
+                check(!popPreset.cycleInfoBox.isHidden && presetCardH >= 40 && presetCardH <= 64, "VA-P1-11 (\(locale)): calendar preset must keep compact summary card (h=\(presetCardH))")
+                check(abs(presetTotalH - cycleTotalH) <= 2.0, "VA-P1-11 (\(locale)): calendar preset height (\(presetTotalH)) must match cycle height (\(cycleTotalH)) with zero jump")
+                winPreset.orderOut(nil)
+
+                let (popCustom, winCustom, customTotalH, customCardH) = makePopAndMeasure(activeCycleId: nil, activePreset: nil, commonIndex: nil, folded: true)
+                check(!popCustom.cycleInfoBox.isHidden && customCardH >= 40 && customCardH <= 64, "VA-P1-11 (\(locale)): custom date must keep compact summary card (h=\(customCardH))")
+                check(abs(customTotalH - cycleTotalH) <= 2.0, "VA-P1-11 (\(locale)): custom date height (\(customTotalH)) must match cycle height (\(cycleTotalH)) with zero jump")
+                winCustom.orderOut(nil)
+            }
+
+            // 5) P1-12 + P2-11: English 880x580 critical subtitles wrap up to 2 lines without clipping & QuotaBarView overdue+stale fits
+            _ = L10n.shared.setLanguage("en", notify: false)
+            func assertMultilineNoClip(_ label: NSTextField, name: String) {
+                check(label.maximumNumberOfLines == 2, "VA-P1-12: \(name) must allow 2 lines (got \(label.maximumNumberOfLines))")
+                let neededH = ceil(label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, label.bounds.width), height: 10000)).height ?? 0)
+                check(
+                    label.bounds.width > 0 && neededH <= label.bounds.height + 2.5,
+                    "VA-P1-12: \(name) clipped at 880x580 EN (neededH=\(neededH) > boundsH=\(label.bounds.height), boundsW=\(label.bounds.width))"
+                )
+            }
+
+            // 5a) Overview debug port warning banner
+            let vaOverview = DashboardPage(app: vaHost)
+            let overviewSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaOverview.view.translatesAutoresizingMaskIntoConstraints = false
+            overviewSplitHost.addSubview(vaOverview.view)
+            pin(vaOverview.view, to: overviewSplitHost)
+            vaWin.contentView = overviewSplitHost
+            vaOverview.debugPortBannerBox.isHidden = false
+            vaOverview.debugPortBodyLabel.stringValue = L10n.t("debug_port_missing.banner_body")
+            overviewSplitHost.layoutSubtreeIfNeeded()
+            assertMultilineNoClip(vaOverview.debugPortBodyLabel, name: "Overview.debugPortBodyLabel")
+
+            // 5b) Accounts standby advisor subtitle
+            let vaAccounts = AccountsPage(app: vaHost)
+            let accSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaAccounts.view.translatesAutoresizingMaskIntoConstraints = false
+            accSplitHost.addSubview(vaAccounts.view)
+            pin(vaAccounts.view, to: accSplitHost)
+            vaWin.contentView = accSplitHost
+            vaAccounts.policySubtitleLabel.stringValue = "Monitor All Available Models · Recommend at ≤ 15% (≥ 35%, confirm to switch) · Local only"
+            accSplitHost.layoutSubtreeIfNeeded()
+            assertMultilineNoClip(vaAccounts.policySubtitleLabel, name: "Accounts.policySubtitleLabel")
+
+            // 5c) Settings refresh interval subtitle
+            let vaPrefs = PreferencesController(app: vaHost)
+            let prefSplitHost = NSView(frame: NSRect(x: 0, y: 0, width: 690, height: 580))
+            vaPrefs.view.translatesAutoresizingMaskIntoConstraints = false
+            prefSplitHost.addSubview(vaPrefs.view)
+            pin(vaPrefs.view, to: prefSplitHost)
+            vaWin.contentView = prefSplitHost
+            prefSplitHost.layoutSubtreeIfNeeded()
+            var foundRefreshSubtitle: NSTextField?
+            func findRefreshSub(_ v: NSView) {
+                if let tf = v as? NSTextField, tf.stringValue.contains("Manual Only") {
+                    foundRefreshSubtitle = tf
+                    return
+                }
+                for child in v.subviews where foundRefreshSubtitle == nil { findRefreshSub(child) }
+            }
+            findRefreshSub(vaPrefs.view)
+            if let refreshSub = foundRefreshSubtitle {
+                assertMultilineNoClip(refreshSub, name: "Settings.refreshSubtitle")
+            } else {
+                check(false, "VA-P1-12: failed to locate Settings refresh interval English subtitle")
+            }
+
+            // P2-11 quick guard: QuotaBarView at 880x580 column width (~276pt) fits overdue+stale reset text
+            let vaBarHost = NSView(frame: NSRect(x: 0, y: 0, width: 276, height: 36))
+            let vaBar = QuotaBarView(title: "Claude/GPT · 5 Hours", percentage: 18, resetText: "Reset overdue · Stale data", stale: true)
+            vaBar.translatesAutoresizingMaskIntoConstraints = false
+            vaBarHost.addSubview(vaBar)
+            pin(vaBar, to: vaBarHost)
+            vaBarHost.layoutSubtreeIfNeeded()
+            let vaResetMeasured = ceil((vaBar.resetLabel.stringValue as NSString).size(withAttributes: [.font: vaBar.resetLabel.font ?? NSFont.systemFont(ofSize: 10)]).width)
+            check(
+                vaResetMeasured <= vaBar.resetLabel.bounds.width + 1.0,
+                "VA-P2-11: QuotaBarView overdue+stale text '\(vaBar.resetLabel.stringValue)' must not truncate at 276pt (measured=\(vaResetMeasured) > bounds=\(vaBar.resetLabel.bounds.width))"
+            )
+
+            // 6) P1-13: UpdateSheetController downloading state has zero hasAmbiguousLayout and percentLabel right-aligned with progressBar
+            let vaRelease = AppReleaseInfo(
+                version: "1.4.0",
+                tagName: "v1.4.0",
+                title: "GravityBox v1.4.0",
+                changelog: "- Regression verification release",
+                publishedDate: "2026-12-02",
+                htmlURL: URL(string: "https://github.com/example/gravitybox/releases/tag/v1.4.0")!,
+                dmgURL: URL(string: "https://example.invalid/GravityBox-1.4.0-arm64.dmg"),
+                sha256URL: URL(string: "https://example.invalid/GravityBox-1.4.0-arm64.dmg.sha256")
+            )
+            vaHost.updateManager.simulateRelease(vaRelease)
+            vaHost.presentUpdateSheet()
+            pump(0.04)
+            if let upd = vaHost.updateSheetController, let root = upd.sheet.contentView {
+                vaHost.updateManager.simulateDownloading(vaRelease, progressPercent: 64, completedBytes: 26_843_545, totalBytes: 41_943_040)
+                pump(0.04)
+                root.layoutSubtreeIfNeeded()
+                var ambiguousViews: [String] = []
+                func walkAmbiguous(_ v: NSView) {
+                    if v.isHidden { return }
+                    if v.hasAmbiguousLayout {
+                        ambiguousViews.append(String(describing: type(of: v)))
+                    }
+                    for child in v.subviews { walkAmbiguous(child) }
+                }
+                walkAmbiguous(root)
+                check(ambiguousViews.isEmpty, "VA-P1-13: UpdateSheetController downloading must have zero ambiguous layout (found \(ambiguousViews))")
+                let pctMaxX = upd.progressPercentLabel.convert(upd.progressPercentLabel.bounds, to: root).maxX
+                let barMaxX = upd.progressBarView.convert(upd.progressBarView.bounds, to: root).maxX
+                check(
+                    abs(pctMaxX - barMaxX) <= 1.0,
+                    "VA-P1-13: UpdateSheetController percentLabel.maxX (\(pctMaxX)) must align with progressBar.maxX (\(barMaxX))"
+                )
+                upd.closeSheet()
+                waitForSheetDetach(on: vaWin, description: "vaUpdate detach")
+            } else {
+                check(false, "VA-P1-13: failed to present UpdateSheetController")
+            }
+
+            // 7) P2-8: MaintenanceSheetController English stays within sheetWidth + 0.5
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let vaMaint = MaintenanceSheetController(app: vaHost)
+            vaMaint.show(in: vaWin)
+            pump(0.06)
+            vaMaint.sheet.contentView?.layoutSubtreeIfNeeded()
+            let maintW = vaMaint.sheet.contentView?.bounds.width ?? 0
+            check(
+                maintW > 0 && maintW <= MaintenanceSheetController.sheetWidth + 0.5,
+                "VA-P2-8: MaintenanceSheetController EN width (\(maintW)) must stay <= \(MaintenanceSheetController.sheetWidth + 0.5)"
+            )
+            vaMaint.closeSheet()
+            waitForSheetDetach(on: vaWin, description: "vaMaint detach")
+        }
+
+        // 配额满额等效估算（QuotaEquivalenceCalculator + UsageQuotaCycleOption 元数据 + UsagePage 入口微胶囊 + 2×2 Sheet）回归测试
+        do {
+            let savedLocale = L10n.shared.currentLocale
+            let savedMask = AccountIdentity.isPrivacyMaskEnabled
+            defer {
+                AccountIdentity.isPrivacyMaskEnabled = savedMask
+                _ = L10n.shared.setLanguage(savedLocale, notify: false)
+            }
+
+            // 1) modelMatchesPool 全池匹配与隔离断言
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "all", model: "anything", modelId: "x"), "QE: familyKey=all must match all models")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "Gemini 3 Pro", modelId: "gemini-3-pro"), "QE: gemini pool must match gemini models")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "Claude Sonnet 4.6", modelId: "claude-sonnet-4-6"), "QE: gemini pool must exclude Claude")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "GPT-5", modelId: "gpt-5"), "QE: gemini pool must exclude GPT")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "OpenAI o3", modelId: "openai/o3"), "QE: gemini pool must exclude OpenAI")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "Gemini Argon", modelId: "gemini-argon"), "QE: gemini pool must exclude Argon")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini", model: "Gemini Carbon", modelId: "gemini-carbon"), "QE: gemini pool must exclude Carbon")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "Claude Opus 4.6", modelId: "claude-opus-4-6"), "QE: claude pool must match Claude")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "Sonnet", modelId: "sonnet-4"), "QE: claude pool must match Sonnet")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "GPT-5.2", modelId: "gpt-5.2"), "QE: claude pool must match GPT")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "o3-mini", modelId: "o3-mini"), "QE: claude pool must match o3")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "o4-mini", modelId: "o4-mini"), "QE: claude pool must match o4")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "o1-preview", modelId: "o1-preview"), "QE: claude pool must match o1")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "Gemini 3 Pro", modelId: "gemini-3-pro"), "QE: claude pool must exclude Gemini")
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "claude", model: "Gemini Pro1", modelId: "gemini-pro1"), "QE: claude pool must not falsely match o1 inside pro1")
+            check(QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "argon", model: "Argon Preview", modelId: "argon-1") && !QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "argon", model: "Gemini 3 Pro", modelId: "gemini-3-pro"), "QE: standalone argon pool must match only argon")
+
+            // 2) evaluate 全状态分支断言
+            func makeCycleOpt(
+                id: String = "claude:weekly",
+                familyKey: String = "claude",
+                isAvailable: Bool = true,
+                remainingPct: Int? = 66,
+                isStale: Bool = false,
+                isExpired: Bool = false,
+                isIdle: Bool = false
+            ) -> UsageQuotaCycleOption {
+                UsageQuotaCycleOption(
+                    id: id,
+                    window: "weekly",
+                    familyKey: familyKey,
+                    familyTitle: familyKey == "gemini" ? "Gemini" : "Claude/GPT",
+                    menuTitle: familyKey == "gemini" ? "Gemini · 本周" : "Claude/GPT · 本周",
+                    buttonShortTitle: familyKey == "gemini" ? "Gemini 本周" : "Claude 本周",
+                    trendTitle: familyKey == "gemini" ? "Gemini · 本周配额周期" : "Claude/GPT · 本周配额周期",
+                    subtitle: "",
+                    metaText: "11-26–12-03",
+                    rangeSummaryText: "11-26 10:00 → 12-03 10:00",
+                    countdownText: "2天后重置",
+                    startSec: 1_795_600_000,
+                    endExclusiveSec: 1_796_204_800,
+                    resetTimeIso: "2026-12-03T10:00:00Z",
+                    isAvailable: isAvailable,
+                    targetAccountId: "qe-acc-1",
+                    remainingPct: remainingPct,
+                    isStale: isStale,
+                    isExpired: isExpired,
+                    isIdle: isIdle
+                )
+            }
+
+            let sampleModels: [[String: Any]] = [
+                [
+                    "model": "claude-sonnet-4-6",
+                    "promptTokens": 1_200_000,
+                    "cachedTokens": 6_000_000,
+                    "totalTokens": 7_412_000,
+                    "estimatedUsd": 5.58,
+                    "priced": true
+                ],
+                [
+                    "model": "gemini-3-pro",
+                    "promptTokens": 500_000,
+                    "cachedTokens": 2_000_000,
+                    "totalTokens": 2_600_000,
+                    "estimatedUsd": 1.80,
+                    "priced": true
+                ]
+            ]
+
+            // >= 15% 正常反推（Claude 34% 已用，排除 Gemini）
+            let readyEst = QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(familyKey: "claude", remainingPct: 66), models: sampleModels)
+            check(readyEst.status == .ready && !readyEst.isRough && !readyEst.isPartialPricing && !readyEst.isUnpriced, "QE: 34% used priced pool must be normal ready")
+            check(readyEst.usedPct == 34 && readyEst.remainingPct == 66 && readyEst.poolTokens == 7_412_000, "QE: ready pool must sum only matching Claude models (got tokens=\(readyEst.poolTokens))")
+            check(readyEst.impliedFullTokens == Int(round(7_412_000.0 / 0.34)), "QE: impliedFullTokens mismatch (got \(readyEst.impliedFullTokens))")
+            check(abs((readyEst.impliedFullUsd ?? 0) - (5.58 / 0.34)) < 0.001, "QE: impliedFullUsd mismatch")
+            check(readyEst.cacheRatePct == 83, "QE: cacheRatePct must be 6M/(1.2M+6M)=83% (got \(String(describing: readyEst.cacheRatePct)))")
+
+            // 5% ~ 14% 粗略估算
+            let roughEst = QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(familyKey: "gemini", remainingPct: 90), models: sampleModels)
+            check(roughEst.status == .ready && roughEst.isRough && !roughEst.isPartialPricing && !roughEst.isUnpriced, "QE: 10% used must mark isRough=true")
+            check(roughEst.impliedFullTokens == 26_000_000 && abs((roughEst.impliedFullUsd ?? 0) - 18.0) < 0.001, "QE: 10% rough extrapolation must scale 10x")
+
+            // < 5% 样本不足
+            let lowEst = QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(remainingPct: 97), models: sampleModels)
+            check(lowEst.status == .lowSample(usedPct: 3), "QE: 3% used must return .lowSample(usedPct: 3)")
+
+            // 部分未定价
+            let partialModels: [[String: Any]] = [
+                ["model": "claude-opus-4-6", "totalTokens": 4_000_000, "promptTokens": 1_000_000, "cachedTokens": 3_000_000, "estimatedUsd": 8.0, "priced": true],
+                ["model": "gpt-5-preview", "totalTokens": 1_000_000, "promptTokens": 500_000, "cachedTokens": 500_000, "estimatedUsd": 0.0, "priced": false]
+            ]
+            let partialEst = QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(familyKey: "claude", remainingPct: 80), models: partialModels)
+            check(partialEst.status == .ready && partialEst.isPartialPricing && !partialEst.isUnpriced && abs((partialEst.impliedFullUsd ?? 0) - 40.0) < 0.001, "QE: mixed priced+unpriced must mark isPartialPricing=true with non-nil impliedFullUsd")
+
+            // 全未定价
+            let unpricedModels: [[String: Any]] = [
+                ["model": "claude-experimental", "totalTokens": 2_000_000, "promptTokens": 500_000, "cachedTokens": 1_500_000, "estimatedUsd": 0.0, "priced": false]
+            ]
+            let unpricedEst = QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(familyKey: "claude", remainingPct: 80), models: unpricedModels)
+            check(unpricedEst.status == .ready && unpricedEst.isUnpriced && !unpricedEst.isPartialPricing && unpricedEst.impliedFullUsd == nil && unpricedEst.impliedFullTokens == 10_000_000, "QE: fully unpriced pool must set impliedFullUsd=nil and isUnpriced=true")
+
+            // stale / expired / idle / unavailable / noLedger
+            check(QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(remainingPct: 60, isStale: true), models: sampleModels).status == .stale, "QE: isStale must return .stale")
+            check(QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(remainingPct: 60, isExpired: true), models: sampleModels).status == .stale, "QE: isExpired must return .stale")
+            check(QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(isAvailable: false, remainingPct: 100, isIdle: true), models: sampleModels).status == .idle, "QE: isIdle must return .idle")
+            check(QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(isAvailable: false, remainingPct: nil), models: sampleModels).status == .unavailable, "QE: unavailable option must return .unavailable")
+            check(QuotaEquivalenceCalculator.evaluate(option: makeCycleOpt(familyKey: "argon", remainingPct: 70), models: sampleModels).status == .noLedger(usedPct: 30), "QE: zero matching tokens must return .noLedger(usedPct: 30)")
+
+            // 3) UsageQuotaCycleCatalog 元数据填充 + UsagePage 880x580 EN 防重叠 + QuotaEquivalenceSheetController 离屏验证
+            let qeDir = state.appendingPathComponent("quota-equivalence-regression")
+            try? FileManager.default.removeItem(at: qeDir)
+            try FileManager.default.createDirectory(at: qeDir, withIntermediateDirectories: true)
+            let qeHost = Assistant(state: qeDir)
+            qeHost.configuration = try ConfigurationStore(state: qeDir)
+            qeHost.bridge = BackendBridge(resources: state, state: qeDir)
+            qeHost.reachable = true
+            let qeNow = Date()
+            let qeIso = ISO8601DateFormatter()
+            qeHost.cachedAccounts = [[
+                "id": "qe-acc-1",
+                "name": "Alex Chen",
+                "email": "alex.chen@example.invalid",
+                "subscription_tier": "PRO",
+                "quotaGroups": [
+                    [
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "windows": [
+                            ["period": "5h", "known": true, "remaining": 0.97, "stale": false, "resetTime": qeIso.string(from: qeNow.addingTimeInterval(4 * 3600 + 20 * 60))],
+                            ["period": "weekly", "known": true, "remaining": 0.88, "stale": false, "resetTime": qeIso.string(from: qeNow.addingTimeInterval(5 * 86_400 + 8 * 3600))]
+                        ]
+                    ],
+                    [
+                        "key": "claude",
+                        "displayName": "Claude/GPT",
+                        "windows": [
+                            ["period": "5h", "known": true, "remaining": 1.0, "stale": false],
+                            ["period": "weekly", "known": true, "remaining": 0.66, "stale": false, "resetTime": qeIso.string(from: qeNow.addingTimeInterval(2 * 86_400 + 4 * 3600))]
+                        ]
+                    ]
+                ]
+            ]]
+            qeHost.activeAccountId = "qe-acc-1"
+
+            var qeCommands: [String] = []
+            qeHost.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                qeCommands.append(cmd)
+                if cmd == "usage_summary" {
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "custom",
+                        "snapshotId": "qe-snap",
+                        "selectedEnvironmentId": "all",
+                        "selectedAccountId": payload["accountId"] as? String ?? "all",
+                        "summary": [
+                            "availability": "complete",
+                            "totalTokens": 10_012_000,
+                            "promptTokens": 1_700_000,
+                            "cachedTokens": 8_000_000,
+                            "requestCount": 42,
+                            "estimatedUsd": 7.38
+                        ],
+                        "byModel": sampleModels
+                    ]
+                }
+                return ["ok": true]
+            }
+
+            let catalogOpts = UsageQuotaCycleCatalog.buildOptions(
+                contract: QuotaPresentation.contract(qeHost.cachedAccounts[0]),
+                targetAccountId: "qe-acc-1",
+                now: qeNow
+            )
+            check(catalogOpts.first(where: { $0.id == "gemini:5h" })?.remainingPct == 97, "QE: buildOptions must populate remainingPct for gemini:5h")
+            check(catalogOpts.first(where: { $0.id == "idle:claude:5h" })?.isIdle == true && catalogOpts.first(where: { $0.id == "idle:claude:5h" })?.remainingPct == 100, "QE: buildOptions must populate isIdle=true and remainingPct=100")
+            check(catalogOpts.first(where: { $0.id == "claude:weekly" })?.remainingPct == 66 && catalogOpts.first(where: { $0.id == "claude:weekly" })?.isStale == false, "QE: buildOptions must populate claude:weekly remainingPct=66")
+
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let qeWin = makeHeadlessHostWindow(width: 670, height: 580)
+            qeHost.window = qeWin
+            let qeUsage = UsagePage(app: qeHost)
+            qeHost.usagePage = qeUsage
+            qeWin.contentView = qeUsage.view
+            waitUntil(step: 0.01, description: "qeUsage initial load") { !qeUsage.loading }
+            defer {
+                qeWin.contentView = nil
+                qeHost.usagePage = nil
+                qeHost.window = nil
+                qeWin.orderOut(nil)
+            }
+
+            if let claudeWeekly = qeUsage.resolveQuotaCycleCatalog(now: qeNow).first(where: { $0.id == "claude:weekly" }) {
+                qeUsage.applyQuotaCycleOption(claudeWeekly)
+                waitUntil(step: 0.01, description: "qeUsage claude weekly cycle load") { !qeUsage.loading }
+            }
+            qeWin.contentView?.layoutSubtreeIfNeeded()
+
+            if let trendTitleStack = findViewById(qeUsage.view, "usage-trend-title-stack") {
+                let pillRect = qeUsage.quotaEstimateButton.convert(qeUsage.quotaEstimateButton.bounds, to: qeUsage.view)
+                let titleRect = trendTitleStack.convert(trendTitleStack.bounds, to: qeUsage.view)
+                let gap = titleRect.minX - pillRect.maxX
+                check(abs(pillRect.height - 20.0) <= 0.5, "QE: quotaEstimateButton height must be 20pt (got \(pillRect.height))")
+                check(gap >= 80.0, "QE: 880x580 EN UsagePage quotaEstimateButton must keep >=80pt gap from trendTitleStack (got \(gap)pt)")
+            } else {
+                check(false, "QE: missing usage-trend-title-stack")
+            }
+
+            // 打开 2×2 Sheet，核验零后台配额请求、锁宽 640pt、零歧义布局、零中文泄漏、隐私遮挡生效
+            qeCommands.removeAll()
+            qeUsage.showQuotaEquivalenceSheet()
+            pump(0.08)
+            if let sheetCtrl = qeUsage.quotaEquivalenceSheet, let sheetRoot = sheetCtrl.sheet.contentView {
+                waitUntil(step: 0.01, description: "qeSheet ledger queries complete") { sheetCtrl.loadingOptionIds.isEmpty }
+                sheetRoot.layoutSubtreeIfNeeded()
+                check(!qeCommands.contains("quota_refresh") && !qeCommands.contains("quota_refresh_start"), "QE: opening sheet must never trigger background quota RPC (cmds=\(qeCommands))")
+                check(sheetRoot.bounds.width <= QuotaEquivalenceSheetController.sheetWidth + 0.5, "QE: sheet width (\(sheetRoot.bounds.width)) must stay <= 640.5pt")
+                var qeAmbiguous: [String] = []
+                func walkQE(_ v: NSView) {
+                    if v.isHidden { return }
+                    if v.hasAmbiguousLayout { qeAmbiguous.append(String(describing: type(of: v))) }
+                    for child in v.subviews { walkQE(child) }
+                }
+                walkQE(sheetRoot)
+                check(qeAmbiguous.isEmpty, "QE: QuotaEquivalenceSheetController must have zero hasAmbiguousLayout (got \(qeAmbiguous))")
+                let sheetEnLeaks = allTextValues(sheetRoot).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(sheetEnLeaks.isEmpty, "QE: English sheet must contain zero Chinese characters (got \(sheetEnLeaks))")
+                let footNeededH = ceil(sheetCtrl.footnoteLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, sheetCtrl.footnoteLabel.bounds.width), height: 10000)).height ?? 0)
+                check(
+                    sheetCtrl.footnoteLabel.bounds.width > 0 && footNeededH <= sheetCtrl.footnoteLabel.bounds.height + 2.5,
+                    "QE: English sheet footnote must not clip (neededH=\(footNeededH) > boundsH=\(sheetCtrl.footnoteLabel.bounds.height))"
+                )
+
+                // 全局隐私遮挡同步（弹窗内不放置冗余独立遮挡开关，自动跟随全局隐私遮挡状态）
+                check(findViewById(sheetRoot, "quota-est-privacy-toggle") == nil, "QE: sheet must not render redundant standalone privacy toggle button")
+                check(findViewById(sheetRoot, "quota-est-info-btn") === sheetCtrl.infoButton, "QE: sheet must mount infoButton quota-est-info-btn")
+                check(sheetCtrl.footnoteLabel.stringValue.contains("“spend ÷ used %”"), "QE: EN sheet footnote must render quoted “spend ÷ used %” formula phrase (got '\(sheetCtrl.footnoteLabel.stringValue)')")
+                func verifyRulesPopoverLayout(_ controller: QuotaEquivalenceSheetController, label: String) {
+                    guard let popView = controller.rulesPopover?.contentViewController?.view else {
+                        check(false, "QE (\(label)): missing rulesPopover content view")
+                        return
+                    }
+                    let fitSize = popView.fittingSize
+                    popView.setFrameSize(NSSize(width: max(388, fitSize.width), height: fitSize.height))
+                    popView.layoutSubtreeIfNeeded()
+                    var cardBoxHits: [String] = []
+                    var popAmbiguous: [String] = []
+                    func walkPop(_ v: NSView) {
+                        if v is DesignCardBox { cardBoxHits.append(String(describing: type(of: v))) }
+                        if !v.isHidden && v.hasAmbiguousLayout { popAmbiguous.append(String(describing: type(of: v))) }
+                        for child in v.subviews { walkPop(child) }
+                    }
+                    walkPop(popView)
+                    check(cardBoxHits.isEmpty, "QE (\(label)): rulesPopover must not contain nested DesignCardBox glass frames (got \(cardBoxHits))")
+                    check(popAmbiguous.isEmpty, "QE (\(label)): rulesPopover must have zero hasAmbiguousLayout (got \(popAmbiguous))")
+                    for idx in 0..<4 {
+                        if let pctField = findViewById(popView, "quota-est-rules-pct-\(idx)") as? NSTextField {
+                            let neededW = ceil(pctField.intrinsicContentSize.width)
+                            check(
+                                pctField.bounds.width >= neededW - 0.5,
+                                "QE (\(label)): tier pct '\(pctField.stringValue)' must not clip (boundsW=\(pctField.bounds.width) < neededW=\(neededW))"
+                            )
+                        } else {
+                            check(false, "QE (\(label)): missing quota-est-rules-pct-\(idx)")
+                        }
+                    }
+                }
+                sheetCtrl.openRulesPopover(highlight: .tiers)
+                check(sheetCtrl.rulesPopover != nil && sheetCtrl.activeRulesSection == .tiers, "QE: openRulesPopover(highlight: .tiers) must activate rulesPopover with .tiers highlight")
+                verifyRulesPopoverLayout(sheetCtrl, label: "EN")
+                sheetCtrl.sheet.onCancelOperation?()
+                pump(0.02)
+                check(sheetCtrl.rulesPopover == nil && sheetCtrl.sheet.sheetParent === qeWin, "QE: first Escape must dismiss rulesPopover while keeping sheet open")
+
+                let enCardTexts = allTextValues(sheetRoot)
+                check(enCardTexts.contains(where: { $0.contains("cache hit") }), "QE: ready EN sheet must render cache hit copy")
+
+                AccountIdentity.isPrivacyMaskEnabled = true
+                NotificationCenter.default.post(name: Assistant.privacyMaskDidChangeNotification, object: qeHost)
+                pump(0.02)
+                let maskedTexts = allTextValues(sheetRoot)
+                check(!maskedTexts.contains(where: { $0.contains("alex.chen@example.invalid") || $0.contains("Alex Chen") }), "QE: masked sheet must hide raw name and email when global privacy mask is enabled (got \(maskedTexts))")
+                AccountIdentity.isPrivacyMaskEnabled = false
+                NotificationCenter.default.post(name: Assistant.privacyMaskDidChangeNotification, object: qeHost)
+                pump(0.02)
+
+                sheetCtrl.sheet.onCancelOperation?()
+                waitForSheetDetach(on: qeWin, description: "qeSheet detach")
+            } else {
+                check(false, "QE: showQuotaEquivalenceSheet failed to present QuotaEquivalenceSheetController")
+            }
+
+            // 3b) 部分计价 + 粗略估算卡片在公式与文案上保留双重信息（≥ 与 用量 <15%）
+            do {
+                _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+                let roughPartialOpt = makeCycleOpt(id: "claude:5h", familyKey: "claude", remainingPct: 91)
+                let roughPartialSheet = QuotaEquivalenceSheetController(
+                    app: qeHost,
+                    cycleOptions: [roughPartialOpt],
+                    targetAccountId: "qe-acc-1",
+                    accountDisplayName: "Alex Chen",
+                    accountEmail: "alex.chen@example.invalid",
+                    subscriptionTier: "PRO"
+                )
+                let startS = roughPartialOpt.startSec ?? 0
+                let endS = roughPartialOpt.endExclusiveSec ?? 0
+                roughPartialSheet.applyEvaluatedModelsByRange([
+                    "\(startS):\(endS)": [
+                        ["model": "claude-opus-4-6", "promptTokens": 500_000, "cachedTokens": 1_500_000, "totalTokens": 2_200_000, "estimatedUsd": 4.5, "priced": true],
+                        ["model": "gpt-5-preview", "promptTokens": 200_000, "cachedTokens": 800_000, "totalTokens": 1_000_000, "estimatedUsd": 0.0, "priced": false]
+                    ]
+                ])
+                if let cardView = findViewById(roughPartialSheet.sheet.contentView!, "quota-est-card-claude:5h") {
+                    let cardTexts = allTextValues(cardView)
+                    check(cardTexts.contains(where: { $0.contains("≥ $4.50 ÷ 9%") && $0.contains(L10n.t("usage.quota_est.rough_cue")) }), "QE: partial+rough card footer must include both ≥ prefix and rough_cue (got \(cardTexts))")
+                    check(cardTexts.contains(where: { $0.contains("缓存命中") }), "QE: zh ready card must render 缓存命中 copy (got \(cardTexts))")
+                } else {
+                    check(false, "QE: missing quota-est-card-claude:5h for partial+rough assertion")
+                }
+                roughPartialSheet.sheet.contentView?.layoutSubtreeIfNeeded()
+                check(roughPartialSheet.footnoteLabel.stringValue.contains("「已花费用 ÷ 已用比例」"), "QE: ZH sheet footnote must render bracketed formula phrase (got '\(roughPartialSheet.footnoteLabel.stringValue)')")
+                let zhFootNeededH = ceil(roughPartialSheet.footnoteLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: max(1, roughPartialSheet.footnoteLabel.bounds.width), height: 10000)).height ?? 0)
+                check(
+                    roughPartialSheet.footnoteLabel.bounds.width > 0 && zhFootNeededH <= roughPartialSheet.footnoteLabel.bounds.height + 2.5,
+                    "QE: ZH sheet footnote must not clip (neededH=\(zhFootNeededH) > boundsH=\(roughPartialSheet.footnoteLabel.bounds.height))"
+                )
+                roughPartialSheet.openRulesPopover(highlight: .formula)
+                if let zhPopView = roughPartialSheet.rulesPopover?.contentViewController?.view {
+                    let zhFit = zhPopView.fittingSize
+                    zhPopView.setFrameSize(NSSize(width: max(388, zhFit.width), height: zhFit.height))
+                    zhPopView.layoutSubtreeIfNeeded()
+                    var zhCardHits = 0
+                    var zhPopAmbiguous = 0
+                    func walkZhPop(_ v: NSView) {
+                        if v is DesignCardBox { zhCardHits += 1 }
+                        if !v.isHidden && v.hasAmbiguousLayout { zhPopAmbiguous += 1 }
+                        for child in v.subviews { walkZhPop(child) }
+                    }
+                    walkZhPop(zhPopView)
+                    check(zhCardHits == 0 && zhPopAmbiguous == 0, "QE (ZH): rulesPopover must avoid nested DesignCardBox (\(zhCardHits)) and ambiguous layout (\(zhPopAmbiguous))")
+                    for idx in 0..<4 {
+                        if let pctField = findViewById(zhPopView, "quota-est-rules-pct-\(idx)") as? NSTextField {
+                            let neededW = ceil(pctField.intrinsicContentSize.width)
+                            check(pctField.bounds.width >= neededW - 0.5, "QE (ZH): tier pct '\(pctField.stringValue)' must not clip (boundsW=\(pctField.bounds.width) < neededW=\(neededW))")
+                        } else {
+                            check(false, "QE (ZH): missing quota-est-rules-pct-\(idx)")
+                        }
+                    }
+                } else {
+                    check(false, "QE (ZH): missing rulesPopover content view")
+                }
+            }
+
+            // 4) 用量页 11 项审计修复回归断言
+            // #2: ledgerFailed 必须返回 .ledgerError 而非 .noLedger
+            let ledgerErrEst = QuotaEquivalenceCalculator.evaluate(
+                option: makeCycleOpt(familyKey: "claude", remainingPct: 56),
+                models: [],
+                ledgerFailed: true
+            )
+            check(ledgerErrEst.status == .ledgerError(usedPct: 44), "AuditFix#2: ledger failure must map to .ledgerError(44), got \(ledgerErrEst.status)")
+
+            // #11: 最大余额法必须把 [12.55, 4.2, 2.11, 1.34, 0.12] 凑整为 100% 而非 101%
+            let sampleUsd = [12.55, 4.20, 2.11, 1.34, 0.12]
+            let allocPcts = ModelDonutChartView.allocateRoundedPercentages(values: sampleUsd, total: sampleUsd.reduce(0, +))
+            check(allocPcts.reduce(0, +) == 100, "AuditFix#11: allocated donut percentages must sum to 100 (got \(allocPcts))")
+
+            // #8: UsageCustomPopoverRow 支持键盘焦点与 accessibilityPerformPress()
+            var rowActivated = false
+            let a11yRow = UsageCustomPopoverRow(title: "This Week", meta: "11-30–12-03", enabled: true, selected: false, secondaryPreset: true)
+            a11yRow.onActivate = { rowActivated = true }
+            check(a11yRow.acceptsFirstResponder, "AuditFix#8: enabled UsageCustomPopoverRow must accept first responder")
+            check(a11yRow.accessibilityPerformPress() && rowActivated, "AuditFix#8: accessibilityPerformPress must invoke onActivate")
+
+            // #4 + #5: 从全部账号下钻单池官方周期，副标题标明全模型，切回今日自动还原全部账号
+            if let claudeWeekly = catalogOpts.first(where: { $0.isAvailable && $0.familyKey == "claude" && $0.window == "weekly" }) {
+                qeUsage.selectedAccountId = "all"
+                qeUsage.applyQuotaCycleOption(claudeWeekly)
+                check(qeUsage.selectedAccountId == "qe-acc-1", "AuditFix#5: drilling into cycle from 'all' should scope to target account (got \(qeUsage.selectedAccountId))")
+                check(qeUsage.accountIdBeforeQuotaCycle == "all", "AuditFix#5: should remember prior 'all' account scope")
+                check(qeUsage.trendRangeSubtitleLabel.stringValue.contains(L10n.t("usage.custom.cycle.all_models_note")), "AuditFix#4: cycle subtitle must disclose all-models scope (got \(qeUsage.trendRangeSubtitleLabel.stringValue))")
+                qeUsage.periodSegment.selectedSegment = 0
+                qeUsage.periodChanged(qeUsage.periodSegment)
+                check(qeUsage.selectedAccountId == "all", "AuditFix#5: returning to Today must restore prior 'all' account scope (got \(qeUsage.selectedAccountId))")
+            } else {
+                check(false, "AuditFix#4/#5: missing claude weekly option in catalogOpts")
+            }
+
+            // #1 + #7: 请求明细清除搜索不扩大账号范围，且切常用周期后保留第 5 段「自定义」可切回
+            let logCtrl = UsageLogController(
+                app: qeHost,
+                period: "custom",
+                environmentId: "all",
+                accountId: "qe-acc-1",
+                customStartDate: "2026-11-29",
+                customEndDate: "2026-12-06",
+                customStartSec: Int(qeNow.timeIntervalSince1970) - 7 * 86400,
+                customEndExclusiveSec: Int(qeNow.timeIntervalSince1970),
+                customRangeLabel: "Claude Weekly"
+            )
+            logCtrl.search.stringValue = "zz-no-match"
+            logCtrl.rows = []
+            logCtrl.updateEmptyState(failed: false)
+            check(!logCtrl.clearSearchButton.isHidden && !logCtrl.clearFiltersButton.isHidden, "AuditFix#1: empty search under scoped account must show separate Clear Search and Clear All Filters buttons")
+            logCtrl.clearSearchOnly()
+            check(logCtrl.search.stringValue.isEmpty && logCtrl.selectedAccountId == "qe-acc-1", "AuditFix#1: clearSearchOnly must keep selectedAccountId=qe-acc-1 (got \(logCtrl.selectedAccountId))")
+            check(logCtrl.period.segmentCount == 5 && logCtrl.usingCustomRange, "AuditFix#7: custom log opens with 5 period segments")
+            logCtrl.period.selectedSegment = 1
+            logCtrl.periodChanged()
+            check(logCtrl.period.segmentCount == 5 && !logCtrl.usingCustomRange, "AuditFix#7: switching to 7d must keep 5th Custom segment available")
+            logCtrl.period.selectedSegment = 4
+            logCtrl.periodChanged()
+            check(logCtrl.usingCustomRange && !logCtrl.customRangeBadge.isHidden, "AuditFix#7: clicking 5th Custom segment must restore inherited custom range")
+
+            // #3: 首屏刷新失败横幅可见（不再把读取失败藏在底部 footerBox）
+            qeHost.bridge.fixtureReply = { _ in ["ok": false, "error": "The usage ledger is temporarily unavailable"] }
+            qeUsage.fetch(force: true, interruptInFlight: true)
+            waitUntil(step: 0.01, description: "auditFix3 read failure completes") { !qeUsage.loading }
+            check(
+                !qeUsage.readErrorBannerBox.isHidden
+                    && qeUsage.readErrorBannerLabel.stringValue.contains("temporarily unavailable")
+                    && !qeUsage.statusSummary.stringValue.contains("temporarily unavailable"),
+                "AuditFix#3: read error must show in top readErrorBannerBox rather than bottom statusSummary"
+            )
+
+            // 5) 全应用 UI 审计 9 项修复回归断言
+            // #6/#7/#9: 双语关键文案与语义消歧
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            check(L10n.t("usage.period.all") == "全部时间", "AppAudit#6: zh usage.period.all must be 全部时间")
+            check(!L10n.t("maintenance.simple.scope_runtime_sub").contains("零副作用"), "AppAudit#9: zh runtime cache subtitle must not claim 零副作用")
+            _ = L10n.shared.setLanguage("en", notify: false)
+            check(L10n.t("usage.period.all") == "All Time", "AppAudit#6: en usage.period.all must be All Time")
+            check(L10n.t("usage.section.model_breakdown") == "Model Usage", "AppAudit#7: en model breakdown title must be Model Usage")
+            check(!L10n.t("maintenance.simple.scope_runtime_sub").localizedCaseInsensitiveContains("zero side effects"), "AppAudit#9: en runtime cache subtitle must not claim zero side effects")
+
+            // #2: 过期状态前置且高优抗压缩，不被截成单字
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let staleWin = QuotaPresentation.GroupWindow(
+                id: "argon-weekly",
+                period: "weekly",
+                label: "每周",
+                known: true,
+                remaining: 0.82,
+                stale: true,
+                resetCountdown: "3 天 17 小时后重置",
+                resetTime: ISO8601DateFormatter().string(from: qeNow.addingTimeInterval(323_000)),
+                observedAt: qeNow.timeIntervalSince1970,
+                source: "live",
+                unknownReason: ""
+            )
+            let staleResetText = staleWin.effectiveResetText(at: qeNow)
+            check(staleResetText.hasPrefix(QuotaPresentation.staleResetText), "AppAudit#2: stale resetText must lead with 数据已过期 (got '\(staleResetText)')")
+            let staleBar = QuotaBarView(title: "Gemini Deep Think · 每周", percentage: 82, resetText: staleResetText, stale: true)
+            check(staleBar.resetLabel.contentCompressionResistancePriority(for: .horizontal).rawValue >= 245, "AppAudit#2: stale resetLabel must keep high compression resistance")
+
+            // #8: 账号页「配置…」与关于页 Star 按钮显式设置本地化无障碍名称
+            let a11yAccounts = AccountsPage(app: qeHost)
+            check(a11yAccounts.configButton.accessibilityLabel() == L10n.t("accounts.smart_switch.config_a11y"), "AppAudit#8: AccountsPage configButton must set localized accessibilityLabel")
+            let a11yAbout = AboutPage(app: qeHost)
+            a11yAbout.refreshStarButtonAppearance()
+            check(a11yAbout.githubStarBtn.accessibilityLabel() == L10n.t("about.project.star_a11y"), "AppAudit#8: AboutPage githubStarBtn must set localized accessibilityLabel")
+
+            // #1: 账号遮挡开启时，重命名弹窗输入框绝不暴露明文原名
+            qeHost.configuration.value.privacyMaskAccounts = true
+            AccountIdentity.isPrivacyMaskEnabled = true
+            a11yAccounts.accounts = [[
+                "id": "acc-mask-test",
+                "name": "Morgan Elizabeth Montgomery",
+                "email": "morgan@example.invalid"
+            ]]
+            let renameMenuItem = NSMenuItem(title: "Rename", action: nil, keyEquivalent: "")
+            renameMenuItem.representedObject = "acc-mask-test"
+            a11yAccounts.renameAccount(renameMenuItem)
+            pump(0.05)
+            if let renameSheet = qeWin.activeSheetWindow, let renameRoot = renameSheet.contentView {
+                let textFields = allTextValues(renameRoot)
+                check(!textFields.contains(where: { $0.contains("Morgan Elizabeth Montgomery") }), "AppAudit#1: masked rename sheet must not expose plaintext display name (got \(textFields))")
+                qeWin.endSheet(renameSheet, returnCode: .cancel)
+                waitForSheetDetach(on: qeWin, description: "masked rename sheet detach")
+            } else {
+                check(false, "AppAudit#1: renameAccount failed to present sheet")
+            }
+            qeHost.configuration.value.privacyMaskAccounts = false
+            AccountIdentity.isPrivacyMaskEnabled = false
+
+            // #3: 总览刷新配额失败时，前端 singleAccountRefreshErrors 立即呈现在总览状态行
+            let ovPage = DashboardPage(app: qeHost)
+            qeHost.overview = ovPage
+            ovPage.renderSummary([
+                "accounts": [
+                    "currentAccountId": "qe-acc-1",
+                    "activeName": "Alex Chen",
+                    "activeEmail": "alex.chen@example.invalid",
+                    "activeTier": "PRO",
+                    "isLiveVerified": true
+                ],
+                "usage": ["todayTokens": 100, "requestCount": 1, "availability": "complete"]
+            ], isStaleFallback: false)
+            qeHost.singleAccountRefreshErrors["qe-acc-1"] = "Official language server is offline"
+            ovPage.syncLiveQuotaRefreshStatus()
+            check(!ovPage.accountStatusLabel.isHidden && !ovPage.accountStatusLabel.stringValue.isEmpty, "AppAudit#3: OverviewPage must show inline quota refresh error when singleAccountRefreshErrors is set")
+            qeHost.singleAccountRefreshErrors.removeAll()
+            ovPage.syncLiveQuotaRefreshStatus()
+            check(ovPage.accountStatusLabel.isHidden, "AppAudit#3: OverviewPage status error must clear after singleAccountRefreshErrors clears")
+            qeHost.overview = nil
+
+            // #5: 维护弹层打开明细后，按一次 Escape 仅关明细不关维护窗口
+            let maintSheet = MaintenanceSheetController(app: qeHost)
+            maintSheet.show(in: qeWin)
+            pump(0.04)
+            maintSheet.cachePage.openDetailPopover(.runtime, relativeTo: maintSheet.cachePage.view)
+            check(maintSheet.cachePage.activePopoverKind == .runtime, "AppAudit#5: runtime detail popover should be active")
+            maintSheet.sheet.onCancelOperation?()
+            pump(0.02)
+            check(maintSheet.cachePage.activePopoverKind == nil && maintSheet.sheet.sheetParent === qeWin, "AppAudit#5: first Escape must dismiss detail popover while keeping Maintenance sheet open")
+            maintSheet.sheet.onCancelOperation?()
+            waitForSheetDetach(on: qeWin, description: "maintenance sheet detach on second Escape")
+
+            // v1.3.1 final audit regressions (P1-1, P1-3, P1-8, P2-3)
+            let syncResetIso = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+            let syncContract = QuotaPresentation.contract([
+                "quotaGroups": [
+                    [
+                        "key": "gemini",
+                        "displayName": "Gemini",
+                        "isStandalone": false,
+                        "windows": [[
+                            "id": "5h", "period": "5h", "known": true, "remaining": 0.9, "resetTime": syncResetIso, "stale": false
+                        ]]
+                    ],
+                    [
+                        "key": "claude",
+                        "displayName": "Claude/GPT",
+                        "isStandalone": false,
+                        "windows": [[
+                            "id": "5h", "period": "5h", "known": true, "remaining": 0.5, "resetTime": syncResetIso, "stale": false
+                        ]]
+                    ],
+                    [
+                        "key": "gemini-4-novel",
+                        "displayName": "Gemini 4 Novel",
+                        "isStandalone": true,
+                        "windows": [[
+                            "id": "5h", "period": "5h", "known": true, "remaining": 0.8, "resetTime": syncResetIso, "stale": false
+                        ]]
+                    ],
+                    [
+                        "key": "gemini-4-novel-plus",
+                        "displayName": "Gemini 4 Novel Plus",
+                        "isStandalone": true,
+                        "windows": [[
+                            "id": "5h", "period": "5h", "known": true, "remaining": 0.7, "resetTime": syncResetIso, "stale": false
+                        ]]
+                    ]
+                ],
+                "argonStatus": [
+                    "availability": "available",
+                    "quotaState": "known",
+                    "mode": "unified",
+                    "pooledInFamily": "gemini"
+                ]
+            ])
+            let sepOpts = UsageQuotaCycleCatalog.buildOptions(
+                contract: syncContract,
+                targetAccountId: "acc-sync",
+                now: Date(),
+                separateFamilies: true
+            ).filter { $0.window == "5h" }
+            check(sepOpts.count == 4, "P1-1: separateFamilies must keep synchronized Gemini, Claude, Novel, and Novel Plus as 4 distinct pools (got \(sepOpts.count))")
+            if let gemOpt = sepOpts.first(where: { $0.familyKey == "gemini" }),
+               let claudeOpt = sepOpts.first(where: { $0.familyKey == "claude" }),
+               let novelOpt = sepOpts.first(where: { $0.familyKey == "gemini-4-novel" }),
+               let novelPlusOpt = sepOpts.first(where: { $0.familyKey == "gemini-4-novel-plus" }) {
+                let sampleRows: [[String: Any]] = [
+                    ["model": "gemini-3.8-flash", "totalTokens": 1000, "promptTokens": 40, "cachedTokens": 80, "cacheWriteTokens": 80, "estimatedUsd": 1.0, "priced": true],
+                    ["model": "gemini-4-argon", "totalTokens": 500, "promptTokens": 100, "cachedTokens": 0, "cacheWriteTokens": 0, "estimatedUsd": 0.5, "priced": true],
+                    ["model": "gemini-4-novel-high", "totalTokens": 400, "promptTokens": 100, "cachedTokens": 0, "cacheWriteTokens": 0, "estimatedUsd": 0.4, "priced": true],
+                    ["model": "Gemini 4 Novel Plus", "totalTokens": 600, "promptTokens": 100, "cachedTokens": 0, "cacheWriteTokens": 0, "estimatedUsd": 0.6, "priced": true],
+                    ["model": "gemini-pro-orchestrator", "totalTokens": 9999, "promptTokens": 5000, "cachedTokens": 0, "cacheWriteTokens": 0, "estimatedUsd": 99.0, "priced": true],
+                    ["model": "claude-sonnet-4-6", "totalTokens": 2000, "promptTokens": 1000, "cachedTokens": 0, "cacheWriteTokens": 0, "estimatedUsd": 4.0, "priced": true]
+                ]
+                let gemEst = QuotaEquivalenceCalculator.evaluate(option: gemOpt, models: sampleRows)
+                let claudeEst = QuotaEquivalenceCalculator.evaluate(option: claudeOpt, models: sampleRows)
+                let novelEst = QuotaEquivalenceCalculator.evaluate(option: novelOpt, models: sampleRows)
+                let novelPlusEst = QuotaEquivalenceCalculator.evaluate(option: novelPlusOpt, models: sampleRows)
+                check(gemEst.status == .ready && gemEst.poolTokens == 1500, "P1-1: Gemini pool must include unified Argon, exclude standalone Novel/Novel Plus and Orchestrator (got \(gemEst.poolTokens))")
+                check(claudeEst.status == .ready && claudeEst.poolTokens == 2000 && abs((claudeEst.impliedFullUsd ?? 0) - 8.0) < 0.01, "P1-1: Claude pool must compute $4 / 50% = $8 (got \(String(describing: claudeEst.impliedFullUsd)))")
+                check(novelEst.status == .ready && novelEst.poolTokens == 400, "P1-1: standalone Gemini 4 Novel pool must match thinking variant without double-counting Novel Plus (got \(novelEst.poolTokens))")
+                check(novelPlusEst.status == .ready && novelPlusEst.poolTokens == 600, "P1-1: standalone Gemini 4 Novel Plus pool must match only Novel Plus (got \(novelPlusEst.poolTokens))")
+
+                // P1-3: cacheWriteTokens denominator (80 / (40 + 80 + 80) = 40%) and priced $0 preservation
+                let zeroPricedEst = QuotaEquivalenceCalculator.evaluate(option: gemOpt, models: [
+                    ["model": "gemini-3.8-flash", "totalTokens": 200, "promptTokens": 40, "cachedTokens": 80, "cacheWriteTokens": 80, "estimatedUsd": 0.0, "priced": true]
+                ])
+                check(zeroPricedEst.status == .ready && zeroPricedEst.cacheRatePct == 40, "P1-3: cacheRatePct must include cacheWriteTokens in denominator (got \(String(describing: zeroPricedEst.cacheRatePct)))")
+                check(!zeroPricedEst.isUnpriced && zeroPricedEst.impliedFullUsd == 0.0, "P1-3: priced $0 row must keep impliedFullUsd=0 instead of marking unpriced")
+            } else {
+                check(false, "P1-1: expected gemini, claude, gemini-4-novel, and gemini-4-novel-plus options")
+            }
+
+            // P1-8: proxy redaction must strip full userinfo (including percent-encoded email) and query/path/fragment suffixes
+            check(
+                SystemProxyResolver.redactProxyUrl("http://alice:pw@127.0.0.1:7890/path?token=secret#frag") == "http://[REDACTED]@127.0.0.1:7890",
+                "P1-8: redactProxyUrl must strip full userinfo and path/query/fragment"
+            )
+            check(
+                SystemProxyResolver.redactProxyUrl("http://alice%40example.invalid:pw@127.0.0.1:8080/proxy.pac?token=secret#frag", preservePath: true) == "http://[REDACTED]@127.0.0.1:8080/proxy.pac",
+                "P1-8: PAC redaction must preserve .pac path while stripping percent-encoded email, password, query, and fragment"
+            )
+            check(
+                SystemProxyResolver.redactProxyUrl("http://127.0.0.1:7890/p?token=secret") == "http://127.0.0.1:7890",
+                "P1-8: redactProxyUrl must strip path/query/fragment without credentials"
+            )
+
+            // P2-3: corrupted starPromptShownVersions type must conservatively suppress star prompt
+            let corruptStarData = #"{"schema":2,"starPromptShownVersions":"corrupted"}"#.data(using: .utf8)!
+            if let decodedCorrupt = try? JSONDecoder().decode(AppConfiguration.self, from: corruptStarData) {
+                check(!decodedCorrupt.shouldShowUpdateSheetStar(forVersion: "1.3.2"), "P2-3: corrupted starPromptShownVersions must suppress star prompt")
+            } else {
+                check(false, "P2-3: AppConfiguration should gracefully decode with corrupted starPromptShownVersions")
+            }
+
+            // P1-06/P1-08/P1-09/P2-12/P2-14: v1.3.1 全量审计补强验证
+            // 1) P1-06: QuotaEquivalenceSheetController 在 880x580 父窗口呈现 6 个池时启用可滚动网格并封顶高度，显示错误横幅后仍保持上限且无歧义布局
+            let sixWin = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { sixWin.orderOut(nil) }
+            let sixPools = (0..<6).map { idx in
+                makeCycleOpt(
+                    id: "pool-\(idx)",
+                    familyKey: idx == 0 ? "gemini" : (idx == 1 ? "claude" : "pool-\(idx)"),
+                    remainingPct: 75 - idx * 5
+                )
+            }
+            let sixSheet = QuotaEquivalenceSheetController(
+                app: qeHost,
+                cycleOptions: sixPools,
+                targetAccountId: "qe-acc-1",
+                accountDisplayName: "Alex Chen",
+                accountEmail: "alex.chen@example.invalid",
+                subscriptionTier: "PRO"
+            )
+            sixSheet.show(in: sixWin)
+            waitUntil(step: 0.01, description: "sixSheet ledger queries complete") { sixSheet.loadingOptionIds.isEmpty }
+            pump(0.03)
+            check(findViewById(sixSheet.sheet.contentView!, "quota-est-scroll") === sixSheet.gridScroll, "P1-06: QuotaEquivalenceSheetController must mount scrollable container quota-est-scroll")
+            check(sixSheet.sheet.frame.height <= 552.5, "P1-06: 6-pool QuotaEquivalenceSheetController must cap height <= 552.5pt at 880x580 parent (got \(sixSheet.sheet.frame.height))")
+            sixSheet.setQuotaRefreshError("Network offline while refreshing")
+            pump(0.02)
+            check(!sixSheet.errorBannerBox.isHidden && sixSheet.errorBannerLabel.stringValue.contains("Network offline while refreshing"), "P1-06: error banner must render after setQuotaRefreshError")
+            check(sixSheet.sheet.frame.height <= 552.5, "P1-06: QuotaEquivalenceSheetController height must stay <= 552.5pt even with error banner (got \(sixSheet.sheet.frame.height))")
+            var sixAmbiguous: [String] = []
+            func walkSix(_ v: NSView) {
+                if v.isHidden { return }
+                if v.hasAmbiguousLayout { sixAmbiguous.append(String(describing: type(of: v))) }
+                for c in v.subviews { walkSix(c) }
+            }
+            walkSix(sixSheet.sheet.contentView!)
+            check(sixAmbiguous.isEmpty, "P1-06: 6-pool scrollable sheet must have zero ambiguous layout (got \(sixAmbiguous))")
+            sixSheet.closeSheet(); waitForSheetDetach(on: sixWin, description: "sixSheet detach")
+
+            // 2) P1-08: 多账号模式下目标账号为空时拒绝查询全部账本并标注为不可用
+            let multiAccDir = state.appendingPathComponent("multi-acc-qe-guard")
+            try? FileManager.default.removeItem(at: multiAccDir)
+            try FileManager.default.createDirectory(at: multiAccDir, withIntermediateDirectories: true)
+            let multiHost = Assistant(state: multiAccDir)
+            multiHost.configuration = try ConfigurationStore(state: multiAccDir)
+            multiHost.bridge = BackendBridge(resources: state, state: multiAccDir)
+            multiHost.reachable = true
+            multiHost.cachedAccounts = [
+                ["id": "acc-m1", "email": "m1@example.invalid"],
+                ["id": "acc-m2", "email": "m2@example.invalid"]
+            ]
+            var multiCmds: [String] = []
+            multiHost.bridge.fixtureReply = { payload in
+                multiCmds.append(payload["command"] as? String ?? "")
+                return ["ok": true]
+            }
+            let multiNoTargetOpts = [
+                UsageQuotaCycleOption(
+                    id: "gemini:5h",
+                    window: "5h",
+                    familyKey: "gemini",
+                    familyTitle: "Gemini",
+                    menuTitle: "Gemini · 5h",
+                    buttonShortTitle: "Gemini 5h",
+                    trendTitle: "Gemini 5h Cycle",
+                    subtitle: "",
+                    metaText: "4h",
+                    rangeSummaryText: "Now",
+                    countdownText: "4h",
+                    startSec: Int(qeNow.timeIntervalSince1970) - 3600,
+                    endExclusiveSec: Int(qeNow.timeIntervalSince1970) + 14400,
+                    resetTimeIso: nil,
+                    isAvailable: true,
+                    targetAccountId: nil,
+                    remainingPct: 70,
+                    isStale: false,
+                    isExpired: false,
+                    isIdle: false,
+                    includedSubfamilies: [],
+                    excludedSubfamilies: []
+                )
+            ]
+            let multiSheet = QuotaEquivalenceSheetController(
+                app: multiHost,
+                cycleOptions: multiNoTargetOpts,
+                targetAccountId: nil,
+                accountDisplayName: "",
+                accountEmail: "",
+                subscriptionTier: nil
+            )
+            multiSheet.show(in: sixWin)
+            pump(0.03)
+            check(!multiCmds.contains("usage_summary"), "P1-08: multi-account empty target must never query usage_summary across all accounts")
+            check(multiSheet.estimatesById["gemini:5h"]?.status == QuotaEquivalenceCalculator.Status.unavailable, "P1-08: multi-account empty target pool must evaluate to .unavailable")
+            multiSheet.closeSheet(); waitForSheetDetach(on: sixWin, description: "multiSheet detach")
+
+            // 3) P1-08: 从局部环境进入官方配额周期会自动切至 all，切回普通周期后准确恢复原环境
+            let scopeWin = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { scopeWin.orderOut(nil) }
+            qeHost.window = scopeWin
+            let scopeUsage = UsagePage(app: qeHost)
+            qeHost.usagePage = scopeUsage
+            scopeWin.contentView = scopeUsage.view
+            waitUntil(step: 0.01, description: "scopeUsage initial load") { !scopeUsage.loading }
+            scopeUsage.applyExternalFilter(period: 0, environmentId: "local")
+            waitUntil(step: 0.01, description: "scopeUsage local filter load") { !scopeUsage.loading }
+            check(scopeUsage.selectedEnvironmentId == "local", "P1-08: precondition selectedEnvironmentId must be local")
+            if let cycOpt = scopeUsage.resolveQuotaCycleCatalog(now: qeNow).first(where: { $0.isAvailable }) {
+                scopeUsage.applyQuotaCycleOption(cycOpt)
+                waitUntil(step: 0.01, description: "scopeUsage cycle load") { !scopeUsage.loading }
+                check(scopeUsage.selectedEnvironmentId == "all" && scopeUsage.environmentIdBeforeQuotaCycle == "local", "P1-08: entering quota cycle must temporarily switch env to all and remember local")
+                scopeUsage.periodSegment.selectedSegment = 0
+                scopeUsage.periodChanged(scopeUsage.periodSegment)
+                waitUntil(step: 0.01, description: "scopeUsage restored load") { !scopeUsage.loading }
+                check(scopeUsage.selectedEnvironmentId == "local" && scopeUsage.environmentIdBeforeQuotaCycle == nil, "P1-08: exiting quota cycle back to regular period must restore environmentId to local")
+            } else {
+                check(false, "P1-08: expected available cycle option for scopeUsage")
+            }
+            scopeWin.contentView = nil
+            qeHost.usagePage = nil
+            qeHost.window = nil
+
+            // 4) P1-09: 安装更新期间 dismissAllSheetsAndPopovers() 保留 .installing 弹层，仅 quitForUpdate() 强制收尾
+            let updWin = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { updWin.orderOut(nil) }
+            let updHost = Assistant(state: state.appendingPathComponent("p109-upd-host"))
+            updHost.configuration = try ConfigurationStore(state: updHost.state)
+            updHost.bridge = BackendBridge(resources: state, state: updHost.state)
+            updHost.window = updWin
+            let updRel = AppReleaseInfo(
+                version: "1.3.2",
+                tagName: "v1.3.2",
+                title: "GravityBox v1.3.2",
+                changelog: "- fix",
+                publishedDate: "2026-12-04",
+                htmlURL: URL(string: "https://github.com/Enzoo404/gravitybox/releases/tag/v1.3.2")!,
+                dmgURL: nil,
+                sha256URL: nil
+            )
+            updHost.updateManager.simulateInstalling(updRel)
+            updHost.presentUpdateSheet()
+            pump(0.03)
+            let updSheetCtrl = updHost.updateSheetController
+            check(updSheetCtrl != nil && updWin.activeSheetWindow === updSheetCtrl?.sheet, "P1-09: installing UpdateSheetController must attach")
+            updHost.dismissAllSheetsAndPopovers()
+            pump(0.02)
+            check(updWin.activeSheetWindow === updSheetCtrl?.sheet, "P1-09: generic dismissAllSheetsAndPopovers() must NOT close sheet while .installing")
+            updHost.quitForUpdate()
+            waitForSheetDetach(on: updWin, description: "quitForUpdate detaches installing update sheet")
+            check(updWin.activeSheetWindow == nil, "P1-09: quitForUpdate() must force-dismiss .installing sheet")
+            updHost.window = nil
+
+            // 5) P2-12: 复合短横线通用档位后缀拒绝误判（如 gemini-4-pro-high 不得匹配所有 gemini 模型）
+            check(!QuotaEquivalenceCalculator.modelMatchesPool(familyKey: "gemini-4-pro-high", model: "Gemini 3 Flash", modelId: "gemini-3-flash"), "P2-12: generic tier compound pool key must not broadly match unrelated Gemini models")
+
+            // 6) P2-14: CSV 数字导出必须强制使用 POSIX 小数点
+            let csvOut = UsageCsvExporter.buildUsageSummaryCsv(
+                report: [
+                    "summary": [
+                        "totalTokens": 1234,
+                        "promptTokens": 1000,
+                        "cachedTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "candidatesTokens": 234,
+                        "requestCount": 1,
+                        "estimatedUsd": 12.34,
+                        "avgOutputTps": 45.6
+                    ],
+                    "byModel": [[
+                        "model": "Gemini 3.1 Pro",
+                        "modelId": "gemini-3.1-pro",
+                        "totalTokens": 1234,
+                        "promptTokens": 1000,
+                        "cachedTokens": 0,
+                        "cacheWriteTokens": 0,
+                        "candidatesTokens": 234,
+                        "requestCount": 1,
+                        "estimatedUsd": 12.34,
+                        "priced": true,
+                        "avgOutputTps": 45.6
+                    ]]
+                ],
+                period: "today",
+                startDate: "",
+                endDate: "",
+                environmentId: "all",
+                accountId: "all",
+                effortSplit: false,
+                maskPrivacy: false
+            )
+            check(csvOut.contains("12.34") && csvOut.contains("45.6"), "P2-14: UsageCsvExporter must serialize decimals with POSIX dot separator: \(csvOut)")
+        }
+
+        // 7) 三项 UI 细节优化回归：请求明细微胶囊统一、日历底栏文案与 9pt 内轴对齐、原位日/月/年三级下钻与 Esc 分层回退
+        do {
+            let uiFixState = state.appendingPathComponent("ui-polish-host")
+            let uiFixHost = Assistant(state: uiFixState)
+            uiFixHost.configuration = try ConfigurationStore(state: uiFixHost.state)
+            uiFixHost.bridge = BackendBridge(resources: uiFixHost.state, state: uiFixHost.state)
+            uiFixHost.cachedAccounts = [
+                ["id": "uifix-1", "name": "Primary", "email": "primary@example.invalid", "subscription_tier": "PRO"]
+            ]
+
+            for locale in ["zh-Hans", "en"] {
+                _ = L10n.shared.setLanguage(locale, notify: false)
+                let uiWin = makeHeadlessHostWindow(width: 880, height: 580)
+                defer { uiWin.orderOut(nil) }
+                uiFixHost.window = uiWin
+                let uiUsage = UsagePage(app: uiFixHost)
+                uiWin.contentView = uiUsage.view
+                uiWin.contentView?.layoutSubtreeIfNeeded()
+
+                check(uiUsage.requestDetailsButton is UsageCardActionPillButton && uiUsage.quotaEstimateButton is UsageCardActionPillButton, "UI-Polish#1 (\(locale)): requestDetailsButton and quotaEstimateButton must share UsageCardActionPillButton")
+                check(abs(uiUsage.requestDetailsButton.bounds.height - 20.0) <= 0.5 && abs(uiUsage.quotaEstimateButton.bounds.height - 20.0) <= 0.5, "UI-Polish#1 (\(locale)): both action pills must keep 20pt height (req=\(uiUsage.requestDetailsButton.bounds.height), est=\(uiUsage.quotaEstimateButton.bounds.height))")
+                let expectedReqTitle = locale == "en" ? "Request Log" : "请求明细"
+                check(uiUsage.requestDetailsButton.title == expectedReqTitle && !uiUsage.requestDetailsButton.title.contains("…"), "UI-Polish#1 (\(locale)): requestDetailsButton title must match '\(expectedReqTitle)' without ellipsis (got '\(uiUsage.requestDetailsButton.title)')")
+
+                uiUsage.applyCustomDateRange(startDate: "2026-12-08", endDate: "2026-12-01")
+                pump()
+                check(!uiUsage.requestDetailsButton.isEnabled, "UI-Polish#1 (\(locale)): invalid range must disable UsageCardActionPillButton")
+                uiUsage.applyCustomDateRange(startDate: "2026-12-01", endDate: "2026-12-04")
+                pump()
+                check(uiUsage.requestDetailsButton.isEnabled, "UI-Polish#1 (\(locale)): valid range must re-enable UsageCardActionPillButton")
+                uiWin.contentView = nil
+                uiFixHost.window = nil
+            }
+
+            // Issue 2 & 3 on UsageCustomRangePopoverController (zh-Hans)
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let popVC = UsageCustomRangePopoverController(
+                startDate: "2026-11-30",
+                endDate: "2026-12-04",
+                cycleOptions: [],
+                activeCycleId: nil,
+                activeCalendarPreset: .thisWeek
+            )
+            var customDismissCount = 0
+            popVC.onDismiss = { customDismissCount += 1 }
+            let popWin = makeHeadlessHostWindow(width: 550, height: 420)
+            defer { popWin.orderOut(nil) }
+            popWin.contentViewController = popVC
+            popVC.view.layoutSubtreeIfNeeded()
+            let fitPop = popVC.view.fittingSize
+            popWin.setContentSize(NSSize(width: max(550, ceil(fitPop.width)), height: ceil(fitPop.height)))
+            popVC.view.layoutSubtreeIfNeeded()
+
+            check(popVC.hintLabel.stringValue == "点击日历选择起止日期" && !popVC.hintLabel.stringValue.contains("月历"), "UI-Polish#2: calendar hint copy must say 日历 instead of 月历 (got '\(popVC.hintLabel.stringValue)')")
+            let hintRect = popVC.hintLabel.convert(popVC.hintLabel.bounds, to: popVC.view)
+            let cycleInnerRect = popVC.cycleInfoTitleLabel.convert(popVC.cycleInfoTitleLabel.bounds, to: popVC.view)
+            let calBoxRect = popVC.calBox.convert(popVC.calBox.bounds, to: popVC.view)
+            let hintAlignX = hintRect.minX + popVC.hintLabel.alignmentRectInsets.left
+            let cycleAlignX = cycleInnerRect.minX + popVC.cycleInfoTitleLabel.alignmentRectInsets.left
+            check(abs(hintAlignX - cycleAlignX) <= 1.0 && abs(hintAlignX - (calBoxRect.minX + 9.0)) <= 1.0, "UI-Polish#2: footer hint aligned minX (\(hintAlignX)) must align with card inner axis (\(cycleAlignX)) at calBox+9 (\(calBoxRect.minX + 9.0))")
+            check(popVC.view.bounds.height <= 425.0, "UI-Polish#2: unfolded popover height must eliminate redundant bottom gap (got \(popVC.view.bounds.height))")
+
+            let daysHeight = popVC.view.bounds.height
+            check(popVC.pickerMode == .days && !popVC.gridView.isHiddenOrHasHiddenAncestor && popVC.monthYearGridView.isHidden, "UI-Polish#3: initial mode must be .days")
+            popVC.togglePickerMode()
+            popVC.view.layoutSubtreeIfNeeded()
+            check(popVC.pickerMode == .months && popVC.gridView.isHiddenOrHasHiddenAncestor && !popVC.monthYearGridView.isHidden, "UI-Polish#3: first title click must enter .months grid")
+            check(popVC.monthYearGridView.visibleCellTitles.count == 12 && popVC.monthTitleButton.title.contains("2026"), "UI-Polish#3: months grid must display 12 months of 2026 (got '\(popVC.monthTitleButton.title)')")
+            check(abs(popVC.view.bounds.height - daysHeight) <= 1.0, "UI-Polish#3: switching to .months must keep zero height jump")
+
+            popVC.togglePickerMode()
+            popVC.view.layoutSubtreeIfNeeded()
+            check(popVC.pickerMode == .years && popVC.monthYearGridView.visibleYears == Array(2016...2027), "UI-Polish#3: second title click must enter 12-year .years grid (got \(popVC.monthYearGridView.visibleYears))")
+            check(abs(popVC.view.bounds.height - daysHeight) <= 1.0, "UI-Polish#3: switching to .years must keep zero height jump")
+
+            popVC.prevMonth()
+            check(popVC.monthYearGridView.visibleYears == Array(2004...2015) && popVC.monthTitleButton.title == "2004 – 2015", "UI-Polish#3: prev button in .years must page backward 12 years")
+
+            popVC.cancelOperation(nil)
+            check(popVC.pickerMode == .months && customDismissCount == 0, "UI-Polish#3: first Esc from .years must return to .months without closing popover")
+            popVC.cancelOperation(nil)
+            check(popVC.pickerMode == .days && customDismissCount == 0, "UI-Polish#3: second Esc from .months must return to .days without closing popover")
+            popVC.cancelOperation(nil)
+            check(customDismissCount == 1, "UI-Polish#3: Esc from .days must dismiss popover")
+
+            popVC.setPickerMode(.years)
+            popVC.selectYear(2024)
+            check(popVC.pickerMode == .months && popVC.monthTitleButton.title.contains("2024"), "UI-Polish#3: picking 2024 in .years must transition to .months of 2024")
+            popVC.selectMonth(year: 2024, month: 5)
+            check(popVC.pickerMode == .days && Calendar(identifier: .gregorian).dateComponents([.year, .month], from: popVC.displayedMonthStart) == DateComponents(year: 2024, month: 5), "UI-Polish#3: picking May 2024 must return to .days at 2024-05")
+
+            // Render visual snapshots for days / months / years on opaque aqua backdrop
+            let snapVC = UsageCustomRangePopoverController(
+                startDate: "2026-11-30",
+                endDate: "2026-12-04",
+                cycleOptions: [],
+                activeCycleId: nil,
+                activeCalendarPreset: .thisWeek
+            )
+            let snapBox = NSBox()
+            snapBox.boxType = .custom
+            snapBox.borderWidth = 0
+            snapBox.contentViewMargins = .zero
+            snapBox.fillColor = NSColor(srgbRed: 0.945, green: 0.96, blue: 0.985, alpha: 1.0)
+            snapBox.translatesAutoresizingMaskIntoConstraints = false
+            snapBox.addSubview(snapVC.view)
+            pin(snapVC.view, to: snapBox)
+            let snapWin = makeHeadlessHostWindow(width: 550, height: 420)
+            snapWin.appearance = NSAppearance(named: .aqua)
+            snapWin.contentView = snapBox
+            snapBox.layoutSubtreeIfNeeded()
+            let snapFit = snapBox.fittingSize
+            snapWin.setContentSize(NSSize(width: max(550, ceil(snapFit.width)), height: ceil(snapFit.height)))
+            for (mode, fileName) in [
+                (DesignCalendarPickerMode.days, "ui-polish-popover-days.png"),
+                (DesignCalendarPickerMode.months, "ui-polish-popover-months.png"),
+                (DesignCalendarPickerMode.years, "ui-polish-popover-years.png")
+            ] {
+                snapVC.setPickerMode(mode)
+                snapBox.layoutSubtreeIfNeeded()
+                try capture(snapBox, output.appendingPathComponent(fileName))
+            }
+            snapWin.orderOut(nil)
+
+            // English zero-Chinese leak across days/months/years
+            _ = L10n.shared.setLanguage("en", notify: false)
+            let enPopVC = UsageCustomRangePopoverController(
+                startDate: "2026-11-30",
+                endDate: "2026-12-04",
+                cycleOptions: [],
+                activeCycleId: nil,
+                activeCalendarPreset: .thisWeek
+            )
+            let enPopWin = makeHeadlessHostWindow(width: 550, height: 420)
+            defer { enPopWin.orderOut(nil) }
+            enPopWin.contentViewController = enPopVC
+            for mode in [DesignCalendarPickerMode.days, .months, .years] {
+                enPopVC.setPickerMode(mode)
+                enPopVC.view.layoutSubtreeIfNeeded()
+                let leaks = allTextValues(enPopVC.view).filter { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) != nil }
+                check(leaks.isEmpty, "UI-Polish#3 EN: mode \(mode) must contain zero Chinese text (found \(leaks))")
+                check(enPopVC.monthYearGridView.visibleCellTitles.allSatisfy { $0.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) == nil }, "UI-Polish#3 EN: month/year grid cells must contain zero Chinese text")
+            }
+
+            // Issue 3 on standalone DesignCalendarPopoverViewController
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            var greg = Calendar(identifier: .gregorian)
+            greg.timeZone = .current
+            let minD = greg.date(from: DateComponents(year: 2024, month: 6, day: 1, hour: 12))!
+            let maxD = greg.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 12))!
+            let selD = greg.date(from: DateComponents(year: 2026, month: 3, day: 15, hour: 12))!
+            let standaloneVC = DesignCalendarPopoverViewController(
+                calendar: greg,
+                selectedDate: selD,
+                minDate: minD,
+                maxDate: maxD,
+                rangeStartDate: nil,
+                rangeEndDate: nil,
+                pickerRole: .single,
+                isInvalid: false
+            )
+            var standaloneDismissCount = 0
+            standaloneVC.onDismissRequested = { standaloneDismissCount += 1 }
+            let standaloneWin = makeHeadlessHostWindow(width: 248, height: 260)
+            defer { standaloneWin.orderOut(nil) }
+            standaloneWin.contentViewController = standaloneVC
+            standaloneVC.view.layoutSubtreeIfNeeded()
+            let saFit = standaloneVC.view.fittingSize
+            standaloneWin.setContentSize(saFit)
+            standaloneVC.view.layoutSubtreeIfNeeded()
+            let saDaysH = standaloneVC.view.bounds.height
+
+            standaloneVC.titleButtonPressed()
+            standaloneVC.view.layoutSubtreeIfNeeded()
+            check(standaloneVC.pickerMode == .months && abs(standaloneVC.view.bounds.height - saDaysH) <= 1.0, "UI-Polish#3 standalone: .months keeps zero height jump")
+            standaloneVC.titleButtonPressed()
+            standaloneVC.view.layoutSubtreeIfNeeded()
+            check(standaloneVC.pickerMode == .years && abs(standaloneVC.view.bounds.height - saDaysH) <= 1.0, "UI-Polish#3 standalone: .years keeps zero height jump")
+            standaloneVC.cancelOperation(nil)
+            check(standaloneVC.pickerMode == .months && standaloneDismissCount == 0, "UI-Polish#3 standalone: Esc from .years returns to .months")
+            standaloneVC.cancelOperation(nil)
+            check(standaloneVC.pickerMode == .days && standaloneDismissCount == 0, "UI-Polish#3 standalone: Esc from .months returns to .days")
+            standaloneVC.cancelOperation(nil)
+            check(standaloneDismissCount == 1, "UI-Polish#3 standalone: Esc from .days dismisses")
+            standaloneVC.setPickerMode(.years)
+            standaloneVC.selectYear(2024)
+            standaloneVC.selectMonth(year: 2024, month: 7)
+            check(standaloneVC.pickerMode == .days && greg.dateComponents([.year, .month], from: standaloneVC.displayedMonthStart) == DateComponents(year: 2024, month: 7), "UI-Polish#3 standalone: selecting 2024-07 jumps to 2024-07 days grid")
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+        }
+
+        // Wave 1 审计修复回归：Mac-P1-1 / Mac-P2-1..5 / D3-1 / D3-2
+        do {
+            let savedLocale = L10n.shared.currentLocale
+            defer { _ = L10n.shared.setLanguage(savedLocale, notify: false) }
+            _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+            let fm = FileManager.default
+
+            func makeSyntheticBundle(_ url: URL, version: String, payload: String) throws {
+                try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+                try fm.createDirectory(at: url.appendingPathComponent("Contents/_CodeSignature"), withIntermediateDirectories: true)
+                try Data(payload.utf8).write(to: UpdateInstaller.executable(url))
+                try Data("synthetic sealed".utf8).write(to: url.appendingPathComponent("Contents/_CodeSignature/CodeResources"))
+                let info: [String: Any] = ["CFBundleIdentifier": "local.gravitybox.app", "CFBundleShortVersionString": version]
+                let plistData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                try plistData.write(to: url.appendingPathComponent("Contents/Info.plist"))
+            }
+
+            // 1) Mac-P1-1 + Mac-P2-3: prepared 孤立备份清理、未跳过事务检查、以及 downloadRelease 异步哈希校验缓存 DMG
+            let updAuditDir = state.appendingPathComponent("mac-audit-update-reg", isDirectory: true)
+            try? fm.removeItem(at: updAuditDir)
+            try fm.createDirectory(at: updAuditDir, withIntermediateDirectories: true)
+            let updAppsDir = updAuditDir.appendingPathComponent("Apps", isDirectory: true)
+            try fm.createDirectory(at: updAppsDir, withIntermediateDirectories: true)
+            let oldTargetApp = updAppsDir.appendingPathComponent("GravityBox.app")
+            let stagedNewApp = updAuditDir.appendingPathComponent("staged-new.app")
+            try makeSyntheticBundle(oldTargetApp, version: "1.0.0", payload: "old-binary")
+            try makeSyntheticBundle(stagedNewApp, version: "2.1.0", payload: "new-binary")
+
+            let prepStateDir = updAuditDir.appendingPathComponent("state", isDirectory: true)
+            try fm.createDirectory(at: prepStateDir, withIntermediateDirectories: true)
+            let prepTxWork = prepStateDir.appendingPathComponent("updates/transactions/install-prepared-orphan", isDirectory: true)
+            try fm.createDirectory(at: prepTxWork, withIntermediateDirectories: true)
+
+            let cachedV21DMG = prepStateDir.appendingPathComponent("updates/v2.1.0/GravityBox-2.1.0-\(AppUpdateManager.releaseArchSuffix).dmg")
+            try fm.createDirectory(at: cachedV21DMG.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("synthetic valid dmg payload".utf8).write(to: cachedV21DMG)
+            let cachedV21Hash = try UpdatePackageIntegrity.fileHash(cachedV21DMG)
+            try Data("\(cachedV21Hash)  \(cachedV21DMG.lastPathComponent)\n".utf8).write(to: cachedV21DMG.appendingPathExtension("sha256"))
+
+            let prepReceiptURL = try UpdateInstaller.prepare(
+                stagedApp: stagedNewApp,
+                target: oldTargetApp,
+                work: prepTxWork,
+                version: "2.1.0",
+                dmg: cachedV21DMG,
+                validate: { _, _, _ in }
+            )
+            let prepReceipt = try JSONDecoder().decode(UpdateInstallReceipt.self, from: Data(contentsOf: prepReceiptURL))
+            check(prepReceipt.phase == "prepared" && fm.fileExists(atPath: prepReceipt.backupPath), "Mac-P1-1: prepare must create prepared receipt and backup bundle")
+            check(AppUpdateManager.hasPendingOrUnresolvedUpdateTransactions(stateDir: prepStateDir), "Mac-P1-1: prepared transaction must prevent launch cleanup fast-path skip")
+
+            let prepHost = Assistant(state: prepStateDir)
+            prepHost.configuration = try ConfigurationStore(state: prepStateDir)
+            prepHost.configuration.value.lastCleanedVersion = "1.0.0"
+            prepHost.bridge = BackendBridge(resources: state, state: prepStateDir)
+
+            let mismatchedClean = prepHost.updateManager.cleanupObsoleteUpdateArtifacts(
+                successfulLaunchConfirmed: true,
+                currentVersionOverride: "1.0.0",
+                detachMountedVolumes: false,
+                currentAppBundleOverride: stagedNewApp
+            )
+            check(mismatchedClean >= 0 && fm.fileExists(atPath: prepReceipt.backupPath) && fm.fileExists(atPath: prepTxWork.path), "Mac-P1-1: prepared cleanup must preserve backup & txDir when running bundle hash mismatches oldAppHash")
+
+            let cleanedPrepared = prepHost.updateManager.cleanupObsoleteUpdateArtifacts(
+                successfulLaunchConfirmed: true,
+                currentVersionOverride: "1.0.0",
+                detachMountedVolumes: false,
+                currentAppBundleOverride: oldTargetApp
+            )
+            check(cleanedPrepared >= 2 && !fm.fileExists(atPath: prepReceipt.backupPath) && !fm.fileExists(atPath: prepTxWork.path), "Mac-P1-1: prepared cleanup must remove unexchanged .GravityBox-backup and txDir when matching oldAppHash")
+            check(!AppUpdateManager.hasPendingOrUnresolvedUpdateTransactions(stateDir: prepStateDir), "Mac-P1-1: resolved transactions must allow launch cleanup fast-path")
+
+            let cachedRel = AppReleaseInfo(
+                version: "2.1.0",
+                tagName: "v2.1.0",
+                title: "GravityBox v2.1.0",
+                changelog: "- Cached async verify",
+                publishedDate: "2026-12-04",
+                htmlURL: URL(string: "https://github.com/Enzoo404/gravitybox/releases/tag/v2.1.0")!,
+                dmgURL: nil,
+                sha256URL: nil
+            )
+            prepHost.updateManager.downloadRelease(cachedRel)
+            waitUntil(step: 0.01, description: "Mac-P2-3 downloadRelease async cached verification") {
+                if case .readyToInstall = prepHost.updateManager.state { return true }
+                return false
+            }
+            check(prepHost.updateManager.downloadedDMGURL?.standardizedFileURL == cachedV21DMG.standardizedFileURL, "Mac-P2-3: downloadRelease must verify cached DMG off main thread and transition to .readyToInstall")
+
+            // 2) Mac-P2-2 & Mac-P2-4: UpdateSheetController 圆点动态颜色渲染 + 多行报错高度自适应防挤压
+            let sheetWin = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { sheetWin.orderOut(nil) }
+            let sheetHost = Assistant(state: state.appendingPathComponent("mac-audit-sheet-host"))
+            sheetHost.configuration = try ConfigurationStore(state: sheetHost.state)
+            sheetHost.bridge = BackendBridge(resources: state, state: sheetHost.state)
+            sheetHost.window = sheetWin
+            let sheetRel = AppReleaseInfo(
+                version: "2.2.0",
+                tagName: "v2.2.0",
+                title: "GravityBox v2.2.0",
+                changelog: "- First bullet line\n- Second bullet line",
+                publishedDate: "2026-12-04",
+                htmlURL: URL(string: "https://github.com/Enzoo404/gravitybox/releases/tag/v2.2.0")!,
+                dmgURL: URL(string: "https://example.invalid/GravityBox-2.2.0-\(AppUpdateManager.releaseArchSuffix).dmg"),
+                sha256URL: URL(string: "https://example.invalid/GravityBox-2.2.0-\(AppUpdateManager.releaseArchSuffix).dmg.sha256")
+            )
+            sheetHost.updateManager.simulateRelease(sheetRel)
+            sheetHost.presentUpdateSheet()
+            pump(0.04)
+            if let updSheet = sheetHost.updateSheetController, let root = updSheet.sheet.contentView {
+                root.layoutSubtreeIfNeeded()
+                func collectAllViews(_ v: NSView) -> [NSView] {
+                    [v] + v.subviews.flatMap { collectAllViews($0) }
+                }
+                let allSheetViews = collectAllViews(root)
+                let bulletDots = allSheetViews.filter { abs($0.bounds.width - 5.5) <= 0.2 && abs($0.bounds.height - 5.5) <= 0.2 }
+                check(bulletDots.count == 2, "Mac-P2-2: expected 2 changelog bullet dots (got \(bulletDots.count))")
+                check(bulletDots.allSatisfy { type(of: $0) != NSView.self && $0.layer?.backgroundColor == nil }, "Mac-P2-2: bullet dots must render dynamically without static .cgColor layer capture")
+                updSheet.sheet.appearance = NSAppearance(named: .darkAqua)
+                root.needsDisplay = true
+                pump(0.01)
+                updSheet.sheet.appearance = NSAppearance(named: .aqua)
+
+                let longErrMsg = "安装校验失败：这是一个跨越多行显示的长错误信息，用来确认失败提示在两到三行以上展开后依然完整可见，并且不会向上挤压更新日志滚动卡片区域的可视高度，确保用户能完整阅读错误原因并重试安装。"
+                sheetHost.updateManager.simulateFailed(longErrMsg)
+                updSheet.refreshState(animatedResize: false)
+                root.layoutSubtreeIfNeeded()
+                let sheetContentH = updSheet.sheet.contentRect(forFrameRect: updSheet.sheet.frame).height
+                let notesScrollH = findFirst(root, as: NSScrollView.self)?.bounds.height ?? 0
+                check(!updSheet.notesErrorLabel.isHidden && sheetContentH > UpdateSheetController.notesSheetHeight + 24.0, "Mac-P2-4: multi-line failure banner must expand sheet height beyond fixed +20pt (got \(sheetContentH))")
+                check(notesScrollH >= 135.0, "Mac-P2-4: expanding error height must preserve notes scroll area >= 135pt (got \(notesScrollH))")
+                updSheet.closeSheet()
+                waitForSheetDetach(on: sheetWin, description: "mac-audit-sheet detach")
+            } else {
+                check(false, "Mac-P2-2/4: failed to present UpdateSheetController")
+            }
+            sheetHost.window = nil
+
+            // 3) D3-1 + D3-2 + Mac-P2-1 + Mac-P2-5
+            let d3Iso = ISO8601DateFormatter()
+            let d3Future5h = d3Iso.string(from: Date().addingTimeInterval(4 * 3600 + 20 * 60))
+            let d3FutureWeekly = d3Iso.string(from: Date().addingTimeInterval(3 * 86_400 + 4 * 3600))
+            let d3QuotaGroups: [[String: Any]] = [
+                [
+                    "key": "gemini",
+                    "displayName": "Gemini",
+                    "brands": ["gemini"],
+                    "isStandalone": false,
+                    "availability": "available",
+                    "quotaState": "known",
+                    "windows": [
+                        ["id": "5h", "period": "5h", "label": "5 小时", "known": true, "remaining": 0.42, "stale": false, "resetTime": d3Future5h],
+                        ["id": "weekly", "period": "weekly", "label": "每周", "known": true, "remaining": 0.78, "stale": false, "resetTime": d3FutureWeekly]
+                    ]
+                ]
+            ]
+
+            // D3-1: unsaved SSH account drills into quota cycle -> selectedEnvironmentId becomes "all", cycle stays valid
+            let d31Dir = state.appendingPathComponent("mac-audit-d31", isDirectory: true)
+            try? fm.removeItem(at: d31Dir)
+            try fm.createDirectory(at: d31Dir, withIntermediateDirectories: true)
+            let d31Host = Assistant(state: d31Dir)
+            d31Host.configuration = try ConfigurationStore(state: d31Dir)
+            d31Host.bridge = BackendBridge(resources: state, state: d31Dir)
+            d31Host.reachable = true
+            d31Host.cachedAccounts = []
+            d31Host.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_summary" {
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "today",
+                        "snapshotId": "d31-snap",
+                        "selectedEnvironmentId": payload["environmentId"] as? String ?? "all",
+                        "selectedAccountId": payload["accountId"] as? String ?? "all",
+                        "summary": ["availability": "complete", "totalTokens": 1000, "requestCount": 2, "estimatedUsd": 0.5],
+                        "byModel": []
+                    ]
+                }
+                if cmd == "usage_events" {
+                    return [
+                        "ok": true,
+                        "snapshotId": "d31-log-snap",
+                        "total": 0,
+                        "rows": [],
+                        "scope": "Test"
+                    ]
+                }
+                return ["ok": true]
+            }
+            d31Host.syncEnvironmentsFromPayload([
+                "environments": [
+                    ["environmentId": "local", "kind": "local", "hostLabel": "本机", "lifecycleState": "online", "focused": true],
+                    ["environmentId": "ssh:unsaved-node", "kind": "ssh", "hostLabel": "unsaved-node", "lifecycleState": "online", "windowCount": 1, "accountEmail": "ssh-unsaved@example.invalid", "accountName": "SSH Unsaved", "subscription_tier": "PRO", "quota": ["quotaGroups": d3QuotaGroups]]
+                ],
+                "environmentsRevision": 21,
+                "focusedEnvironmentId": "local"
+            ], notifyUI: false)
+            let d31Win = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { d31Win.orderOut(nil) }
+            d31Host.window = d31Win
+            let d31Usage = UsagePage(app: d31Host)
+            d31Host.usagePage = d31Usage
+            d31Win.contentView = d31Usage.view
+            waitUntil(step: 0.01, description: "d31Usage initial load") { !d31Usage.loading }
+            d31Usage.applyExternalFilter(period: 0, environmentId: "ssh:unsaved-node")
+            waitUntil(step: 0.01, description: "d31Usage ssh filter load") { !d31Usage.loading }
+            if let sshCycle = d31Usage.resolveQuotaCycleCatalog().first(where: { $0.isAvailable && $0.window == "5h" }) {
+                d31Usage.applyQuotaCycleOption(sshCycle)
+                waitUntil(step: 0.01, description: "d31Usage ssh cycle load") { !d31Usage.loading }
+                check(d31Usage.selectedEnvironmentId == "all" && d31Usage.selectedAccountId == "ssh-unsaved@example.invalid" && d31Usage.activeQuotaCycle != nil, "D3-1: drilling unsaved SSH cycle must scope to ssh-unsaved email")
+                let persistedOpts = d31Usage.resolveQuotaCycleCatalog()
+                check(persistedOpts.contains(where: { $0.isAvailable && $0.id == sshCycle.id }), "D3-1: resolveQuotaCycleCatalog must still resolve unsaved SSH host after environmentId flips to all")
+                d31Usage.showQuotaEquivalenceSheet()
+                pump(0.05)
+                if let qSheet = d31Usage.quotaEquivalenceSheet {
+                    check(qSheet.targetAccountId == "ssh-unsaved@example.invalid" && qSheet.cycleOptions.contains(where: { $0.isAvailable }), "D3-1: QuotaEquivalenceSheetController must resolve unsaved SSH account pools when environmentId is all")
+                    qSheet.closeSheet()
+                    waitForSheetDetach(on: d31Win, description: "d31 quota sheet detach")
+                } else {
+                    check(false, "D3-1: expected QuotaEquivalenceSheetController to open")
+                }
+
+                // Mac-P2-5: UsageLogController customRangeBadge refreshes on L10n.didChangeNotification
+                d31Usage.showLog()
+                pump(0.05)
+                if let d31Log = d31Usage.logController {
+                    let zhBadge = d31Log.customRangeBadge.title
+                    check(zhBadge.contains("5 小时") || zhBadge.contains("周期") || zhBadge.contains("Gemini"), "Mac-P2-5: zh customRangeBadge must start in Chinese (got '\(zhBadge)')")
+                    _ = L10n.shared.setLanguage("en", notify: true)
+                    pump(0.04)
+                    let enBadge = d31Log.customRangeBadge.title
+                    check(enBadge != zhBadge && enBadge.range(of: "[\\u4E00-\\u9FFF]", options: .regularExpression) == nil, "Mac-P2-5: language switch must refresh customRangeBadge without CJK leak (got '\(enBadge)')")
+                    d31Log.closeSheet()
+                    waitForSheetDetach(on: d31Win, description: "d31 usage log detach")
+                    _ = L10n.shared.setLanguage("zh-Hans", notify: false)
+                } else {
+                    check(false, "Mac-P2-5: expected UsageLogController to open")
+                }
+
+                // Mac-P2-1: external environment sync via update() clears environmentIdBeforeQuotaCycle & reconciles activeQuotaCycle
+                d31Host.setUsageFilterScope(.local, persist: false, syncOverview: false, syncUsagePage: false, syncMenuPanel: false)
+                d31Usage.update(force: true)
+                waitUntil(step: 0.01, description: "Mac-P2-1 external env update") { !d31Usage.loading }
+                check(d31Usage.selectedEnvironmentId == "local" && d31Usage.environmentIdBeforeQuotaCycle == nil, "Mac-P2-1: UsagePage.update() on external env change must clear environmentIdBeforeQuotaCycle")
+                check(d31Usage.activeQuotaCycle == nil, "Mac-P2-1: UsagePage.update() switching to mismatched local env must clear stale SSH activeQuotaCycle")
+                d31Usage.periodSegment.selectedSegment = 0
+                d31Usage.periodChanged(d31Usage.periodSegment)
+                waitUntil(step: 0.01, description: "Mac-P2-1 periodChanged after external sync") { !d31Usage.loading }
+                check(d31Usage.selectedEnvironmentId == "local", "Mac-P2-1: returning to regular period after external env change must keep local instead of reverting to stale pre-cycle SSH host")
+            } else {
+                check(false, "D3-1: expected available SSH quota cycle")
+            }
+            d31Win.contentView = nil
+            d31Host.usagePage = nil
+            d31Host.window = nil
+
+            // D3-2: unsaved local live account must not steal cachedAccounts.first quota cycles
+            let d32Dir = state.appendingPathComponent("mac-audit-d32", isDirectory: true)
+            try? fm.removeItem(at: d32Dir)
+            try fm.createDirectory(at: d32Dir, withIntermediateDirectories: true)
+            let d32Host = Assistant(state: d32Dir)
+            d32Host.configuration = try ConfigurationStore(state: d32Dir)
+            d32Host.bridge = BackendBridge(resources: state, state: d32Dir)
+            d32Host.bridge.fixtureReply = { payload in
+                let cmd = payload["command"] as? String ?? ""
+                if cmd == "usage_summary" {
+                    return [
+                        "ok": true,
+                        "period": payload["period"] as? String ?? "today",
+                        "snapshotId": "d32-snap",
+                        "selectedEnvironmentId": payload["environmentId"] as? String ?? "all",
+                        "selectedAccountId": payload["accountId"] as? String ?? "all",
+                        "summary": ["availability": "empty", "totalTokens": 0, "requestCount": 0, "estimatedUsd": 0],
+                        "byModel": []
+                    ]
+                }
+                return ["ok": true]
+            }
+            d32Host.reachable = true
+            d32Host.cachedAccounts = [[
+                "id": "saved-other",
+                "name": "Saved Other",
+                "email": "saved-other@example.invalid",
+                "subscription_tier": "PRO",
+                "quotaGroups": d3QuotaGroups
+            ]]
+            d32Host.activeAccountId = "saved-other"
+            d32Host.statusValue.liveAccountEmail = "unsaved-live@example.invalid"
+            let d32Win = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { d32Win.orderOut(nil) }
+            d32Host.window = d32Win
+            let d32Usage = UsagePage(app: d32Host)
+            d32Host.usagePage = d32Usage
+            d32Win.contentView = d32Usage.view
+            waitUntil(step: 0.01, description: "d32Usage initial load") { !d32Usage.loading }
+
+            let unsavedNoDashOpts = d32Usage.resolveQuotaCycleCatalog()
+            check(unsavedNoDashOpts.allSatisfy { !$0.isAvailable && $0.targetAccountId == "unsaved-live@example.invalid" }, "D3-2: unsaved local live account without own dashboard quota must not inherit cachedAccounts.first cycles")
+
+            d32Host.cachedDashboardBootstrapSummary = [
+                "accounts": [
+                    "activeEmail": "unsaved-live@example.invalid",
+                    "activeName": "Live Unsaved",
+                    "activeTier": "ULTRA",
+                    "quotaGroups": d3QuotaGroups
+                ]
+            ]
+            let unsavedWithDashOpts = d32Usage.resolveQuotaCycleCatalog()
+            check(unsavedWithDashOpts.contains(where: { $0.isAvailable && $0.targetAccountId == "unsaved-live@example.invalid" && $0.remainingPct == 42 }), "D3-2: unsaved local live account must resolve its own dashboard bootstrap quota cycles")
+            d32Win.contentView = nil
+            d32Host.usagePage = nil
+            d32Host.window = nil
+
+            // 4) P0 回归：关闭 QuotaEquivalenceSheetController 及同构弹窗并在宿主释放后立即触发 L10n.didChangeNotification / privacyMask 零崩溃（不使用 autoreleasepool 掩盖）
+            let lifeDir = state.appendingPathComponent("mac-audit-sheet-lifecycle", isDirectory: true)
+            try? fm.removeItem(at: lifeDir)
+            try fm.createDirectory(at: lifeDir, withIntermediateDirectories: true)
+            var lifeHost: Assistant? = Assistant(state: lifeDir)
+            lifeHost?.configuration = try ConfigurationStore(state: lifeDir)
+            lifeHost?.bridge = BackendBridge(resources: state, state: lifeDir)
+            lifeHost?.bridge.fixtureReply = { payload in
+                if (payload["command"] as? String) == "usage_summary" {
+                    return ["ok": true, "summary": ["availability": "empty", "totalTokens": 0, "requestCount": 0, "estimatedUsd": 0], "byModel": []]
+                }
+                return ["ok": true]
+            }
+            lifeHost?.reachable = true
+            let lifeWin = makeHeadlessHostWindow(width: 880, height: 580)
+            defer { lifeWin.orderOut(nil) }
+            lifeHost?.window = lifeWin
+
+            let lifeCycleOpts = UsageQuotaCycleCatalog.buildOptions(
+                contract: QuotaPresentation.contract(["quotaGroups": d3QuotaGroups]),
+                targetAccountId: "life-acc",
+                separateFamilies: true
+            )
+            let closedQESheet = QuotaEquivalenceSheetController(
+                app: lifeHost!,
+                cycleOptions: lifeCycleOpts,
+                targetAccountId: "life-acc",
+                accountDisplayName: "Life Host",
+                accountEmail: "life@example.invalid",
+                subscriptionTier: "PRO"
+            )
+            closedQESheet.show(in: lifeWin)
+            pump(0.03)
+            let prevClosedQETitle = closedQESheet.sheet.title
+            closedQESheet.closeSheet()
+            waitForSheetDetach(on: lifeWin, description: "lifecycle QESheet detach")
+
+            let closedPricingSheet = PricingSyncSheetController(app: lifeHost!)
+            closedPricingSheet.show(in: lifeWin, payload: ["synced": true, "prices": [:], "status": ["modelCount": 0]])
+            pump(0.02)
+            let prevClosedPricingTitle = closedPricingSheet.sheet.title
+            closedPricingSheet.closeSheet()
+            waitForSheetDetach(on: lifeWin, description: "lifecycle PricingSyncSheet detach")
+
+            let unshownQESheet = QuotaEquivalenceSheetController(
+                app: lifeHost!,
+                cycleOptions: lifeCycleOpts,
+                targetAccountId: "life-acc",
+                accountDisplayName: "Life Host",
+                accountEmail: "life@example.invalid",
+                subscriptionTier: "PRO"
+            )
+            let lingeringPolicySheet = AccountPolicySheet(
+                app: lifeHost!,
+                config: ["strategy": "priority", "monitored_model": "all", "reserve_percentage": 10, "candidate_min_percentage": 30],
+                saved: {}
+            )
+            let lingeringAddSheet = AddAccountSheet(app: lifeHost!, accountCount: 0, saved: {})
+            let lingeringMaintSheet = MaintenanceSheetController(app: lifeHost!)
+            let lingeringUpdateSheet = UpdateSheetController(app: lifeHost!)
+
+            weak var deadLifeHost = lifeHost
+            lifeHost?.window = nil
+            lifeHost = nil
+            pump(0.02)
+            check(deadLifeHost == nil, "Lifecycle P0: short-lived Assistant host must deallocate while sheet controllers remain alive")
+
+            _ = L10n.shared.setLanguage("en", notify: true)
+            NotificationCenter.default.post(name: Assistant.privacyMaskDidChangeNotification, object: nil)
+            pump(0.02)
+            check(closedQESheet.sheet.title == prevClosedQETitle, "Lifecycle P0: closed QuotaEquivalenceSheetController must unregister observers and ignore post-close L10n notifications")
+            check(closedPricingSheet.sheet.title == prevClosedPricingTitle, "Lifecycle P0: closed PricingSyncSheetController must unregister observers and ignore post-close L10n notifications")
+            _ = L10n.shared.setLanguage("zh-Hans", notify: true)
+            pump(0.01)
+            _ = (closedQESheet, closedPricingSheet, unshownQESheet, lingeringPolicySheet, lingeringAddSheet, lingeringMaintSheet, lingeringUpdateSheet)
+            lifeWin.orderOut(nil)
         }
 
         let result:[String:Any] = ["stableOnlySelectionPassed":true,"nativeLayouts":captures.count,"captures":captures,"enCaptures":enCaptures,"enExtraCaptures":enExtraCaptures,"menuCaptures":6,"safeSwitchSharedFlowPassed":true,"emailWidthPassed":true,"partialPricingPassed":true,"headlessNoVisibleWindowLeaksPassed":true,"nativeAssertions":assertionCount,"scope":"isolated synthetic AppKit fixture; not installed-app acceptance"]

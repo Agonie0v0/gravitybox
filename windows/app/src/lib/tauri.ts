@@ -62,11 +62,13 @@ export async function safeRelaunchAntigravity(confirmBackgroundExit = false): Pr
 export async function quitAntigravityAndWait(
   timeoutMs = 18_000,
   confirmBackgroundExit = false,
+  includeDetachedDaemons = false,
 ): Promise<GracefulCloseOutcome> {
   if (!isTauriRuntime()) return { closed: true, reason: 'clean_exit' };
   return invoke<GracefulCloseOutcome>('quit_antigravity_and_wait_cmd', {
     timeoutMs,
     confirmBackgroundExit,
+    includeDetachedDaemons,
   });
 }
 
@@ -202,6 +204,33 @@ export async function saveJsonFile(path: string, content: unknown): Promise<void
   await invoke('save_json_file', { path, content });
 }
 
+export async function saveCsvFile(path: string, content: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('save_csv_file', { path, content });
+}
+
+export async function openExportStream(path: string, format: 'json' | 'csv'): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  return invoke<string>('export_stream_open', { path, format });
+}
+
+export async function writeExportStream(sessionId: string, chunk: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_write', { sessionId, chunk });
+}
+
+export async function commitExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_commit', { sessionId });
+}
+
+export async function abortExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_abort', { sessionId });
+}
+
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('quit_app');
@@ -225,6 +254,16 @@ export async function pickSaveJsonPath(title: string, defaultPath: string): Prom
     title,
     defaultPath,
     filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  return result ?? null;
+}
+
+export async function pickSaveCsvPath(title: string, defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const result = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
   });
   return result ?? null;
 }

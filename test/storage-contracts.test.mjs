@@ -91,4 +91,36 @@ test('P2-04: cleanupStaleOrphanLocks 同步回收超期 .rel-* 残留锁并保�
   assert.equal(names.includes('writer.lock.rel-stale'), false);
   assert.equal(names.includes('other.lock.rel-stale'), true);
 });
+test('[1-02] 零等待 acquireProcessLease(path, 0) 首次即回收死进程锁/死 reclaim 锁/超期残损锁，同时立即拒绝活进程锁', async (t) => {
+  const d = await fixture(t);
+  const deadPid = 99999999;
+
+  // 1) 死 PID 主锁：timeoutMs === 0 首次调用即成功回收并拿到租约
+  const lockPath = join(d, 'backend.lock');
+  await writeFile(lockPath, JSON.stringify({ pid: deadPid, nonce: 'dead-main-nonce' }));
+  const lease1 = await acquireProcessLease(lockPath, 0, 'lock busy');
+  const owner1 = JSON.parse(await readFile(lockPath, 'utf8'));
+  assert.equal(owner1.pid, process.pid, '零等待应首次回收死锁并写入当前进程 PID');
+
+  // 2) 活进程锁：timeoutMs === 0 立即报忙拒绝，绝不误夺
+  await assert.rejects(() => acquireProcessLease(lockPath, 0, 'lock busy'), /lock busy/);
+  await lease1.release();
+
+  // 3) 死 PID 主锁 + 死 PID .reclaim 残留锁并存：timeoutMs === 0 首次调用同样成功回收并拿到租约
+  await writeFile(lockPath, JSON.stringify({ pid: deadPid, nonce: 'dead-main-2' }));
+  await writeFile(`${lockPath}.reclaim`, JSON.stringify({ pid: deadPid, nonce: 'dead-reclaim-2' }));
+  const lease2 = await acquireProcessLease(lockPath, 0, 'lock busy');
+  const owner2 = JSON.parse(await readFile(lockPath, 'utf8'));
+  assert.equal(owner2.pid, process.pid, '零等待应一次性清理死 .reclaim 锁并回收死主锁');
+  await lease2.release();
+
+  // 4) 超期无 PID 残损空锁：timeoutMs === 0 首次调用即移走 .orphan-* 并拿到租约
+  const emptyLockPath = join(d, 'orphan-zero.lock');
+  await writeFile(emptyLockPath, '');
+  const old = new Date(Date.now() - 60_000);
+  await utimes(emptyLockPath, old, old);
+  const lease3 = await acquireProcessLease(emptyLockPath, 0, 'lock busy');
+  assert.ok((await readdir(d)).some(n => n.startsWith('orphan-zero.lock.orphan-')));
+  await lease3.release();
+});
 });

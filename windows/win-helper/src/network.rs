@@ -22,7 +22,7 @@ use crate::util::{
     query_process_creation_time, zeroize_bytes,
 };
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanguageServerProcess {
     pub pid: u32,
@@ -43,7 +43,7 @@ impl Drop for LanguageServerProcess {
     }
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LsInspectResponse {
     pub ok: bool,

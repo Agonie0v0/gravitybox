@@ -10,7 +10,7 @@ import { readPluginCatalog } from './plugin-catalog.js';
 import { sanitizeNativeMenus, deepMarkdown, type DeepReport } from './deep-scan.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { CDP, assertLoopback } from './cdp.js';
+import { CDP, assertLoopback, isValidExecutionContextId } from './cdp.js';
 import {
   allowedTarget,
   discover,
@@ -68,6 +68,7 @@ export interface RemoteSessionState {
   quota: QuotaData | null;
   quotaOverview: Record<string, unknown> | null;
   observedAt: number | null;
+  initialProbeAttempted?: boolean;
   lastIdentityVerifiedAt: number | null;
   needsIdentityVerify?: boolean;
   disconnectedAt: number | null;
@@ -119,6 +120,7 @@ export type PageSession = {
   cdp: CDP;
   targetId: string;
   contextId?: number;
+  navigationGeneration?: number;
   registration?: string;
   updateChain: Promise<void>;
   url: string;
@@ -143,6 +145,13 @@ function isSafeCandidate(key: unknown): key is string {
   return typeof key === 'string' && isEnglishSource(key) && key.length <= 400 && !/(?:https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|(?:^|\s)(?:\/|~\/|[A-Za-z]:\\)|\b(?:sk-|AIza)[A-Za-z0-9_-]{12,})/.test(key);
 }
 const WORLD = 'GRAVITYBOX-localization-v1';
+
+class StaleExecutionContextError extends Error {
+  constructor() {
+    super('Execution context invalidated by navigation or context reset');
+    this.name = 'StaleExecutionContextError';
+  }
+}
 
 export class Controller {
   private endpoint?: Endpoint;
@@ -196,7 +205,7 @@ export class Controller {
   private pendingRemoteTargets = new Map<string, { url: string; tries: number; exhausted: boolean }>();
   private localBrowserContextIds = new Set<string>();
   private remoteSessions = new Map<string, RemoteSessionState>();
-  private remoteProbeInFlight = new Map<string, Promise<void>>();
+  private remoteProbeInFlight = new Map<string, { promise: Promise<void>; includeQuota: boolean; force: boolean; completed: boolean }>();
   private remoteObservedVersion = 0;
   private localFocusedAt = 0;
   private readonly REMOTE_SESSION_CACHE_TTL_MS = 30_000;
@@ -639,6 +648,7 @@ export class Controller {
           const session: PageSession = {
             cdp,
             targetId: target.id,
+            navigationGeneration: 0,
             url: target.url,
             updateChain: Promise.resolve(),
             sourceKind,
@@ -665,6 +675,7 @@ export class Controller {
           cdp.on('Page.frameNavigated', (event) => {
             if (!event.frame?.parentId) {
               this.hudBridge.detachTargetPanes(target.id);
+              session.navigationGeneration = (session.navigationGeneration ?? 0) + 1;
               session.contextId = undefined;
               if (session.sourceKind === 'remote' && event.frame?.url) {
                 try {
@@ -681,6 +692,7 @@ export class Controller {
           cdp.on('Page.navigatedWithinDocument', () => this.scheduleSync());
           cdp.on('Runtime.executionContextsCleared', () => {
             this.hudBridge.detachTargetPanes(target.id);
+            session.navigationGeneration = (session.navigationGeneration ?? 0) + 1;
             session.contextId = undefined;
             if (!session.detaching && !this.stopped) this.scheduleSync(300);
           });
@@ -796,9 +808,49 @@ export class Controller {
       if (this.syncAgain) { this.syncAgain = false; this.scheduleSync(); }
     }
   }
+  private async invokeIsolatedEvaluate(cdp: CDP, expression: string, contextId: number): Promise<any> {
+    if (!isValidExecutionContextId(contextId)) {
+      throw new Error(this.t('cdp.connection_closed'));
+    }
+    if (typeof (cdp as { evaluateIsolated?: unknown }).evaluateIsolated === 'function') {
+      return cdp.evaluateIsolated(expression, contextId);
+    }
+    return cdp.evaluate(expression, contextId);
+  }
+  private async evaluateInIsolatedWorld(
+    session: PageSession,
+    contextId: number,
+    generation: number,
+    expression: string,
+  ): Promise<any> {
+    if (
+      this.stopped ||
+      session.detaching ||
+      !isValidExecutionContextId(contextId) ||
+      session.contextId !== contextId ||
+      (session.navigationGeneration ?? 0) !== generation
+    ) {
+      throw new StaleExecutionContextError();
+    }
+    const result = await this.invokeIsolatedEvaluate(session.cdp, expression, contextId);
+    if (
+      this.stopped ||
+      session.detaching ||
+      session.contextId !== contextId ||
+      (session.navigationGeneration ?? 0) !== generation
+    ) {
+      throw new StaleExecutionContextError();
+    }
+    return result;
+  }
   private async installObserveFocusListener(session: PageSession): Promise<void> {
-    if (session.contextId === undefined || session.detaching || this.stopped) return;
-    await session.cdp.evaluate(
+    const contextId = session.contextId;
+    const generation = session.navigationGeneration ?? 0;
+    if (!isValidExecutionContextId(contextId) || session.detaching || this.stopped) return;
+    await this.evaluateInIsolatedWorld(
+      session,
+      contextId,
+      generation,
       `(() => {
         if (globalThis.__GRAVITYBOX_OBS_FOCUS__) return;
         globalThis.__GRAVITYBOX_OBS_FOCUS__ = true;
@@ -815,7 +867,6 @@ export class Controller {
           if (typeof document === 'undefined' || !document.hidden) report();
         }, true);
       })()`,
-      session.contextId
     ).catch(() => {});
   }
   private queueBootstrap(session: PageSession, reportUnhandledError = true): Promise<void> {
@@ -832,8 +883,16 @@ export class Controller {
           if (!await this.checkPageService(frame.url, activeApp)) throw new Error(this.t('controller.err.page_unverified'));
         }
         session.url = frame.url;
-        if (session.contextId === undefined) {
+        if (!isValidExecutionContextId(session.contextId)) {
+          const navGeneration = session.navigationGeneration ?? 0;
           const context = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
+          if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
+            if (!session.detaching && !this.stopped) this.scheduleSync(300);
+            return;
+          }
+          if (!isValidExecutionContextId(context?.executionContextId)) {
+            throw new Error(this.t('cdp.connection_closed'));
+          }
           session.contextId = context.executionContextId;
         }
         await this.installObserveFocusListener(session);
@@ -851,84 +910,126 @@ export class Controller {
 
       session.url = frame.url;
       let previous: any;
-      if (session.contextId !== undefined) {
+      let navGeneration = session.navigationGeneration ?? 0;
+      const existingContextId = session.contextId;
+      if (isValidExecutionContextId(existingContextId)) {
         try {
-          previous = await session.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.state()', session.contextId);
-        } catch {
-          session.contextId = undefined;
+          previous = await this.evaluateInIsolatedWorld(session, existingContextId, navGeneration, 'globalThis.__GRAVITYBOX_ENGINE_V1__?.state()');
+        } catch (err) {
+          if (err instanceof StaleExecutionContextError) {
+            if (!session.detaching && !this.stopped) this.scheduleSync(300);
+            return;
+          }
+          if (session.contextId === existingContextId) session.contextId = undefined;
         }
+      } else {
+        session.contextId = undefined;
       }
-      if (session.contextId === undefined || !previous?.active) {
+      if (!isValidExecutionContextId(session.contextId) || !previous?.active) {
+        navGeneration = session.navigationGeneration ?? 0;
         const context = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
-        session.contextId = context.executionContextId;
-      }
-      if(!this.options.fixture&&this.endpoint&&isRemote){
-        const activeApp = this.activeAppPath();
-        const isolatedContextId = session.contextId;
-        if (typeof isolatedContextId !== 'number' || !Number.isSafeInteger(isolatedContextId)) {
+        if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
+          if (!session.detaching && !this.stopped) this.scheduleSync(300);
+          return;
+        }
+        if (!isValidExecutionContextId(context?.executionContextId)) {
           throw new Error(this.t('cdp.connection_closed'));
         }
-        const bundle=await this.bundleCache.read(
-          activeApp,
-          this.endpoint.pid,
-          this.endpoint.appVersion,
-          new URL(frame.url).origin,
-          () => {
-            if (session.detaching || session.contextId !== isolatedContextId) {
-              throw new Error(this.t('cdp.connection_closed'));
-            }
-            return fetchRemoteBundleHashViaCdp(session.cdp, isolatedContextId);
-          },
-          session.remoteKey ?? 'remote'
-        );
-        session.bundleSha256=bundle.hash;
-        session.verifiedBundle=isSupportedBundleHash(this.endpoint.appVersion,bundle.hash);
-        this.status.bundleCacheHit=bundle.cacheHit;
-        this.status.unverifiedVersion=!this.effectiveVerifiedStatus();
+        session.contextId = context.executionContextId;
       }
-      const sessionVerified = this.verifiedBundle(session);
-      if(!sessionVerified){
-        if(/^\/(?:onboarding|oauth|auth|login|sign-in)(?:\/|$)/i.test(new URL(frame.url).pathname))throw new Error(this.t('controller.err.onboarding_skipped'));
-        const contract=await session.cdp.evaluate(`(async()=>{for(let i=0;i<30;i++){if(!!document.body&&((!!document.querySelector('[aria-label*="Sidebar" i],[aria-label*="侧边栏"],[data-testid*="sidebar" i],[data-testid="agent-input-box"]')&&!!document.querySelector('[data-testid="model-selector-trigger"],a[href="/history"],a[href="/customizations"],[data-testid="agent-input-box"],textarea,input'))||(/^\\/(?:settings(?:\\/[^?#]*)?|settings-standalone)$/.test(location.pathname)&&!!document.querySelector('[role="dialog"][aria-label="Settings"],[role="dialog"][aria-label="设置"],[data-testid*="settings"]')&&!!document.querySelector('[role="tablist"],nav,[role="navigation"]'))||(location.pathname==='/terminal-standalone'&&!!document.querySelector('.xterm,.monaco-editor,[data-testid*="terminal"]'))))return true;await new Promise(r=>setTimeout(r,100));}return false;})()`,session.contextId);
-        if(!contract)throw new Error(this.t('controller.err.unrecognized_structure'));
-        session.domContractPassed = true;
+      const isolatedContextId = session.contextId;
+      navGeneration = session.navigationGeneration ?? 0;
+      if (!isValidExecutionContextId(isolatedContextId)) {
+        throw new Error(this.t('cdp.connection_closed'));
       }
-      const desiredFullTranslation = this.shouldUseFullTranslation(session);
-      const desiredConservative = !desiredFullTranslation;
-      if (
-        (session.registeredVerifiedBundle !== undefined && session.registeredVerifiedBundle !== sessionVerified) ||
-        (session.registeredFullTranslation !== undefined && session.registeredFullTranslation !== desiredFullTranslation)
-      ) {
-        await this.applyDocumentRegistration(session);
-      }
-      if(this.dormant||this.stopped||session.detaching)return;
-      if (!previous?.active) previous = await session.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.state()', session.contextId);
-      if(this.dormant||this.stopped||session.detaching)return;
-      const preservedManualEn = !this.paused && session.languageMode === 'en';
-      const conservativeModeChanged = session.bootedConservative !== undefined && session.bootedConservative !== desiredConservative;
-      if (previous?.active&&previous.runtimeId===this.runtimeId&&!conservativeModeChanged) {
-        if (previous.version === this.options.dictionary.version) await session.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.refresh()', session.contextId);
-        else await session.cdp.evaluate(`globalThis.__GRAVITYBOX_ENGINE_V1__.update(${JSON.stringify(this.options.dictionary)})`, session.contextId);
-        const desiredLanguageMode = this.paused ? 'en' : preservedManualEn ? 'en' : (this.locale === 'zh-Hans' ? 'zh' : 'en');
-        if (!this.paused && !this.options.fixture && previous.languageMode && previous.languageMode !== desiredLanguageMode) {
-          await session.cdp.evaluate(`globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage?.(${JSON.stringify(desiredLanguageMode)})`, session.contextId);
+      const assertContextFresh = () => {
+        if (
+          this.stopped ||
+          session.detaching ||
+          session.contextId !== isolatedContextId ||
+          (session.navigationGeneration ?? 0) !== navGeneration
+        ) {
+          throw new StaleExecutionContextError();
         }
-      }
-      else{if(previous?.active)await session.cdp.evaluate(this.hudEnabled?'globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true})':'(globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',session.contextId);await session.cdp.evaluate(this.boot(session.url,session),session.contextId);session.bootedConservative=desiredConservative;if((this.options.fixture||preservedManualEn)&&!this.paused&&(previous?.languageMode==='en'||preservedManualEn))await session.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage?.("en")',session.contextId);}
-      if (session.bootedConservative === undefined) session.bootedConservative = desiredConservative;
-      let state: any;
-      for (let i = 0; i < 10; i++) {
-        state = await session.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.state()', session.contextId);
-        if (state?.version === this.options.dictionary.version) break;
-        await new Promise(r => setTimeout(r, 100));
-      }
-      if (state?.version !== this.options.dictionary.version) throw new Error(this.t('controller.err.dict_version_unconfirmed'));
-      session.languageMode=state.languageMode??'zh';
-      const effectiveHudLocale = !this.paused && session.languageMode === 'en' ? 'en' : this.effectiveHudLocale();
-      if (this.hudEnabled) {
-        await session.cdp.evaluate(`(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true), globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`, session.contextId).catch(() => {});
-      } else {
-        await session.cdp.evaluate('globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(false)', session.contextId).catch(() => {});
+      };
+      const evalIsolated = (expression: string) =>
+        this.evaluateInIsolatedWorld(session, isolatedContextId, navGeneration, expression);
+      try {
+        if(!this.options.fixture&&this.endpoint&&isRemote){
+          const activeApp = this.activeAppPath();
+          const bundle=await this.bundleCache.read(
+            activeApp,
+            this.endpoint.pid,
+            this.endpoint.appVersion,
+            new URL(frame.url).origin,
+            () => {
+              assertContextFresh();
+              return fetchRemoteBundleHashViaCdp(session.cdp, isolatedContextId);
+            },
+            session.remoteKey ?? 'remote'
+          );
+          assertContextFresh();
+          session.bundleSha256=bundle.hash;
+          session.verifiedBundle=isSupportedBundleHash(this.endpoint.appVersion,bundle.hash);
+          this.status.bundleCacheHit=bundle.cacheHit;
+          this.status.unverifiedVersion=!this.effectiveVerifiedStatus();
+        }
+        const sessionVerified = this.verifiedBundle(session);
+        if(!sessionVerified){
+          if(/^\/(?:onboarding|oauth|auth|login|sign-in)(?:\/|$)/i.test(new URL(frame.url).pathname))throw new Error(this.t('controller.err.onboarding_skipped'));
+          const contract=await evalIsolated(`(async()=>{for(let i=0;i<30;i++){if(!!document.body&&((!!document.querySelector('[aria-label*="Sidebar" i],[aria-label*="侧边栏"],[data-testid*="sidebar" i],[data-testid="agent-input-box"]')&&!!document.querySelector('[data-testid="model-selector-trigger"],a[href="/history"],a[href="/customizations"],[data-testid="agent-input-box"],textarea,input'))||(/^\\/(?:settings(?:\\/[^?#]*)?|settings-standalone)$/.test(location.pathname)&&!!document.querySelector('[role="dialog"][aria-label="Settings"],[role="dialog"][aria-label="设置"],[data-testid*="settings"]')&&!!document.querySelector('[role="tablist"],nav,[role="navigation"]'))||(location.pathname==='/terminal-standalone'&&!!document.querySelector('.xterm,.monaco-editor,[data-testid*="terminal"]'))))return true;await new Promise(r=>setTimeout(r,100));}return false;})()`);
+          if(!contract)throw new Error(this.t('controller.err.unrecognized_structure'));
+          session.domContractPassed = true;
+        }
+        const desiredFullTranslation = this.shouldUseFullTranslation(session);
+        const desiredConservative = !desiredFullTranslation;
+        if (
+          (session.registeredVerifiedBundle !== undefined && session.registeredVerifiedBundle !== sessionVerified) ||
+          (session.registeredFullTranslation !== undefined && session.registeredFullTranslation !== desiredFullTranslation)
+        ) {
+          await this.applyDocumentRegistration(session);
+        }
+        if(this.dormant||this.stopped||session.detaching)return;
+        assertContextFresh();
+        if (!previous?.active) previous = await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__?.state()');
+        if(this.dormant||this.stopped||session.detaching)return;
+        const preservedManualEn = !this.paused && session.languageMode === 'en';
+        const conservativeModeChanged = session.bootedConservative !== undefined && session.bootedConservative !== desiredConservative;
+        const hudOnlyModeChanged = Boolean(previous?.hudOnly) !== this.paused;
+        if (previous?.active && previous.runtimeId === this.runtimeId && !conservativeModeChanged && !hudOnlyModeChanged) {
+          if (previous.version === this.options.dictionary.version) await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__.refresh()');
+          else await evalIsolated(`globalThis.__GRAVITYBOX_ENGINE_V1__.update(${JSON.stringify(this.options.dictionary)})`);
+          const desiredLanguageMode = this.paused ? 'en' : preservedManualEn ? 'en' : (this.locale === 'zh-Hans' ? 'zh' : 'en');
+          if (!this.paused && !this.options.fixture && previous.languageMode && previous.languageMode !== desiredLanguageMode) {
+            await evalIsolated(`globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage?.(${JSON.stringify(desiredLanguageMode)})`);
+          }
+        }
+        else{if(previous?.active)await evalIsolated(this.hudEnabled?'globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true})':'(globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())');await evalIsolated(this.boot(session.url,session));session.bootedConservative=desiredConservative;if((this.options.fixture||preservedManualEn)&&!this.paused&&(previous?.languageMode==='en'||preservedManualEn))await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage?.("en")');}
+        if (session.bootedConservative === undefined) session.bootedConservative = desiredConservative;
+        let state: any;
+        for (let i = 0; i < 10; i++) {
+          state = await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__?.state()');
+          if (state?.version === this.options.dictionary.version) break;
+          await new Promise(r => setTimeout(r, 100));
+        }
+        if (state?.version !== this.options.dictionary.version) throw new Error(this.t('controller.err.dict_version_unconfirmed'));
+        session.languageMode=state.languageMode??'zh';
+        const effectiveHudLocale = !this.paused && session.languageMode === 'en' ? 'en' : this.effectiveHudLocale();
+        if (this.hudEnabled) {
+          await evalIsolated(`(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true), globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`).catch((err) => {
+            if (err instanceof StaleExecutionContextError) throw err;
+          });
+        } else {
+          await evalIsolated('globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(false)').catch((err) => {
+            if (err instanceof StaleExecutionContextError) throw err;
+          });
+        }
+      } catch (err) {
+        if (err instanceof StaleExecutionContextError) {
+          if (!session.detaching && !this.stopped) this.scheduleSync(300);
+          return;
+        }
+        throw err;
       }
     });
     if (reportUnhandledError) {
@@ -1140,6 +1241,8 @@ export class Controller {
         existing.disconnectedAt = null;
         existing.lastError = '';
         existing.needsIdentityVerify = true;
+        existing.initialProbeAttempted = false;
+        existing.observedAt = null;
       }
       existing.lastFocusedAt = Math.max(existing.lastFocusedAt, session.lastFocusedAt ?? 0);
       if (changed) this.remoteObservedVersion++;
@@ -1440,13 +1543,17 @@ export class Controller {
   public async probeRemoteSessions(options?: {
     force?: boolean;
     onlyUnobserved?: boolean;
+    includeQuota?: boolean;
+    cacheTtlMs?: number;
     remoteKey?: string;
     environmentId?: string;
     nowMs?: number;
     matchAccountId?: (email: string) => string | null;
     getQuotaOverview?: (quota: QuotaData, nowMs: number) => any;
+    shouldContinue?: () => boolean;
   }): Promise<RemoteSessionState[]> {
     const nowMs = options?.nowMs ?? Date.now();
+    const includeQuota = options?.includeQuota !== false;
     this.pruneExpiredRemoteSessions(nowMs);
     for (const session of this.pages.values()) {
       if (!session.detaching && session.sourceKind === 'remote') {
@@ -1477,13 +1584,19 @@ export class Controller {
         if (!livePage?.rpcClient) {
           return;
         }
+        if (!options?.force && options?.onlyUnobserved && (entry.initialProbeAttempted || entry.observedAt !== null)) return;
+        const quotaCacheTtlMs =
+          typeof options?.cacheTtlMs === 'number' && Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs > 0
+            ? options.cacheTtlMs
+            : this.REMOTE_SESSION_CACHE_TTL_MS;
         const cacheFresh =
           !options?.force &&
           entry.state === 'connected' &&
           !entry.probing &&
           Boolean(entry.email) &&
-          entry.observedAt !== null &&
-          (options?.onlyUnobserved === true || nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
+          (includeQuota
+            ? entry.observedAt !== null && nowMs - entry.observedAt < quotaCacheTtlMs
+            : entry.lastIdentityVerifiedAt !== null && entry.lastIdentityVerifiedAt > 0 && nowMs - entry.lastIdentityVerifiedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
             entry.matchedLocalAccountId = options.matchAccountId(entry.email);
@@ -1494,18 +1607,46 @@ export class Controller {
           return;
         }
 
-        const existingInFlight = this.remoteProbeInFlight.get(entry.remoteKey);
-        if (existingInFlight) {
-          await existingInFlight;
+        const forceRequested = options?.force === true;
+        while (true) {
+          const existingInFlight = this.remoteProbeInFlight.get(entry.remoteKey);
+          if (!existingInFlight) break;
+          await existingInFlight.promise;
+          if (
+            existingInFlight.completed &&
+            (!includeQuota || existingInFlight.includeQuota) &&
+            (!forceRequested || existingInFlight.force)
+          ) {
+            return;
+          }
+          if (options?.shouldContinue && !options.shouldContinue()) {
+            return;
+          }
+          if (this.remoteProbeInFlight.get(entry.remoteKey) === existingInFlight) {
+            break;
+          }
+        }
+        if (options?.shouldContinue && !options.shouldContinue()) {
           return;
         }
 
+        const probeOrigin = entry.origin;
+        const currentConnection = () => {
+          const current = this.remoteSessions.get(entry.remoteKey);
+          return current === entry && current.origin === probeOrigin &&
+            current.state !== 'disconnected' && this.pages.get(livePage.targetId) === livePage && !livePage.detaching
+            ? current : undefined;
+        };
+        if (!currentConnection()) return;
+        let inFlightEntry!: { promise: Promise<void>; includeQuota: boolean; force: boolean; completed: boolean };
         const probeTask = (async () => {
           try {
+            if (options?.shouldContinue && !options.shouldContinue()) return;
             const probeNowMs = options?.nowMs ?? Date.now();
-            const res = await livePage.rpcClient!.probeUserAndQuota();
-            const current = this.remoteSessions.get(entry.remoteKey);
+            const res = await livePage.rpcClient!.probeUserAndQuota({ includeQuota });
+            const current = currentConnection();
             if (!current) return;
+            if (res.ok || res.reason !== 'context_unavailable') current.initialProbeAttempted = true;
             if (res.ok) {
               current.state = 'connected';
               current.probing = false;
@@ -1513,19 +1654,24 @@ export class Controller {
               current.lastError = '';
               current.email = res.data.email;
               current.name = res.data.name ?? null;
-              current.tier = res.data.tier || '';
-              current.accountType = res.data.accountType ?? 'unknown';
-              current.quota = mergeLiveQuotaWithSaved(current.quota, res.data.quota, probeNowMs) ?? res.data.quota ?? null;
-              current.observedAt = probeNowMs;
+              current.tier = res.data.tier || current.tier || '';
+              current.accountType = res.data.accountType ?? current.accountType ?? 'unknown';
+              if (includeQuota) {
+                current.quota = mergeLiveQuotaWithSaved(current.quota, res.data.quota, probeNowMs) ?? res.data.quota ?? current.quota;
+                current.observedAt = probeNowMs;
+              }
               current.lastIdentityVerifiedAt = probeNowMs;
               current.needsIdentityVerify = false;
               current.matchedLocalAccountId = options?.matchAccountId
                 ? options.matchAccountId(current.email)
                 : current.matchedLocalAccountId;
-              current.quotaOverview = current.quota && options?.getQuotaOverview
-                ? options.getQuotaOverview(current.quota, probeNowMs)
-                : current.quotaOverview;
+              if (includeQuota) {
+                current.quotaOverview = current.quota && options?.getQuotaOverview
+                  ? options.getQuotaOverview(current.quota, probeNowMs)
+                  : current.quotaOverview;
+              }
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
               return;
             }
             if (res.authExpired) {
@@ -1533,28 +1679,34 @@ export class Controller {
               current.probing = false;
               current.lastError = 'auth_expired';
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
             } else if (res.reason !== 'context_unavailable') {
               current.probing = false;
               current.lastError = res.reason || 'rpc_error';
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
             }
           } catch {
-            const current = this.remoteSessions.get(entry.remoteKey);
+            const current = currentConnection();
             if (current) {
+              current.initialProbeAttempted = true;
               current.probing = false;
               current.lastError = 'rpc_error';
               this.remoteObservedVersion++;
             }
           }
         })().finally(() => {
-          const current = this.remoteSessions.get(entry.remoteKey);
+          const current = currentConnection();
           if (current && current.probing && current.lastError) {
             current.probing = false;
           }
-          this.remoteProbeInFlight.delete(entry.remoteKey);
+          if (this.remoteProbeInFlight.get(entry.remoteKey) === inFlightEntry) {
+            this.remoteProbeInFlight.delete(entry.remoteKey);
+          }
         });
 
-        this.remoteProbeInFlight.set(entry.remoteKey, probeTask);
+        inFlightEntry = { promise: probeTask, includeQuota, force: forceRequested, completed: false };
+        this.remoteProbeInFlight.set(entry.remoteKey, inFlightEntry);
         await probeTask;
       })
     );
@@ -1581,12 +1733,13 @@ export class Controller {
       await session.updateChain.catch(() => {});
       if (session.registration) await session.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: session.registration });
       let ctxId = session.contextId;
-      if (ctxId === undefined) {
+      if (!isValidExecutionContextId(ctxId)) {
         const tree = await session.cdp.send('Page.getFrameTree');
         const world = await session.cdp.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: WORLD });
-        ctxId = world.executionContextId;
+        ctxId = world?.executionContextId;
       }
-      await session.cdp.evaluate('(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose())', ctxId);
+      if (!isValidExecutionContextId(ctxId)) throw new Error(this.t('cdp.connection_closed'));
+      await this.invokeIsolatedEvaluate(session.cdp, '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose())', ctxId);
     } catch { restorationFailed = true; }
     session.cdp.close();
     if (restorationFailed) this.status.errors.push(this.t('controller.err.window_lost_restore'));
@@ -1635,10 +1788,14 @@ export class Controller {
           session.registeredVerifiedBundle = undefined;
           session.registeredFullTranslation = undefined;
         }
-        if (session.contextId !== undefined) {
-          await session.cdp.evaluate(
+        const observeCtxId = session.contextId;
+        const observeNavGen = session.navigationGeneration ?? 0;
+        if (isValidExecutionContextId(observeCtxId)) {
+          await this.evaluateInIsolatedWorld(
+            session,
+            observeCtxId,
+            observeNavGen,
             '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',
-            session.contextId
           ).catch(() => {});
           await this.installObserveFocusListener(session);
         }
@@ -1661,33 +1818,67 @@ export class Controller {
     const hudLocale = this.effectiveHudLocale();
     for (const [id, session] of [...this.pages.entries()]) {
       if (session.detaching) continue;
+      let shouldDetach = false;
       try {
-        await session.updateChain.catch(() => {});
-        const tree = await session.cdp.send('Page.getFrameTree');
-        const frame = tree.frameTree.frame;
-        if (!allowedTarget({ type: 'page', url: frame.url }, this.options.fixture?.origin)) {
+        const hudTransitionTask = session.updateChain.catch(() => {}).then(async () => {
+          if (session.detaching || this.stopped || this.pages.get(id) !== session) return;
+          const tree = await session.cdp.send('Page.getFrameTree');
+          const frame = tree.frameTree.frame;
+          if (!allowedTarget({ type: 'page', url: frame.url }, this.options.fixture?.origin)) {
+            shouldDetach = true;
+            return;
+          }
+          session.url = frame.url;
+          await this.ensureHudBridgeAttached(session);
+          await this.applyDocumentRegistration(session);
+          let navGeneration = session.navigationGeneration ?? 0;
+          if (!isValidExecutionContextId(session.contextId)) {
+            const world = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
+            if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
+              if (!session.detaching && !this.stopped) this.scheduleSync(300);
+              return;
+            }
+            if (!isValidExecutionContextId(world?.executionContextId)) {
+              throw new Error(this.t('cdp.connection_closed'));
+            }
+            session.contextId = world.executionContextId;
+          }
+          const hudContextId = session.contextId;
+          navGeneration = session.navigationGeneration ?? 0;
+          if (!isValidExecutionContextId(hudContextId)) {
+            if (!session.detaching && !this.stopped) this.scheduleSync(300);
+            return;
+          }
+          try {
+            await this.evaluateInIsolatedWorld(
+              session,
+              hudContextId,
+              navGeneration,
+              '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))',
+            );
+            await this.evaluateInIsolatedWorld(session, hudContextId, navGeneration, this.boot(session.url, session));
+            await this.evaluateInIsolatedWorld(
+              session,
+              hudContextId,
+              navGeneration,
+              `(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(hudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true))`,
+            );
+            session.languageMode = 'en';
+          } catch (err) {
+            if (err instanceof StaleExecutionContextError) {
+              if (!session.detaching && !this.stopped) this.scheduleSync(300);
+              return;
+            }
+            throw err;
+          }
+        });
+        session.updateChain = hudTransitionTask;
+        await hudTransitionTask;
+        if (shouldDetach) {
           this.markRemoteSessionDisconnected(session);
           await this.detach(session);
           this.pages.delete(id);
-          continue;
         }
-        session.url = frame.url;
-        await this.ensureHudBridgeAttached(session);
-        await this.refreshRegistration(session);
-        if (session.contextId === undefined) {
-          const world = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
-          session.contextId = world.executionContextId;
-        }
-        await session.cdp.evaluate(
-          '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))',
-          session.contextId
-        );
-        await session.cdp.evaluate(this.boot(session.url, session), session.contextId);
-        await session.cdp.evaluate(
-          `(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(hudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true))`,
-          session.contextId
-        );
-        session.languageMode = 'en';
       } catch {
         this.markRemoteSessionDisconnected(session);
         await this.detach(session);
@@ -1737,18 +1928,29 @@ export class Controller {
         if (session.detaching) continue;
         session.languageMode = undefined;
         try {
-          if (this.hudEnabled) {
-            await this.ensureHudBridgeAttached(session);
-          }
-          if (session.contextId !== undefined) {
-            await session.cdp.evaluate(
-              this.hudEnabled
-                ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
-                : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',
-              session.contextId
-            );
-          }
-          await this.refreshRegistration(session);
+          const resumePrepTask = session.updateChain.catch(() => {}).then(async () => {
+            if (session.detaching || this.stopped || this.pages.get(id) !== session) return;
+            if (this.hudEnabled) {
+              await this.ensureHudBridgeAttached(session);
+            }
+            const resumeCtxId = session.contextId;
+            const resumeNavGen = session.navigationGeneration ?? 0;
+            if (isValidExecutionContextId(resumeCtxId)) {
+              await this.evaluateInIsolatedWorld(
+                session,
+                resumeCtxId,
+                resumeNavGen,
+                this.hudEnabled
+                  ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
+                  : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',
+              ).catch((err) => {
+                if (!(err instanceof StaleExecutionContextError)) throw err;
+              });
+            }
+            await this.applyDocumentRegistration(session);
+          });
+          session.updateChain = resumePrepTask;
+          await resumePrepTask;
           await this.queueBootstrap(session, false);
         } catch {
           this.markRemoteSessionDisconnected(session);
@@ -1828,10 +2030,14 @@ export class Controller {
       const effectiveHudLocale = this.effectiveHudLocale();
       await Promise.allSettled([...this.pages.values()].map(async session => {
         await this.refreshRegistration(session);
-        if (session.contextId !== undefined && !session.detaching) {
-          await session.cdp.evaluate(
+        const ctxId = session.contextId;
+        const navGen = session.navigationGeneration ?? 0;
+        if (isValidExecutionContextId(ctxId) && !session.detaching) {
+          await this.evaluateInIsolatedWorld(
+            session,
+            ctxId,
+            navGen,
             `globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)})`,
-            session.contextId
           );
         }
       }));
@@ -1853,10 +2059,14 @@ export class Controller {
       this.bootCache.clear();
       await Promise.allSettled([...this.pages.values()].map(async session => {
         await this.refreshRegistration(session);
-        if (session.contextId !== undefined && !session.detaching) {
-          await session.cdp.evaluate(
+        const ctxId = session.contextId;
+        const navGen = session.navigationGeneration ?? 0;
+        if (isValidExecutionContextId(ctxId) && !session.detaching) {
+          await this.evaluateInIsolatedWorld(
+            session,
+            ctxId,
+            navGen,
             `globalThis.__GRAVITYBOX_ENGINE_V1__?.setShortcutEnabled(${enabled})`,
-            session.contextId
           );
         }
       }));
@@ -1886,15 +2096,24 @@ export class Controller {
       const effectiveHudLocale = this.effectiveHudLocale();
       await Promise.allSettled([...this.pages.values()].map(async session => {
         await this.refreshRegistration(session);
-        if (session.contextId !== undefined && !session.detaching) {
+        const ctxId = session.contextId;
+        const navGen = session.navigationGeneration ?? 0;
+        if (isValidExecutionContextId(ctxId) && !session.detaching) {
           if (enabled) {
             await this.ensureHudBridgeAttached(session);
-            await session.cdp.evaluate(
+            await this.evaluateInIsolatedWorld(
+              session,
+              ctxId,
+              navGen,
               `((globalThis.__GRAVITYBOX_BOOT__&&(globalThis.__GRAVITYBOX_BOOT__.hudEnabled=true)),globalThis.__GRAVITYBOX_ATTACH_HUD__?.(),globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(effectiveHudLocale)}),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true),globalThis.__GRAVITYBOX_HUD_V1__?.syncAllSessions?.())`,
-              session.contextId
             );
           } else {
-            await session.cdp.evaluate('((globalThis.__GRAVITYBOX_BOOT__&&(globalThis.__GRAVITYBOX_BOOT__.hudEnabled=false)),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(false))', session.contextId);
+            await this.evaluateInIsolatedWorld(
+              session,
+              ctxId,
+              navGen,
+              '((globalThis.__GRAVITYBOX_BOOT__&&(globalThis.__GRAVITYBOX_BOOT__.hudEnabled=false)),globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(false))',
+            );
           }
         }
       }));
@@ -1905,8 +2124,15 @@ export class Controller {
     return this.enqueueControl(async () => {
       if (this.paused || !this.pages.size) return;
       await Promise.allSettled([...this.pages.values()].map(async session => {
-        if (session.contextId !== undefined && !session.detaching) {
-          await session.cdp.evaluate(`globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage(${mode ? JSON.stringify(mode) : ''})`, session.contextId);
+        const ctxId = session.contextId;
+        const navGen = session.navigationGeneration ?? 0;
+        if (isValidExecutionContextId(ctxId) && !session.detaching) {
+          await this.evaluateInIsolatedWorld(
+            session,
+            ctxId,
+            navGen,
+            `globalThis.__GRAVITYBOX_ENGINE_V1__?.toggleLanguage(${mode ? JSON.stringify(mode) : ''})`,
+          );
         }
       }));
     });
@@ -1968,11 +2194,13 @@ export class Controller {
   async hasRunningAgentTask(): Promise<{ busy: boolean; checked?: boolean; reason?: string }> {
     let checked = false;
     for (const page of this.pages.values()) {
-      if (page.contextId === undefined) continue;
+      const pageCtxId = page.contextId;
+      if (!isValidExecutionContextId(pageCtxId) || page.detaching) continue;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const res = await Promise.race([
-          page.cdp.evaluate(
+          this.invokeIsolatedEvaluate(
+            page.cdp,
             `(() => {
               const engineState = globalThis.__GRAVITYBOX_ENGINE_V1__?.draftState?.();
               if (engineState?.generating) return { busy: true, checked: true, reason: ${JSON.stringify(this.t('controller.task.streaming_busy'))} };
@@ -2003,7 +2231,7 @@ export class Controller {
               if (stopBtn) return { busy: true, checked: true, reason: ${JSON.stringify(this.t('controller.task.agent_busy'))} };
               return { busy: false, checked: true };
             })()`,
-            page.contextId
+            pageCtxId
           ),
           new Promise<{ busy: boolean; checked: boolean }>(resolve => {
             timer = setTimeout(() => resolve({ busy: false, checked: false }), 600);
@@ -2025,12 +2253,13 @@ export class Controller {
     const agentTask=await this.hasRunningAgentTask();
     if(agentTask.busy)throw new Error(agentTask.reason?this.t('controller.preflight.reason_wait', { reason: agentTask.reason }):this.t('controller.preflight.task_wait'));
     for(const page of this.pages.values()){
-      if(page.contextId===undefined||page.detaching)continue;
+      const pageCtxId = page.contextId;
+      if(!isValidExecutionContextId(pageCtxId)||page.detaching)continue;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let state: { busy?: boolean } | undefined;
       try {
         state = await Promise.race([
-          page.cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__?.maintenanceState?.()', page.contextId),
+          this.invokeIsolatedEvaluate(page.cdp, 'globalThis.__GRAVITYBOX_ENGINE_V1__?.maintenanceState?.()', pageCtxId),
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1500); }),
         ]);
       } catch {

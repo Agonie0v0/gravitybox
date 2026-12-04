@@ -274,6 +274,7 @@ jobs:
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:
           DECISION: ${{ steps.audit.outputs.decision }}
+          FILES_MODIFIED: ${{ steps.audit.outputs.files_modified || 'false' }}
           GATE_PASSED: ${{ steps.gate.outputs.passed }}
           MERGED: ${{ steps.pr.outputs.merged || 'false' }}
         with:
@@ -286,11 +287,17 @@ jobs:
               (Array.isArray(report.expiring) && report.expiring.length > 0) ||
               (Array.isArray(report.newModelsRadar) && report.newModelsRadar.length > 0);
             const hasPageAlerts = Array.isArray(report.pageAlerts) && report.pageAlerts.length > 0;
+            const greenNotMerged =
+              process.env.DECISION === 'green_auto_merge' &&
+              process.env.FILES_MODIFIED === 'true' &&
+              process.env.MERGED !== 'true' &&
+              process.env.MERGED !== 'auto_queued';
             const needsIssue =
               process.env.DECISION === 'yellow_needs_review' ||
               process.env.DECISION === 'fetch_failed' ||
               hasPendingReviewItems ||
               hasPageAlerts ||
+              greenNotMerged ||
               process.env.GATE_PASSED !== 'true';
 
             const existing = await github.rest.issues.listForRepo({

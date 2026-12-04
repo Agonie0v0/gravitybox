@@ -20,6 +20,7 @@ import {
   translate,
   type ResolvedLocale,
 } from '../lib/i18n';
+import { UsageCacheCoordinator } from '../lib/usage-cache-state';
 import {
   backendRequest,
   getAppInfo,
@@ -58,6 +59,7 @@ import type {
   UsageSummaryReply,
 } from '../lib/types';
 import type { ToastMessage } from '../components/Toast';
+import { readStarPromptDismissed, writeStarPromptDismissed } from '../lib/starPrompt';
 
 export interface UpdateCheckState {
   status: 'idle' | 'checking' | 'upToDate' | 'available' | 'failed';
@@ -65,6 +67,7 @@ export interface UpdateCheckState {
   latestVersion?: string | null;
   releaseUrl?: string | null;
   publishedAt?: string | null;
+  changelog?: string | null;
   error?: string;
   checkedAt?: number;
 }
@@ -139,6 +142,11 @@ interface AppContextValue {
   activeSshHosts: string[];
   remoteSyncing: boolean;
   updateCheck: UpdateCheckState;
+  updateModalOpen: boolean;
+  openUpdateModal: () => void;
+  closeUpdateModal: () => void;
+  starPromptDismissed: boolean;
+  markStarClicked: () => void;
 
   quotaRefreshing: boolean;
   refreshingAccountIds: Set<string>;
@@ -158,13 +166,20 @@ interface AppContextValue {
     accountId?: string,
     startDate?: string,
     endDate?: string,
+    exactRange?: {
+      startSec: number;
+      endExclusiveSec: number;
+      cycleWindow?: '5h' | 'weekly';
+      cycleFamily?: string;
+      cycleResetTime?: string;
+    },
   ) => Promise<UsageSummaryReply | null>;
   fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
   applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
-  refreshRemoteEnvironments: (environmentId?: string) => Promise<void>;
-  refreshAllQuotas: (opts?: { silent?: boolean }) => Promise<void>;
-  refreshSingleAccountQuota: (id: string) => Promise<void>;
+  refreshRemoteEnvironments: (environmentId?: string, opts?: { rethrow?: boolean }) => Promise<void>;
+  refreshAllQuotas: (opts?: { silent?: boolean; rethrow?: boolean }) => Promise<void>;
+  refreshSingleAccountQuota: (id: string, opts?: { rethrow?: boolean }) => Promise<void>;
   toggleLocalization: (enable: boolean) => Promise<void>;
   toggleHud: (enable: boolean) => Promise<void>;
   openAntigravity: () => Promise<void>;
@@ -231,6 +246,15 @@ export function AppProvider({
   const [proxyInfo, setProxyInfo] = useState<ProxyInfo | null>(null);
   const [remoteSyncing, setRemoteSyncing] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckState>({ status: 'idle' });
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [starPromptDismissed, setStarPromptDismissed] = useState<boolean>(() => readStarPromptDismissed());
+
+  const openUpdateModal = useCallback(() => setUpdateModalOpen(true), []);
+  const closeUpdateModal = useCallback(() => setUpdateModalOpen(false), []);
+  const markStarClicked = useCallback(() => {
+    writeStarPromptDismissed();
+    setStarPromptDismissed(true);
+  }, []);
   const [configLoaded, setConfigLoaded] = useState(false);
 
   const [quotaRefreshing, setQuotaRefreshing] = useState(false);
@@ -248,16 +272,45 @@ export function AppProvider({
   const mountedRef = useRef(true);
   const updateCheckInFlightRef = useRef(false);
   const quotaRefreshLockRef = useRef(false);
+  const remoteSyncRevisionRef = useRef<string | number>(0);
+  remoteSyncRevisionRef.current = status.remoteSyncRevision ?? 0;
+  const usageCacheCoordinatorRef = useRef<UsageCacheCoordinator>(new UsageCacheCoordinator({ maxEntries: 24, ttlMs: 15_000 }));
 
   const environments = useMemo<EnvironmentNode[]>(() => {
-    const raw =
-      dashboard?.environments ??
-      status.environments ??
-      dashboard?.remoteSessions ??
-      status.remoteSessions ??
-      [];
+    const statusEnvs = Array.isArray(status.environments) ? status.environments : null;
+    const dashEnvs = Array.isArray(dashboard?.environments) ? dashboard.environments : null;
+    let raw: EnvironmentNode[] | undefined;
+    if (statusEnvs && dashEnvs) {
+      const statusInst = status.environmentsInstanceId;
+      const dashInst = dashboard?.environmentsInstanceId;
+      if (statusInst && dashInst && statusInst !== dashInst) {
+        raw = statusEnvs;
+      } else {
+        const statusRev = Number(status.environmentsRevision ?? -1);
+        const dashRev = Number(dashboard?.environmentsRevision ?? -1);
+        raw = (Number.isFinite(statusRev) && Number.isFinite(dashRev) && dashRev > statusRev)
+          ? dashEnvs
+          : statusEnvs;
+      }
+    } else {
+      raw =
+        statusEnvs ??
+        dashEnvs ??
+        dashboard?.remoteSessions ??
+        status.remoteSessions ??
+        [];
+    }
     return Array.isArray(raw) ? raw : [];
-  }, [dashboard?.environments, dashboard?.remoteSessions, status.environments, status.remoteSessions]);
+  }, [
+    dashboard?.environments,
+    dashboard?.environmentsInstanceId,
+    dashboard?.environmentsRevision,
+    dashboard?.remoteSessions,
+    status.environments,
+    status.environmentsInstanceId,
+    status.environmentsRevision,
+    status.remoteSessions,
+  ]);
 
   const sshEnvironments = useMemo<EnvironmentNode[]>(() => {
     return environments.filter((env) => {
@@ -433,11 +486,17 @@ export function AppProvider({
   );
 
   // VC-P1-31: Status fingerprint comparison avoids unnecessary full-tree re-renders
+  const quotaRefreshMinutesRef = useRef<number>(config.quotaRefreshMinutes);
+  useEffect(() => {
+    quotaRefreshMinutesRef.current = config.quotaRefreshMinutes;
+  }, [config.quotaRefreshMinutes]);
+
   const fetchStatus = useCallback(async (): Promise<boolean> => {
     try {
       const res = await backendRequest<{ ok?: boolean; status?: LiveStatus }>({
         command: 'status',
         includeTasks: false,
+        skipLiveQuotaProbe: quotaRefreshMinutesRef.current === 0,
       });
       if (!mountedRef.current) return true;
       setReachable(true);
@@ -459,7 +518,12 @@ export function AppProvider({
     async (_force = false, environmentId?: string): Promise<DashboardSummaryReply | null> => {
       try {
         const scoped = Boolean(environmentId && environmentId !== 'all');
-        const payload: Record<string, unknown> = { command: 'dashboard_summary' };
+        const coordinator = usageCacheCoordinatorRef.current;
+        const usageToken = scoped ? null : coordinator.beginDashboardRequest();
+        const payload: Record<string, unknown> = {
+          command: 'dashboard_summary',
+          skipLiveQuotaProbe: !_force && quotaRefreshMinutesRef.current === 0,
+        };
         if (scoped) {
           payload.environmentId = environmentId;
         }
@@ -468,8 +532,10 @@ export function AppProvider({
         setReachable(true);
         if (!scoped) {
           setDashboard(res);
-          if (res?.usage?.periods) {
-            setUsageByPeriod((prev) => ({ ...prev, ...res.usage!.periods }));
+          if (usageToken && res?.usage?.periods) {
+            const revision = res.usage.remoteSyncRevision ?? res.remoteSyncRevision ?? remoteSyncRevisionRef.current;
+            const acceptedPeriods = coordinator.commitDashboardPeriods(usageToken, res.usage.periods, revision);
+            if (Object.keys(acceptedPeriods).length) setUsageByPeriod(prev => ({ ...prev, ...acceptedPeriods }));
           }
         }
         return res;
@@ -519,39 +585,99 @@ export function AppProvider({
       accountId?: string,
       startDate?: string,
       endDate?: string,
+      exactRange?: {
+        startSec: number;
+        endExclusiveSec: number;
+        cycleWindow?: '5h' | 'weekly';
+        cycleFamily?: string;
+        cycleResetTime?: string;
+      },
     ): Promise<UsageSummaryReply | null> => {
-      setUsageLoading((prev) => ({ ...prev, [period]: true }));
-      try {
-        const isAllEnv = !environmentId || environmentId === 'all';
-        const isAllAcc = !accountId || accountId === 'all';
-        const cleanStart = (startDate ?? '').trim();
-        const cleanEnd = (endDate ?? '').trim();
-        const res = await backendRequest<UsageSummaryReply>({
-          command: 'usage_summary',
-          period,
-          ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
-          ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
-          ...(force ? { force: true } : {}),
-          ...(!isAllEnv ? { environmentId } : {}),
-          ...(!isAllAcc ? { accountId } : {}),
-        });
-        setReachable(true);
-        setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
-        if (period !== 'custom' && isAllEnv && isAllAcc) {
-          if (res?.periods) {
-            setUsageByPeriod((prev) => ({ ...prev, ...res.periods, [period]: res }));
-          } else if (res) {
-            setUsageByPeriod((prev) => ({ ...prev, [period]: res }));
-          }
+      const isAllEnv = !environmentId || environmentId === 'all';
+      const isAllAcc = !accountId || accountId === 'all';
+      const cleanStart = (startDate ?? '').trim();
+      const cleanEnd = (endDate ?? '').trim();
+      const hasExact =
+        period === 'custom' &&
+        Boolean(exactRange) &&
+        Number.isFinite(exactRange!.startSec) &&
+        Number.isFinite(exactRange!.endExclusiveSec) &&
+        exactRange!.endExclusiveSec > exactRange!.startSec;
+      const resolvedEnv = isAllEnv ? 'all' : environmentId;
+      const resolvedAcc = isAllAcc ? 'all' : accountId;
+      const periodToken =
+        period === 'custom'
+          ? hasExact
+            ? `custom:ts:${exactRange!.startSec}..${exactRange!.endExclusiveSec}`
+            : `custom:${cleanStart}..${cleanEnd}`
+          : period;
+      const cacheKey = isAllEnv && isAllAcc ? periodToken : `${periodToken}|env=${resolvedEnv}|acc=${resolvedAcc}`;
+      const currentRev = remoteSyncRevisionRef.current;
+
+      const coord = usageCacheCoordinatorRef.current;
+      if (!force) {
+        const fresh = coord.getFreshCache(cacheKey, currentRev);
+        if (fresh) {
+          return fresh;
         }
-        return res;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setUsageErrors((prev) => ({ ...prev, [period]: msg }));
-        return null;
-      } finally {
-        setUsageLoading((prev) => ({ ...prev, [period]: false }));
+        const existingFlight = coord.inFlight.get(cacheKey);
+        if (existingFlight) {
+          return existingFlight;
+        }
       }
+
+      const token = coord.beginRequest(cacheKey, period, force);
+      setUsageLoading((prev) => ({ ...prev, [period]: true }));
+      let run!: Promise<UsageSummaryReply | null>;
+      run = (async (): Promise<UsageSummaryReply | null> => {
+        try {
+          const res = await backendRequest<UsageSummaryReply>({
+            command: 'usage_summary',
+            period,
+            ...(hasExact
+              ? {
+                  startSec: exactRange!.startSec,
+                  endExclusiveSec: exactRange!.endExclusiveSec,
+                  ...(exactRange!.cycleWindow ? { cycleWindow: exactRange!.cycleWindow } : {}),
+                  ...(exactRange!.cycleFamily ? { cycleFamily: exactRange!.cycleFamily } : {}),
+                  ...(exactRange!.cycleResetTime ? { cycleResetTime: exactRange!.cycleResetTime } : {}),
+                }
+              : {
+                  ...(period === 'custom' && cleanStart ? { startDate: cleanStart } : {}),
+                  ...(period === 'custom' && cleanEnd ? { endDate: cleanEnd } : {}),
+                }),
+            ...(force ? { force: true } : {}),
+            ...(!isAllEnv ? { environmentId } : {}),
+            ...(!isAllAcc ? { accountId } : {}),
+          });
+          setReachable(true);
+          const revAfter = res?.remoteSyncRevision ?? res?.remote_sync_revision ?? remoteSyncRevisionRef.current;
+          const commit = coord.commitSuccess(token, res, {
+            isAllEnv,
+            isAllAcc,
+            remoteSyncRevision: revAfter,
+          });
+          if (!commit.accepted) {
+            return commit.latestCached;
+          }
+          setUsageErrors((prev) => ({ ...prev, [period]: undefined }));
+          if (Object.keys(commit.acceptedPeriods).length) {
+            setUsageByPeriod(prev => ({ ...prev, ...commit.acceptedPeriods }));
+          }
+          return commit.latestCached ?? res;
+        } catch (err) {
+          if (coord.isTokenCurrent(token)) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setUsageErrors((prev) => ({ ...prev, [period]: msg }));
+          }
+          return null;
+        } finally {
+          const stillLoading = coord.finishRequest(token, run);
+          setUsageLoading((prev) => ({ ...prev, [period]: stillLoading }));
+        }
+      })();
+      coord.inFlight.set(cacheKey, run);
+      return run;
     },
     [],
   );
@@ -576,12 +702,14 @@ export function AppProvider({
           } catch {
             // Ignore storage unavailable
           }
+          const hasApplicableWindowsUpdate = Boolean(res.hasUpdate) && res.windowsAssetAvailable !== false;
           setUpdateCheck({
-            status: res.hasUpdate ? 'available' : 'upToDate',
+            status: hasApplicableWindowsUpdate ? 'available' : 'upToDate',
             currentVersion: res.currentVersion,
             latestVersion: res.latestVersion ?? null,
             releaseUrl: res.releaseUrl ?? null,
             publishedAt: res.publishedAt ?? null,
+            changelog: res.changelog ?? null,
             checkedAt,
           });
         } else {
@@ -683,8 +811,13 @@ export function AppProvider({
   );
 
   const refreshRemoteEnvironments = useCallback(
-    async (environmentId?: string) => {
-      if (remoteSyncing || !reachable) return;
+    async (environmentId?: string, opts?: { rethrow?: boolean }) => {
+      if (remoteSyncing || !reachable) {
+        if (opts?.rethrow) {
+          throw new Error(reachable ? t('assistant_account.refresh_in_progress') : t('assistant_account.service_not_ready'));
+        }
+        return;
+      }
       setRemoteSyncing(true);
       try {
         await backendRequest({
@@ -697,11 +830,12 @@ export function AppProvider({
         showToast(locale === 'en' ? 'Remote SSH environments synced' : '已同步 SSH 远端配额与用量');
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+        if (opts?.rethrow) throw err;
       } finally {
         setRemoteSyncing(false);
       }
     },
-    [fetchAccounts, fetchDashboard, fetchStatus, locale, reachable, remoteSyncing, showToast],
+    [fetchAccounts, fetchDashboard, fetchStatus, locale, reachable, remoteSyncing, showToast, t],
   );
 
   const setLanguage = useCallback(
@@ -813,13 +947,15 @@ export function AppProvider({
       purpose: 'switch' | 'maintenance' = 'maintenance',
       preConfirmedBackgroundExit = false,
     ): Promise<{ closed: boolean; reason?: string }> => {
-      let outcome = await quitAntigravityAndWait(timeoutMs, preConfirmedBackgroundExit);
+      // Only when `preConfirmedBackgroundExit === true` (detachedOnly paths after explicit confirmation)
+      // should detached background daemons (`language_server` / `sidecar`) be included in close candidates.
+      let outcome = await quitAntigravityAndWait(timeoutMs, preConfirmedBackgroundExit, preConfirmedBackgroundExit);
       if (!outcome.closed && outcome.reason === 'background_resident' && !preConfirmedBackgroundExit) {
         const confirmed = await askBackgroundExitConfirmation('', purpose);
         if (!confirmed) {
           return { closed: false, reason: 'user_cancelled' };
         }
-        outcome = await quitAntigravityAndWait(timeoutMs, true);
+        outcome = await quitAntigravityAndWait(timeoutMs, true, false);
       }
       return { closed: outcome.closed, reason: outcome.reason };
     },
@@ -860,6 +996,8 @@ export function AppProvider({
         showToast(first.message, !first.ok);
       }
       scheduleTimer(() => void refreshAll(true), 1200);
+      // Re-inspect proxy running state after language_server finishes spawning
+      scheduleTimer(() => void fetchProxy(true), 3600);
     } catch (err) {
       showToast(
         t('assistant.safe_relaunch_failed', {
@@ -874,6 +1012,7 @@ export function AppProvider({
     activeSshHosts,
     askBackgroundExitConfirmation,
     askConfirm,
+    fetchProxy,
     locale,
     refreshAll,
     relaunching,
@@ -884,23 +1023,34 @@ export function AppProvider({
   ]);
 
   const openAntigravity = useCallback(async () => {
-    if (status.mode === 'debug-port-missing') {
+    const needsProxyRelaunch =
+      Boolean(proxyInfo?.effectiveUrl) &&
+      (proxyInfo?.runningState === 'missing' || proxyInfo?.runningState === 'mismatch');
+    if (status.mode === 'debug-port-missing' || needsProxyRelaunch) {
       await triggerSafeRelaunch();
       return;
     }
     try {
       await launchAntigravity();
       scheduleTimer(() => void fetchStatus(), 1500);
+      scheduleTimer(() => void fetchProxy(true), 2500);
     } catch (err) {
       showToast(err instanceof Error ? err.message : String(err), true);
     }
-  }, [fetchStatus, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
+  }, [fetchProxy, fetchStatus, proxyInfo?.effectiveUrl, proxyInfo?.runningState, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
 
-  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean }) => {
-    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) return;
+  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean; rethrow?: boolean }) => {
+    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) {
+      if (opts?.rethrow) {
+        throw new Error(reachable ? t('assistant_account.refresh_in_progress') : t('assistant_account.service_not_ready'));
+      }
+      return;
+    }
     const silent = Boolean(opts?.silent);
+    const rethrow = Boolean(opts?.rethrow);
     quotaRefreshLockRef.current = true;
     setQuotaRefreshing(true);
+    let taskFailureMessage = '';
     try {
       const start = await backendRequest<{ taskId?: string }>({ command: 'quota_refresh_start' });
       const taskId = start?.taskId;
@@ -919,19 +1069,19 @@ export function AppProvider({
           if (!list) continue;
           const task = list.tasks?.find((item) => item.id === taskId);
           if (!task || task.state !== 'running') {
-            if (!silent) {
-              if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
-                showToast(task.error || task.message || t('assistant.quota_refresh_incomplete'), true);
-              } else if (task?.message) {
-                showToast(task.message);
-              }
+            if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
+              taskFailureMessage = task.error || task.message || t('assistant.quota_refresh_incomplete');
+              if (!silent) showToast(taskFailureMessage, true);
+            } else if (!silent && task?.message) {
+              showToast(task.message);
             }
             completed = true;
             break;
           }
         }
-        if (!completed && mountedRef.current && !silent) {
-          showToast(t('assistant.quota_refresh_timeout'), true);
+        if (!completed && mountedRef.current) {
+          taskFailureMessage = t('assistant.quota_refresh_timeout');
+          if (!silent) showToast(taskFailureMessage, true);
         }
       } else {
         await backendRequest({ command: 'quota_refresh_all' });
@@ -939,10 +1089,14 @@ export function AppProvider({
       if (mountedRef.current) {
         await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
       }
+      if (taskFailureMessage && rethrow) {
+        throw new Error(taskFailureMessage);
+      }
     } catch (err) {
       if (mountedRef.current && !silent) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
+      if (rethrow) throw err;
     } finally {
       quotaRefreshLockRef.current = false;
       if (mountedRef.current) {
@@ -952,8 +1106,13 @@ export function AppProvider({
   }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, quotaRefreshing, reachable, showToast, t]);
 
   const refreshSingleAccountQuota = useCallback(
-    async (id: string) => {
-      if (!id || !reachable) return;
+    async (id: string, opts?: { rethrow?: boolean }) => {
+      if (!id || !reachable) {
+        if (opts?.rethrow) {
+          throw new Error(reachable ? t('assistant_account.invalid_id') : t('assistant_account.service_not_ready'));
+        }
+        return;
+      }
       setRefreshingAccountIds((prev) => new Set(prev).add(id));
       try {
         const res = await backendRequest<{ message?: string; notice?: string; standbyDeferred?: boolean }>({
@@ -965,6 +1124,7 @@ export function AppProvider({
         await Promise.all([fetchDashboard(true), fetchAccounts()]);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+        if (opts?.rethrow) throw err;
       } finally {
         setRefreshingAccountIds((prev) => {
           const next = new Set(prev);
@@ -973,7 +1133,7 @@ export function AppProvider({
         });
       }
     },
-    [fetchAccounts, fetchDashboard, reachable, showToast],
+    [fetchAccounts, fetchDashboard, reachable, showToast, t],
   );
 
   const interactiveSwitchAccount = useCallback(
@@ -1205,6 +1365,7 @@ export function AppProvider({
           cmd === 'remote_quota_refresh' ||
           cmd.startsWith('account_')
         ) {
+          usageCacheCoordinatorRef.current.invalidate();
           void fetchUsageRef.current('today', false);
         }
         if (cmd.startsWith('maintenance_')) {
@@ -1455,6 +1616,11 @@ export function AppProvider({
       activeSshHosts,
       remoteSyncing,
       updateCheck,
+      updateModalOpen,
+      openUpdateModal,
+      closeUpdateModal,
+      starPromptDismissed,
+      markStarClicked,
       quotaRefreshing,
       refreshingAccountIds,
       relaunching,
@@ -1519,6 +1685,11 @@ export function AppProvider({
       activeSshHosts,
       remoteSyncing,
       updateCheck,
+      updateModalOpen,
+      openUpdateModal,
+      closeUpdateModal,
+      starPromptDismissed,
+      markStarClicked,
       quotaRefreshing,
       refreshingAccountIds,
       relaunching,

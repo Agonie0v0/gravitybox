@@ -1,9 +1,10 @@
 import { Worker } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { withProcessLease } from './process-lock.js';
-import type { CustomDateRange, GenerationEvent, SyncReceipt, TokenUsageSummary } from './usage-types.js';
+import type { CustomDateRange, GenerationEvent, LocalSourceReceipt, SyncReceipt, TokenUsageSummary } from './usage-types.js';
 import type { ApiPricingEntry } from './pricing.js';
 import type { AggregateOptions, LedgerSnapshot } from './usage-aggregate.js';
 import { bt, getActiveLocale } from './i18n.js';
@@ -12,12 +13,20 @@ export type LedgerEvent = GenerationEvent & {
     ingested_at?: string;
 };
 /** The legacy JSON is a read-only recovery baseline; only changed rows enter the indexed store. */
-const LEDGER_IDLE_TTL_MS = 30_000;
+const LEDGER_IDLE_TTL_MS = 300_000;
 
 export class UsageLedger {
     readonly path: string;
     private worker: Worker | null = null;
     private idleTimer: NodeJS.Timeout | null = null;
+    private backfillTimer: NodeJS.Timeout | null = null;
+    private backfillPending = false;
+    private backfillQueued = false;
+    private backfillDeferredSinceMs: number | null = null;
+    private backfillRetryDelayMs = 120;
+    private backfillFailureCount = 0;
+    private closed = false;
+    private closedAndDrained = false;
     private pendingTerminate: Promise<void> | null = null;
     private workerQueue: Promise<unknown> = Promise.resolve();
     private inflight: {
@@ -98,7 +107,89 @@ export class UsageLedger {
         this.idleTimer.unref();
     }
 
+    private cancelIdleBackfill(): void {
+        if (this.backfillTimer) {
+            clearTimeout(this.backfillTimer);
+            this.backfillTimer = null;
+        }
+    }
+
+    private dispatchBackfillStep(): void {
+        if (this.closed || this.backfillQueued || !this.backfillPending) return;
+        if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+            this.backfillPending = false;
+            this.backfillDeferredSinceMs = null;
+            this.cancelIdleBackfill();
+            return;
+        }
+        this.cancelIdleBackfill();
+        this.backfillQueued = true;
+        this.backfillDeferredSinceMs = null;
+        void this.backfillEventIndexStep({ batchSize: 2000, timeBudgetMs: 25 })
+            .then(step => {
+                this.backfillQueued = false;
+                if (this.closed) return;
+                if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    this.backfillDeferredSinceMs = null;
+                    return;
+                }
+                if (step.ready) {
+                    this.backfillPending = false;
+                    this.backfillDeferredSinceMs = null;
+                    this.backfillFailureCount = 0;
+                    this.backfillRetryDelayMs = 300;
+                    return;
+                }
+                this.backfillFailureCount = 0;
+                this.backfillRetryDelayMs = 300;
+                if (!step.done && step.processed > 0) {
+                    this.scheduleIdleBackfill(40);
+                } else if (this.backfillPending && existsSync(this.stateDir) && existsSync(this.path)) {
+                    this.scheduleIdleBackfill(250);
+                }
+            })
+            .catch(() => {
+                this.backfillQueued = false;
+                if (this.closed || !this.backfillPending || !existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    return;
+                }
+                this.backfillFailureCount += 1;
+                if (this.backfillFailureCount <= 5) {
+                    const backoff = Math.min(5000, this.backfillRetryDelayMs * 2);
+                    this.backfillRetryDelayMs = backoff;
+                    this.scheduleIdleBackfill(backoff);
+                }
+            });
+    }
+
+    private scheduleIdleBackfill(delayMs = 300): void {
+        if (this.closed || !this.backfillPending || this.backfillQueued) return;
+        if (!existsSync(this.stateDir) || !existsSync(this.path)) {
+            this.backfillPending = false;
+            this.cancelIdleBackfill();
+            return;
+        }
+        this.cancelIdleBackfill();
+        this.backfillTimer = setTimeout(() => {
+            this.backfillTimer = null;
+            if (this.closed || this.inflight || this.backfillQueued || !this.backfillPending || !existsSync(this.stateDir) || !existsSync(this.path)) return;
+            this.dispatchBackfillStep();
+        }, delayMs);
+        this.backfillTimer.unref?.();
+    }
+
     private request<T>(operation: string, events?: LedgerEvent[], options?: unknown): Promise<T> {
+        if (this.closed) {
+            return Promise.reject(new Error('UsageLedger is closed'));
+        }
+        if (operation !== 'backfill-index-step') {
+            if (this.backfillPending && !this.backfillQueued && this.backfillDeferredSinceMs === null) {
+                this.backfillDeferredSinceMs = Date.now();
+            }
+            this.cancelIdleBackfill();
+        }
         const runWithTerminateBarrier = async (): Promise<T> => {
             if (this.pendingTerminate) await this.pendingTerminate;
             try {
@@ -108,7 +199,23 @@ export class UsageLedger {
             }
         };
         const execute = async (): Promise<T> => {
-            if (!['load', 'review', 'locks', 'receipts', 'version'].includes(operation)) {
+            if (operation === 'backfill-index-step') {
+                this.backfillDeferredSinceMs = null;
+                if (this.closed || !existsSync(this.stateDir) || !existsSync(this.path)) {
+                    this.backfillPending = false;
+                    return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
+                }
+                try {
+                    return await withProcessLease(this.path + '.lock', runWithTerminateBarrier);
+                } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT' && (!existsSync(this.stateDir) || !existsSync(this.path))) {
+                        this.backfillPending = false;
+                        return { done: true, processed: 0, ready: false, progressed: false } as unknown as T;
+                    }
+                    throw error;
+                }
+            }
+            if (!['load', 'review', 'locks', 'receipts', 'local-source-receipts', 'ledger-state', 'version'].includes(operation)) {
                 await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
                 return withProcessLease(this.path + '.lock', runWithTerminateBarrier);
             }
@@ -116,10 +223,45 @@ export class UsageLedger {
         };
         const next = this.workerQueue.catch(() => {}).then(execute);
         this.workerQueue = next.catch(() => {});
+        if (operation === 'aggregate' || operation === 'save') {
+            this.backfillPending = true;
+            this.backfillFailureCount = 0;
+            this.backfillRetryDelayMs = 300;
+        }
+        if (operation !== 'backfill-index-step') {
+            const starvedNow =
+                !this.closed &&
+                this.backfillPending &&
+                !this.backfillQueued &&
+                this.backfillDeferredSinceMs !== null &&
+                Date.now() - this.backfillDeferredSinceMs >= 1500 &&
+                existsSync(this.path);
+            if (starvedNow) {
+                this.dispatchBackfillStep();
+            } else {
+                void next.then(
+                    () => {
+                        if (!this.closed && this.backfillPending && !this.backfillQueued && !this.inflight) {
+                            const starved = this.backfillDeferredSinceMs !== null && (Date.now() - this.backfillDeferredSinceMs >= 1500);
+                            this.scheduleIdleBackfill(starved ? 20 : 300);
+                        }
+                    },
+                    () => {
+                        if (!this.closed && this.backfillPending && !this.backfillQueued && !this.inflight) {
+                            const starved = this.backfillDeferredSinceMs !== null && (Date.now() - this.backfillDeferredSinceMs >= 1500);
+                            this.scheduleIdleBackfill(starved ? 50 : 350);
+                        }
+                    }
+                );
+            }
+        }
         return next;
     }
 
     private performRequest<T>(operation: string, events?: LedgerEvent[], options?: unknown): Promise<T> {
+        if (this.closedAndDrained) {
+            return Promise.reject(new Error('UsageLedger is closed'));
+        }
         return new Promise((resolve, reject) => {
             let worker: Worker;
             try {
@@ -155,6 +297,15 @@ export class UsageLedger {
         price: any;
     }>> { return this.request('locks'); }
     receipts(): Promise<Record<string, SyncReceipt>> { return this.request('receipts'); }
+    localSourceReceipts(): Promise<Record<string, LocalSourceReceipt>> { return this.request('local-source-receipts'); }
+    ledgerState(): Promise<{
+        exists: boolean;
+        instanceId: string | null;
+        maxSeq: number;
+        rateRevision: number;
+        eventsCount: number;
+        localSourceReceipts: Record<string, LocalSourceReceipt>;
+    }> { return this.request('ledger-state'); }
     async saveLocks(
         entries: Record<string, {
             usd: number;
@@ -179,12 +330,19 @@ export class UsageLedger {
     aggregate(options: AggregateOptions): Promise<TokenUsageSummary & {
         ledger_snapshot: LedgerSnapshot;
     }> { return this.request('aggregate', undefined, options); }
+    backfillEventIndexStep(options?: { batchSize?: number; timeBudgetMs?: number }): Promise<{
+        done: boolean;
+        processed: number;
+        ready: boolean;
+        progressed?: boolean;
+    }> { return this.request('backfill-index-step', undefined, options); }
     events(options: {
         snapshot: LedgerSnapshot;
         period: string;
         query: string;
         offset: number;
         limit: number;
+        cursor?: string;
         targetEmail?: string;
         accountId?: string;
         environmentId?: string;
@@ -194,6 +352,8 @@ export class UsageLedger {
         total: number;
         offset: number;
         limit: number;
+        next_cursor: string | null;
+        has_more: boolean;
     }> { return this.request('events', undefined, options); }
     async purgeForkedClones(
         targets: Array<{ dbFile: string; excludedGenIndices: number[] }>
@@ -215,18 +375,29 @@ export class UsageLedger {
     }
     async save(
         events: LedgerEvent[],
-        options?: { billingPrices?: Record<string, ApiPricingEntry>; receipts?: SyncReceipt[] }
-    ): Promise<{ saved: number; locksWritten?: number; receiptsWritten?: number }> {
+        options?: {
+            billingPrices?: Record<string, ApiPricingEntry>;
+            receipts?: SyncReceipt[];
+            localSourceReceipts?: LocalSourceReceipt[];
+        }
+    ): Promise<{ saved: number; locksWritten?: number; receiptsWritten?: number; localSourceReceiptsWritten?: number }> {
         const eventList = Array.isArray(events) ? events : [];
         const receiptList = Array.isArray(options?.receipts) ? options.receipts : [];
-        if (eventList.length === 0 && receiptList.length === 0) {
-            return { saved: 0, locksWritten: 0, receiptsWritten: 0 };
+        const localSourceReceiptList = Array.isArray(options?.localSourceReceipts) ? options.localSourceReceipts : [];
+        if (eventList.length === 0 && receiptList.length === 0 && localSourceReceiptList.length === 0) {
+            return { saved: 0, locksWritten: 0, receiptsWritten: 0, localSourceReceiptsWritten: 0 };
         }
         return this.request('save', eventList, options);
     }
 
-    /** Drain queued ledger mutations up to `timeoutMs` and terminate the worker cleanly. */
-    async close(timeoutMs = 3000): Promise<void> {
+    private async drainAndTerminateWorker(timeoutMs: number, markClosed: boolean): Promise<void> {
+        if (markClosed) {
+            this.closed = true;
+        }
+        this.backfillPending = false;
+        this.backfillQueued = false;
+        this.backfillDeferredSinceMs = null;
+        this.cancelIdleBackfill();
         const waitMs = Math.max(0, Math.floor(timeoutMs));
         let queueTimer: NodeJS.Timeout | undefined;
         try {
@@ -239,6 +410,9 @@ export class UsageLedger {
             ]);
         } finally {
             if (queueTimer) clearTimeout(queueTimer);
+        }
+        if (markClosed) {
+            this.closedAndDrained = true;
         }
         this.destroyWorker();
         if (this.pendingTerminate) {
@@ -255,5 +429,16 @@ export class UsageLedger {
                 if (termTimer) clearTimeout(termTimer);
             }
         }
+    }
+
+    /** Recycle the active worker after an external restore while keeping the UsageLedger instance usable. */
+    async recycleWorker(timeoutMs = 1000): Promise<void> {
+        if (this.closed) return;
+        await this.drainAndTerminateWorker(timeoutMs, false);
+    }
+
+    /** Drain queued ledger mutations up to `timeoutMs` and terminate the worker cleanly. */
+    async close(timeoutMs = 3000): Promise<void> {
+        await this.drainAndTerminateWorker(timeoutMs, true);
     }
 }

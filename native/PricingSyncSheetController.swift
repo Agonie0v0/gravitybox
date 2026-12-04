@@ -156,7 +156,7 @@ private final class RetiredToggleButton: NSButton {
 }
 
 final class PricingSyncSheetController: NSObject, NSWindowDelegate {
-    private unowned let app: Assistant
+    private weak var app: Assistant?
     let sheet = SheetWindow(contentRect: NSRect(x: 0, y: 0, width: 648, height: 512), styleMask: [.titled], backing: .buffered, defer: false)
     private let statusIconBox = NSBox()
     private let statusIconView = NSImageView()
@@ -180,6 +180,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     private var retiredWidthConstraint: NSLayoutConstraint?
     private var lastPayload: [String: Any]?
     private var languageObserver: NSObjectProtocol?
+    private var isClosed = false
 
     private static let checkTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -230,13 +231,14 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             statusIconView.centerYAnchor.constraint(equalTo: statusIconBox.centerYAnchor)
         ])
 
+        subtitleLabel.isHidden = true
         let headerTextCol = vertical([titleLabel, subtitleLabel], spacing: 2)
         headerTextCol.detachesHiddenViews = true
+        headerTextCol.setContentHuggingPriority(.required, for: .vertical)
+        headerTextCol.setContentCompressionResistancePriority(.required, for: .vertical)
         headerTextCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        fillWidth(titleLabel, in: headerTextCol)
-        fillWidth(subtitleLabel, in: headerTextCol)
         summaryPill.setContentHuggingPriority(.required, for: .horizontal)
         summaryPill.setContentCompressionResistancePriority(.required, for: .horizontal)
 
@@ -303,7 +305,11 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         surface.addSubview(content)
         pin(content, to: surface)
         Design.applyControls(surface)
+        registerObservers()
+    }
 
+    private func registerObservers() {
+        guard languageObserver == nil else { return }
         languageObserver = NotificationCenter.default.addObserver(
             forName: L10n.didChangeNotification,
             object: nil,
@@ -319,13 +325,19 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         }
     }
 
-    deinit {
+    private func unregisterObservers() {
         if let languageObserver {
             NotificationCenter.default.removeObserver(languageObserver)
+            self.languageObserver = nil
         }
     }
 
+    deinit {
+        unregisterObservers()
+    }
+
     private func syncLocalizedChrome() {
+        guard !isClosed, app != nil else { return }
         let localizedTitle = L10n.t("pricing_sheet.title")
         sheet.title = localizedTitle
         titleLabel.stringValue = localizedTitle
@@ -581,8 +593,12 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             L10n.t("pricing_sheet.rate.input", ["rate": Self.fmtRate(inputRate)]),
             L10n.t("pricing_sheet.rate.cache_read", ["rate": Self.fmtRate(cachedRate)]),
         ]
-        if let cacheWriteRate, cacheWriteRate > 0 {
-            rateParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(cacheWriteRate)]))
+        if let cacheWriteRate {
+            if cacheWriteRate > 0 {
+                rateParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(cacheWriteRate)]))
+            } else if cacheWriteRate == 0 {
+                rateParts.append(L10n.t("pricing_sheet.rate.cache_write_free"))
+            }
         }
         rateParts.append(L10n.t("pricing_sheet.rate.output", ["rate": Self.fmtRate(outputRate)]))
         let fullRateText = rateParts.joined(separator: " \u{00B7} ")
@@ -591,9 +607,6 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         rateLabel.maximumNumberOfLines = 1
         rateLabel.lineBreakMode = .byTruncatingTail
         rateLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(720), for: .horizontal)
-        if rateParts.count >= 4 || fullRateText.count > 48 {
-            rateLabel.toolTip = fullRateText
-        }
 
         var trailingMetaViews: [NSView] = []
         if !rowMetaText.isEmpty {
@@ -630,11 +643,50 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             bottomRow = rateLabel
         }
 
-        let cardBody = vertical([topRow, bottomRow], spacing: 5)
+        var bodyRows: [NSView] = [topRow, bottomRow]
+        var tierSummaryParts: [String] = []
+        if let rawTiers = entry["contextTiers"] as? [[String: Any]], !rawTiers.isEmpty {
+            for tier in rawTiers {
+                let threshold = (tier["thresholdTokens"] as? NSNumber)?.intValue ?? 0
+                guard threshold > 0 else { continue }
+                let thresholdStr: String
+                if threshold >= 1_000_000 && threshold % 1_000_000 == 0 {
+                    thresholdStr = "\(threshold / 1_000_000)M"
+                } else if threshold >= 1_000 && threshold % 1_000 == 0 {
+                    thresholdStr = "\(threshold / 1_000)K"
+                } else {
+                    thresholdStr = "\(threshold)"
+                }
+                var tParts = [
+                    L10n.t("pricing_sheet.rate.input", ["rate": Self.fmtRate(doubleVal(tier, "input"))]),
+                    L10n.t("pricing_sheet.rate.cache_read", ["rate": Self.fmtRate(doubleVal(tier, "cached"))]),
+                ]
+                if tier["cacheWrite"] != nil {
+                    let tCw = doubleVal(tier, "cacheWrite")
+                    if tCw > 0 {
+                        tParts.append(L10n.t("pricing_sheet.rate.cache_write", ["rate": Self.fmtRate(tCw)]))
+                    } else if tCw == 0 {
+                        tParts.append(L10n.t("pricing_sheet.rate.cache_write_free"))
+                    }
+                }
+                tParts.append(L10n.t("pricing_sheet.rate.output", ["rate": Self.fmtRate(doubleVal(tier, "output"))]))
+                let tierText = L10n.t("pricing_sheet.rate.context_tier", [
+                    "threshold": thresholdStr,
+                    "rates": tParts.joined(separator: " \u{00B7} "),
+                ])
+                let tierLabel = text(tierText, size: 10.5, color: Design.secondary, wrap: true)
+                tierLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                bodyRows.append(tierLabel)
+                tierSummaryParts.append(tierText)
+            }
+        }
+
+        let cardBody = vertical(bodyRows, spacing: 5)
         for r in cardBody.arrangedSubviews { fillWidth(r, in: cardBody) }
         let card = makeCardBox(body: cardBody, alpha: alpha)
 
         var summaryLine = "\(key) [\(stateTitle)] \u{00B7} \(rateParts.joined(separator: " \u{00B7} "))"
+        if !tierSummaryParts.isEmpty { summaryLine += " \u{00B7} \(tierSummaryParts.joined(separator: " / "))" }
         if !dateText.isEmpty { summaryLine += " \u{00B7} \(dateText)" }
         if !sourceUrl.isEmpty { summaryLine += " \u{00B7} \(sourceUrl)" }
         if let av = availabilityBadge { summaryLine += " \u{00B7} [\(av.title)]" }
@@ -702,8 +754,8 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
 
     private static func stripDisplayTierSuffix(_ name: String) -> String {
         let patterns = [
-            "\\s*[（(]\\s*(?:extra[\\s-]*high|extra[\\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\\s*[）)]\\s*$",
-            "\\s+(?:extra[\\s-]*high|extra[\\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\\s*$"
+            "\\s*[（(]\\s*(?:tiered|extra[\\s_-]*high|extra[\\s_-]*low|x[\\s_-]*high|x[\\s_-]*low|extrahigh|extralow|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\\s*[）)]\\s*$",
+            "\\s+(?:tiered|extra[\\s_-]*high|extra[\\s_-]*low|x[\\s_-]*high|x[\\s_-]*low|extrahigh|extralow|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)\\s*$"
         ]
         var current = name.trimmingCharacters(in: .whitespacesAndNewlines)
         for pattern in patterns {
@@ -731,7 +783,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         guard !parsed.isEmpty else { return [] }
 
         let thinkingRegex = try? NSRegularExpression(
-            pattern: "^((?:gemini|claude|gpt|o[1-9]).+?)-(extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking)$",
+            pattern: "^((?:gemini|claude|gpt|o[1-9]\\d*).+?)(?:-(?:tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking))*-(extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking)$",
             options: [.caseInsensitive]
         )
         let orchIdRegex = try? NSRegularExpression(
@@ -786,9 +838,14 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             "medium": "Medium",
             "high": "High",
             "xhigh": "XHigh",
+            "x-high": "XHigh",
+            "xlow": "XLow",
+            "x-low": "XLow",
             "extra": "Extra",
             "extra-high": "Extra High",
+            "extrahigh": "Extra High",
             "extra-low": "Extra Low",
+            "extralow": "Extra Low",
             "max": "Max",
             "thinking": "Thinking",
         ]
@@ -1143,8 +1200,12 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             }
         }
 
-        let showSectionHeaders = !otherPlanKeys.isEmpty || (!groupedUnpriced.isEmpty && !currentPlanKeys.isEmpty)
-        appendPriceSection(currentPlanKeys, showSectionHeaders ? L10n.t("pricing_sheet.section.current") : nil)
+        let activeTierLabel = currentPlanKeys.compactMap { (modelCatalogState[$0]?["activeTier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty } ?? ""
+        let showSectionHeaders = !otherPlanKeys.isEmpty || (!groupedUnpriced.isEmpty && !currentPlanKeys.isEmpty) || (!activeTierLabel.isEmpty && !currentPlanKeys.isEmpty)
+        let currentSectionTitle = activeTierLabel.isEmpty
+            ? L10n.t("pricing_sheet.section.current")
+            : L10n.t("pricing_sheet.section.current_named", ["tier": activeTierLabel])
+        appendPriceSection(currentPlanKeys, showSectionHeaders ? currentSectionTitle : nil)
         appendPriceSection(otherPlanKeys, !otherPlanKeys.isEmpty ? L10n.t("pricing_sheet.section.other_tier") : nil)
 
         var retiredSummary: [String] = []
@@ -1209,9 +1270,9 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     func reloadFromBackend() {
-        guard !checking else { return }
+        guard !isClosed, !checking, let app else { return }
         app.bridge.send(["command": "api_pricing_get"]) { [weak self] result in
-            guard let self, self.sheet.isVisible else { return }
+            guard let self, !self.isClosed, self.sheet.isVisible else { return }
             if case .success(var payload) = result {
                 let status = payload["status"] as? [String: Any]
                 let statusSynced = status?["lastSyncSuccess"] as? Bool
@@ -1224,7 +1285,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func recheck() {
-        guard !checking else { return }
+        guard !isClosed, !checking, let app else { return }
         checking = true
         recheckBtn.setBusy(true, available: true)
         let appRef = app
@@ -1236,22 +1297,31 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             }
             guard let self else { return }
             self.checking = false
-            self.recheckBtn.setBusy(false, available: self.app.reachable)
+            self.recheckBtn.setBusy(false, available: self.app?.reachable ?? false)
+            guard !self.isClosed else { return }
             if case .success(let payload) = result {
                 self.apply(payload: payload)
             } else if case .failure(let err) = result {
-                self.app.showMessage(L10n.t("pricing_sheet.check_failed", ["error": err.localizedDescription]), error: true)
+                self.app?.showMessage(L10n.t("pricing_sheet.check_failed", ["error": err.localizedDescription]), error: true)
             }
         }
     }
 
     func show(in parent: NSWindow, payload: [String: Any], onDismiss: (() -> Void)? = nil) {
+        guard let app else { return }
+        isClosed = false
+        registerObservers()
         self.onDismiss = onDismiss
         retiredExpanded = false
         apply(payload: payload)
         if sheet.sheetParent == nil {
             app.presentRetainedSheet(controller: self, sheet: sheet, in: parent) { [weak self] _ in
-                self?.onDismiss?()
+                guard let self else { return }
+                self.isClosed = true
+                self.unregisterObservers()
+                let cb = self.onDismiss
+                self.onDismiss = nil
+                cb?()
             }
         }
         sheet.makeFirstResponder(nil)
@@ -1263,6 +1333,8 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func closeSheet() {
+        isClosed = true
+        unregisterObservers()
         sheet.sheetParent?.endSheet(sheet)
     }
 }

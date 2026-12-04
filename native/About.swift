@@ -6,7 +6,7 @@ final class AboutPage: NSObject {
 
     let versionPill: PillBadge
     let checkUpdateBtn: InlineRefreshButton
-    let installNowBtn = button(L10n.t("about.install_now", fallback: "立即更新"), target: nil, action: #selector(installAvailableUpdate))
+    let installNowBtn = button(L10n.t("about.view_update", fallback: "查看更新"), target: nil, action: #selector(openUpdateSheet))
     let cancelDownloadBtn = button(L10n.t("about.cancel_download", fallback: "取消下载"), target: nil, action: #selector(cancelActiveDownload))
     let releaseNotesBtn = button(L10n.t("about.release_notes", fallback: "更新日志 ↗"), target: nil, action: #selector(openReleasesPage))
     let updateStatusIcon = symbol("checkmark.seal.fill", size: 12, color: Design.secondary)
@@ -16,7 +16,8 @@ final class AboutPage: NSObject {
     let autoUpdateSwitch = DesignSwitch()
     let versionSpecLabel = text("", size: 12.5, weight: .medium, color: .labelColor)
     let revealDataBtn = button(L10n.t("about.reveal_data", fallback: "在访达中显示"), target: nil, action: #selector(revealDataFolder))
-    let githubReleasesBtn = button("GitHub ↗", target: nil, action: #selector(openReleasesPage))
+    let githubIssuesBtn = button("Issues", target: nil, action: #selector(openIssuesPage))
+    let githubStarBtn = DesignButton(title: "Star", target: nil, action: #selector(openRepositoryPage))
     private let heroActions = horizontal([], spacing: 8)
 
     init(app: Assistant) {
@@ -33,8 +34,15 @@ final class AboutPage: NSObject {
         releaseNotesBtn.target = self
         revealDataBtn.target = self
         revealDataBtn.controlSize = .small
-        githubReleasesBtn.target = self
-        githubReleasesBtn.controlSize = .small
+        githubIssuesBtn.target = self
+        githubIssuesBtn.controlSize = .small
+        githubStarBtn.target = self
+        githubStarBtn.bezelStyle = .rounded
+        githubStarBtn.isBordered = false
+        githubStarBtn.font = .systemFont(ofSize: 12, weight: .medium)
+        githubStarBtn.controlSize = .small
+        githubStarBtn.imagePosition = .imageLeading
+        refreshStarButtonAppearance()
 
         // 1. Hero & Update Card
         let iconBox = NSBox()
@@ -119,10 +127,14 @@ final class AboutPage: NSObject {
         versionSpecLabel.lineBreakMode = .byTruncatingMiddle
         versionSpecLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        #if NATIVE_UI_TEST
+        let displayStatePath = "~/Library/Application Support/GravityBox"
+        #else
         let displayStatePath = app.state.path.replacingOccurrences(
             of: FileManager.default.homeDirectoryForCurrentUser.path,
             with: "~"
         )
+        #endif
         let dataPathLabel = text(displayStatePath, size: 12, weight: .regular, color: Design.secondary)
         dataPathLabel.lineBreakMode = .byTruncatingMiddle
         dataPathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -157,21 +169,26 @@ final class AboutPage: NSObject {
         let specsInner = vertical([
             specRow(icon: "macwindow", tint: .systemIndigo, key: L10n.t("about.target_app", fallback: "目标应用"), right: versionSpecLabel),
             divider(),
-            specRow(icon: "folder", tint: .systemOrange, key: L10n.t("about.data_dir", fallback: "GravityBox 数据目录"), right: dataRight)
+            specRow(icon: "folder", tint: .systemTeal, key: L10n.t("about.data_dir", fallback: "GravityBox 数据目录"), right: dataRight)
         ], spacing: 11)
         for child in specsInner.arrangedSubviews { fillWidth(child, in: specsInner) }
         let specsCard = group([specsInner], inset: 14)
         specsCard.cornerRadius = Design.Radius.card
 
-        // 3. GitHub Releases Card
-        let releasesRow = settingRow(
-            icon: "shippingbox",
-            tint: Design.blue,
-            title: "GitHub Releases",
-            subtitle: "",
-            control: githubReleasesBtn
+        // 3. Open Source Repository Card
+        let projectButtons = horizontal([githubIssuesBtn, githubStarBtn], spacing: 6)
+        projectButtons.alignment = .centerY
+        projectButtons.setContentHuggingPriority(.required, for: .horizontal)
+        projectButtons.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let projectRow = settingRow(
+            icon: "star.fill",
+            tint: .systemOrange,
+            title: L10n.t("about.project.title", fallback: "GitHub 开源项目"),
+            subtitle: L10n.t("about.project.subtitle", fallback: "MIT 开源免费 · 若对你有帮助，欢迎点亮 Star 或提交反馈"),
+            control: projectButtons
         )
-        let projectCard = group([releasesRow], inset: 14)
+        let projectCard = group([projectRow], inset: 14)
         projectCard.cornerRadius = Design.Radius.card
 
         func sectionGroup(_ title: String, card: NSView) -> NSStackView {
@@ -186,9 +203,8 @@ final class AboutPage: NSObject {
         root.spacing = 12
         root.addArrangedSubview(heroCard)
         root.addArrangedSubview(sectionGroup(L10n.t("about.section.runtime", fallback: "运行信息"), card: specsCard))
-        root.addArrangedSubview(projectCard)
+        root.addArrangedSubview(sectionGroup(L10n.t("about.section.open_source", fallback: "开源与支持"), card: projectCard))
         fillWidth(heroCard, in: root)
-        fillWidth(projectCard, in: root)
 
         view = scrollPage(root)
         Design.applyControls(view)
@@ -339,14 +355,14 @@ final class AboutPage: NSObject {
             updateStatusIcon.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)
             updateStatusIcon.contentTintColor = Design.blue
             setUpdateStatus(L10n.t("about.status.available", ["tag": release.tagName], fallback: "发现新版本 \(release.tagName)"), color: .labelColor)
-            updateMetaLabel.stringValue = release.publishedDate.isEmpty ? "" : L10n.t("about.status.published_at", ["date": release.publishedDate], fallback: "发布于 \(release.publishedDate)")
-            updateMetaLabel.isHidden = updateMetaLabel.stringValue.isEmpty
+            updateMetaLabel.stringValue = ""
+            updateMetaLabel.isHidden = true
             checkUpdateBtn.isHidden = true
-            installNowBtn.title = L10n.t("about.install_now", fallback: "立即更新")
+            installNowBtn.title = L10n.t("about.view_update", fallback: "查看更新")
             installNowBtn.isEnabled = true
             installNowBtn.isHidden = false
             cancelDownloadBtn.isHidden = true
-            releaseNotesBtn.isHidden = false
+            releaseNotesBtn.isHidden = true
         case .downloading(let release):
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
@@ -359,23 +375,25 @@ final class AboutPage: NSObject {
             }
             updateMetaLabel.isHidden = false
             checkUpdateBtn.isHidden = true
-            installNowBtn.isHidden = true
+            installNowBtn.title = L10n.t("about.view_progress", fallback: "查看进度")
+            installNowBtn.isEnabled = true
+            installNowBtn.isHidden = false
             cancelDownloadBtn.isEnabled = true
             cancelDownloadBtn.isHidden = false
-            releaseNotesBtn.isHidden = false
+            releaseNotesBtn.isHidden = true
         case .readyToInstall(let release, _):
             statusLine.isHidden = false
-            updateStatusIcon.image = NSImage(systemSymbolName: "checkmark.diamond.fill", accessibilityDescription: nil)
-            updateStatusIcon.contentTintColor = .systemGreen
+            updateStatusIcon.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: nil)
+            updateStatusIcon.contentTintColor = Design.blue
             setUpdateStatus(L10n.t("about.status.ready", ["tag": release.tagName], fallback: "\(release.tagName) 更新包已就绪"), color: .labelColor)
-            updateMetaLabel.stringValue = L10n.t("about.status.verified_meta", fallback: "已校验")
-            updateMetaLabel.isHidden = false
+            updateMetaLabel.stringValue = ""
+            updateMetaLabel.isHidden = true
             checkUpdateBtn.isHidden = true
-            installNowBtn.title = L10n.t("about.install_now", fallback: "立即更新")
+            installNowBtn.title = L10n.t("about.view_update", fallback: "查看更新")
             installNowBtn.isEnabled = true
             installNowBtn.isHidden = false
             cancelDownloadBtn.isHidden = true
-            releaseNotesBtn.isHidden = false
+            releaseNotesBtn.isHidden = true
         case .installing(let release):
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "wrench.and.screwdriver.fill", accessibilityDescription: nil)
@@ -388,7 +406,7 @@ final class AboutPage: NSObject {
             installNowBtn.isEnabled = false
             installNowBtn.isHidden = false
             cancelDownloadBtn.isHidden = true
-            releaseNotesBtn.isHidden = false
+            releaseNotesBtn.isHidden = true
         case .failed(let message):
             statusLine.isHidden = false
             updateStatusIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
@@ -404,21 +422,45 @@ final class AboutPage: NSObject {
         }
     }
 
+    func refreshStarButtonAppearance() {
+        let dismissed = app.configuration.value.starPromptDismissed
+        if dismissed {
+            githubStarBtn.image = nil
+            githubStarBtn.softAccentTint = nil
+            githubStarBtn.softAccentForeground = nil
+        } else {
+            let starImg = NSImage(systemSymbolName: "star.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold))
+            starImg?.isTemplate = true
+            githubStarBtn.image = starImg
+            githubStarBtn.softAccentTint = UpdateSheetController.starWarmTint
+            githubStarBtn.softAccentForeground = UpdateSheetController.starWarmForeground
+        }
+        githubStarBtn.setAccessibilityLabel(L10n.t("about.project.star_a11y"))
+        githubStarBtn.invalidateIntrinsicContentSize()
+        githubStarBtn.needsDisplay = true
+    }
+
     func update() {
         refreshSpecs()
         refreshUpdateState()
+        refreshStarButtonAppearance()
     }
 
     @objc func checkForUpdates() {
         app.updateManager.checkForUpdates(silent: false)
     }
 
-    @objc func installAvailableUpdate() {
-        guard let release = app.updateManager.availableRelease else {
+    @objc func openUpdateSheet() {
+        guard app.updateManager.availableRelease != nil else {
             checkForUpdates()
             return
         }
-        app.updateManager.installRelease(release)
+        app.presentUpdateSheet()
+    }
+
+    @objc func installAvailableUpdate() {
+        openUpdateSheet()
     }
 
     @objc func cancelActiveDownload() {
@@ -444,11 +486,23 @@ final class AboutPage: NSObject {
         NSWorkspace.shared.activateFileViewerSelecting([app.state])
     }
 
+    static let repositoryPageURL = URL(string: "https://github.com/Enzoo404/gravitybox")!
+    static let issuesPageURL = URL(string: "https://github.com/Enzoo404/gravitybox/issues")!
+
     @objc func openReleasesPage() {
         if let release = app.updateManager.availableRelease {
             NSWorkspace.shared.open(release.htmlURL)
         } else {
             NSWorkspace.shared.open(AppUpdateManager.releasesPageURL)
         }
+    }
+
+    @objc func openIssuesPage() {
+        NSWorkspace.shared.open(Self.issuesPageURL)
+    }
+
+    @objc func openRepositoryPage() {
+        app.recordStarPromptClicked()
+        NSWorkspace.shared.open(Self.repositoryPageURL)
     }
 }

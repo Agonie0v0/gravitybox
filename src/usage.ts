@@ -1,7 +1,7 @@
 import { ALLOWED_DATA_DIRECTORY_NAMES, type DataDirectoryName } from './application-target.js';
 import { lstat, readFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import { atomicJson, atomicText } from './files.js';
@@ -14,12 +14,14 @@ import {
 import { createModelQueryMatcher, formatLocalDate, isUnpricedZeroSentinel, type LedgerSnapshot } from './usage-aggregate.js';
 import { UsageLedger, type LedgerEvent } from './usage-ledger.js';
 import { extractThinkingEffort, normalizeThinkingEffort } from './model-identity.js';
-import { computeEventOutputTps, roundOutputTps } from './usage-speed.js';
+import { computeEventOutputTps, formatCustomRangeCacheKey, roundOutputTps } from './usage-speed.js';
 import {
+  DEFAULT_API_PRICES,
   DEFAULT_PRICING_FEED_URLS,
   PRICING_METADATA,
   calculateEstimatedUsd,
   canonicalActivePricingKeys,
+  computeActivePricingWindowSignature,
   resolveContextTierPricing,
   resolvePricingFromTable,
   type ApiPricing,
@@ -42,6 +44,7 @@ import {
   type GenerationEvent,
   type HourlyTokenUsage,
   type KnownEnvironmentContext,
+  type LocalSourceReceipt,
   type ModelTokenUsage,
   type SyncReceipt,
   type TokenUsagePeriod,
@@ -100,12 +103,9 @@ export class UsageStatsManager {
   private dataDirectoryNames: readonly DataDirectoryName[];
   private pricingCachePath: string;
   public lastDiscoveredDatabaseCount = 0;
-  private inFlight?: Promise<TokenUsageSummary>;
-  private inFlightForced = false;
-  private inFlightAccountKey = 'all';
-  private inFlightEnvironmentKey = 'all';
-  private inFlightCustomRangeKey = '';
-  private pendingForced?: Promise<TokenUsageSummary>;
+  private inFlightByKey = new Map<string, { promise: Promise<TokenUsageSummary>; forced: boolean }>();
+  private pendingForcedByKey = new Map<string, Promise<TokenUsageSummary>>();
+  private scanInFlight?: { promise: Promise<void>; forced: boolean };
   private pricingMutation?: Promise<unknown>;
   private pricingRevalueApplying?: Promise<void>;
   private ledgerSaveQueue: Promise<unknown> = Promise.resolve();
@@ -117,6 +117,8 @@ export class UsageStatsManager {
   private fileCache = new Map<string, FileCacheEntry>();
   private totalCachedEvents = 0;
   private lastScanMappingEpoch = getModelMappingEpoch();
+  private archivedLedgerFlushedStamp = '';
+  private rateLocksRevision = 0;
 
   private persistCachePath?: string;
   private persistLoaded = false;
@@ -132,6 +134,13 @@ export class UsageStatsManager {
   private usageLedgerEvents = new Map<string, LedgerEvent>();
   private legacyKeyIndex = new Map<string, Set<string>>();
   private pendingLedgerEvents = new Map<string, LedgerEvent>();
+  private committedLocalSourceReceipts = new Map<string, LocalSourceReceipt>();
+  private pendingLocalSourceReceipts = new Map<string, LocalSourceReceipt>();
+  private loadedLedgerFileIdentity: string | null = null;
+  private loadedLedgerInstanceId: string | null = null;
+  private loadedLedgerMaxSeq = 0;
+  private loadedLedgerRateRevision = 0;
+  private loadedLedgerEventsCount = 0;
   private pendingForkedClonePurges = new Map<string, Set<number>>();
   private largeLedger = false;
   private largeLedgerBaselinePresent = false;
@@ -153,6 +162,27 @@ export class UsageStatsManager {
     liveFiles: string[];
     lastDiscoveredDatabaseCount: number;
   } | null = null;
+  private lastSmallScanCache: {
+    scannedAtMs: number;
+    allEvents: GenerationEvent[];
+    liveEventsCount: number;
+    dbPaths: string[];
+    archivedDbCount: number;
+    lastDiscoveredDatabaseCount: number;
+    cachedDatabasesCount: number;
+    generationsScanned: number;
+    skippedLargeRecords: number;
+    failedDatabasesCount: number;
+    diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']>;
+    allCacheHits: boolean;
+    archivedStampParts: string[];
+    remoteSyncRevision: number;
+    mappingEpoch: number;
+    eventsDigest: string;
+    rateLocksRevision: number;
+    pricingRevision: string;
+  } | null = null;
+  private readonly memoryCursorKey = randomBytes(32);
   private knownAccounts: Array<{ id: string; email: string; name?: string | null }> = [];
   private remoteSyncRevision = 0;
   private onlineRemoteEnvironments: KnownEnvironmentContext[] = [];
@@ -212,8 +242,9 @@ export class UsageStatsManager {
     this.pricingCachePath = join(stateDir, 'api_pricing.json');
     this.remotePricingCachePath = join(stateDir, 'remote_pricing.json');
     this.pricingSyncStatePath = join(stateDir, 'pricing-sync-status.json');
-    this.remotePricingUrl = options?.remotePricingUrl ?? process.env.GRAVITYBOX_PRICING_FEED_URL ?? 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json';
-    this.customRemoteUrlConfigured = Boolean(options?.remotePricingUrl || process.env.GRAVITYBOX_PRICING_FEED_URL);
+    const envRemotePricingUrl = process.env.GRAVITYBOX_PRICING_FEED_URL?.trim() || undefined;
+    this.remotePricingUrl = options?.remotePricingUrl ?? envRemotePricingUrl ?? 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json';
+    this.customRemoteUrlConfigured = Boolean(options?.remotePricingUrl || envRemotePricingUrl);
     this.fallbackPricingUrls = options?.fallbackPricingUrls ?? DEFAULT_PRICING_FEED_URLS;
     this.autoRemotePricingSync = false;
     if (pathsEqual(this.geminiDir, defaultGeminiDir) && pathsEqual(stateDir, defaultStateDir)) {
@@ -233,12 +264,25 @@ export class UsageStatsManager {
     await this.ensureSyncStateLoaded();
     return now >= this.nextAutoSyncAt;
   }
+  resetRemotePricingFailureCooldown(): boolean {
+    if (!this.lastCheckSuccess && this.lastCheckAt > this.lastRemoteSyncAt && this.nextAutoSyncAt > 0) {
+      this.nextAutoSyncAt = 0;
+      return true;
+    }
+    return false;
+  }
   getLastPricingCheckAt(): number { return Math.max(this.lastCheckAt, this.lastRemoteSyncAt); }
   setOnPricingUpdated(hook: ((info: { version?: string; healedCount?: number }) => void) | undefined) {
     this.onPricingUpdatedHook = hook;
   }
-  getPricingRevision(): string {
-    return `${this.lastSyncedVersion || PRICING_METADATA.version}|${this.lastSyncedUpdatedAt || PRICING_METADATA.updatedAt}|${this.lastSyncedSha256}|${this.pricingRevisionSeq}`;
+  private lastBillingPricingTable: Record<string, ApiPricingEntry> | null = null;
+
+  getPricingRevision(nowSec = Math.floor(Date.now() / 1000)): string {
+    const windowSig = computeActivePricingWindowSignature(
+      this.lastBillingPricingTable ?? DEFAULT_API_PRICES,
+      nowSec
+    );
+    return `${this.lastSyncedVersion || PRICING_METADATA.version}|${this.lastSyncedUpdatedAt || PRICING_METADATA.updatedAt}|${this.lastSyncedSha256}|${this.pricingRevisionSeq}|${windowSig}`;
   }
   async hydratePricingCatalog(): Promise<void> {
     await this.ensureSyncStateLoaded();
@@ -293,13 +337,22 @@ export class UsageStatsManager {
 
   private getSummaryCacheKey(accountId?: string, environmentId?: string, customRange?: CustomDateRange): string {
     const base = `${accountId || 'all'}|env:${environmentId || 'all'}`;
-    return customRange ? `${base}|custom:${customRange.startDate}:${customRange.endDate}` : base;
+    return customRange ? `${base}|${formatCustomRangeCacheKey(customRange)}` : base;
   }
 
   private clearSummaryCache(): void {
     this.cachedSummariesByAccount.clear();
     this.lastAggregationKeysByAccount.clear();
     this.customSummaryKeysOrder = [];
+  }
+
+  private invalidateScanBaselines(options?: { resetArchivedFlush?: boolean }): void {
+    this.lastLargeLedgerScanAtMs = 0;
+    this.lastLargeLedgerScanMeta = null;
+    this.lastSmallScanCache = null;
+    if (options?.resetArchivedFlush) {
+      this.archivedLedgerFlushedStamp = '';
+    }
   }
 
   private setSummaryCacheEntry(
@@ -329,6 +382,55 @@ export class UsageStatsManager {
     }
   }
 
+  private touchCustomSummaryCacheOrder(cacheKey: string): void {
+    if (!cacheKey.includes('|custom:')) return;
+    this.customSummaryKeysOrder = this.customSummaryKeysOrder.filter(k => k !== cacheKey);
+    this.customSummaryKeysOrder.push(cacheKey);
+  }
+
+  private buildLargeLedgerAggregationKey(
+    revision: string,
+    pricingWindowSig: string,
+    rawPricing: Record<string, ApiPricingEntry>,
+    accKey: string,
+    envKey: string,
+    skippedLargeRecords: number,
+    customKey: string
+  ): string {
+    return JSON.stringify([
+      revision,
+      this.calendarKey(),
+      pricingWindowSig,
+      rawPricing,
+      accKey,
+      envKey,
+      this.knownAccounts,
+      this.remoteSyncRevision,
+      this.onlineRemoteEnvSig,
+      skippedLargeRecords,
+      customKey,
+    ]);
+  }
+
+  private async syncLoadedLedgerWatermarks(): Promise<void> {
+    if (!this.usageLedgerLoaded || !this.loadedLedgerInstanceId) return;
+    try {
+      const state = await this.ledger.ledgerState();
+      if (!state.exists || state.instanceId !== this.loadedLedgerInstanceId) return;
+      if (
+        state.maxSeq >= this.loadedLedgerMaxSeq &&
+        state.rateRevision >= this.loadedLedgerRateRevision &&
+        (this.largeLedger || state.eventsCount >= this.loadedLedgerEventsCount)
+      ) {
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
+        this.loadedLedgerEventsCount = state.eventsCount;
+      }
+    } catch {
+      // ignore transient watermark refresh failures
+    }
+  }
+
   private runSerializedLedgerSave<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.ledgerSaveQueue.catch(() => {}).then(async () => {
       while (this.pricingRevalueApplying) {
@@ -342,10 +444,13 @@ export class UsageStatsManager {
 
   private async mutateHistoricalPricing<T>(operation: () => Promise<T>): Promise<T> {
     while (this.pricingMutation) await this.pricingMutation.catch(() => {});
-    const pendingRead = this.inFlight;
+    const pendingReads = [
+      ...Array.from(this.inFlightByKey.values(), entry => entry.promise),
+      ...(this.scanInFlight ? [this.scanInFlight.promise] : []),
+    ];
     const pendingLocks = this.rateLocksLoading;
     const work = (async () => {
-      if (pendingRead) await pendingRead.catch(() => {});
+      if (pendingReads.length > 0) await Promise.allSettled(pendingReads);
       if (pendingLocks) await pendingLocks.catch(() => {});
       const prevSave = this.ledgerSaveQueue;
       let releaseApply!: () => void;
@@ -373,9 +478,14 @@ export class UsageStatsManager {
         prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
       this.rateLocksLoaded = false;
       this.rateLocksFileFatal = false;
+      this.rateLocksDirty = false;
       this.rateLocks = Object.create(null);
+      this.rateLocksRevision++;
+      this.pricingRevisionSeq++;
       this.pendingRemovedLockKeys.clear();
-      this.clearSummaryCache(); this.snapshots.clear();
+      this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
+      this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
+      this.onPricingUpdatedHook?.({ version: this.lastSyncedVersion || PRICING_METADATA.version });
       return result;
     });
   }
@@ -383,8 +493,10 @@ export class UsageStatsManager {
   async restoreRevalueHistory(previewId: string, confirmed = false) {
     return this.mutateHistoricalPricing(async () => {
       const result = await this.ledger.revalue({ action: 'restore', previewId, confirmed, prices: await this.getBillingPricingTable(), accounts: [], now: Math.floor(Date.now() / 1000) });
-      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocks = Object.create(null); this.pendingRemovedLockKeys.clear();
-      this.clearSummaryCache(); this.snapshots.clear();
+      this.rateLocksLoaded = false; this.rateLocksFileFatal = false; this.rateLocksDirty = false; this.rateLocks = Object.create(null); this.rateLocksRevision++; this.pricingRevisionSeq++; this.pendingRemovedLockKeys.clear();
+      this.clearSummaryCache(); this.invalidateScanBaselines(); this.snapshots.clear();
+      this.loadedLedgerRateRevision = (await this.ledger.ledgerState().catch(() => null))?.rateRevision ?? this.loadedLedgerRateRevision;
+      this.onPricingUpdatedHook?.({ version: this.lastSyncedVersion || PRICING_METADATA.version });
       return result;
     });
   }
@@ -468,12 +580,13 @@ export class UsageStatsManager {
     const profiles: ApiPricing[] = [];
     const profileMap = new Map<string, number>();
     const getProfileIndex = (price: ApiPricing): number => {
-      const key = JSON.stringify(price);
+      const { intervals: _intervals, ...compactPrice } = price as ApiPricing & { intervals?: unknown };
+      const key = JSON.stringify(compactPrice);
       let idx = profileMap.get(key);
       if (idx === undefined) {
         idx = profiles.length;
         profileMap.set(key, idx);
-        profiles.push(price);
+        profiles.push(compactPrice);
       }
       return idx;
     };
@@ -488,6 +601,7 @@ export class UsageStatsManager {
     for (const key of removeKeys) {
       this.pendingRemovedLockKeys.delete(key);
     }
+    await this.syncLoadedLedgerWatermarks();
   }
 
   private lockedCost(event: GenerationEvent, price: ApiPricing | null): number | null {
@@ -502,6 +616,7 @@ export class UsageStatsManager {
         const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, existing.price, cw);
         if (!this.rateLocks[event.event_key!] || this.rateLocks[event.event_key!]!.usd !== usd) {
           this.rateLocks[event.event_key!] = { usd, price: existing.price };
+          this.rateLocksRevision++;
           this.pendingRemovedLockKeys.delete(event.event_key!);
           this.rateLocksDirty = true;
         }
@@ -509,10 +624,17 @@ export class UsageStatsManager {
       }
     }
     const effectivePrice = price ? resolveContextTierPricing(price, event.input_tokens + event.cached_tokens + cw) : null;
-    if (!price || !effectivePrice || (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))) return null;
+    if (
+      !price ||
+      isUnpricedZeroSentinel(price) ||
+      !effectivePrice ||
+      (cw > 0 && (!Number.isFinite(effectivePrice.cacheWrite) || effectivePrice.cacheWrite! < 0))
+    ) return null;
     const usd = calculateEstimatedUsd(event.input_tokens, event.output_tokens, event.cached_tokens, price, cw);
     if (event.event_key) {
-      this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(price) };
+      const { intervals: _intervals, ...compactPrice } = price as ApiPricing & { intervals?: unknown };
+      this.rateLocks[event.event_key] = { usd, price: this.cachedPriceRef(compactPrice) };
+      this.rateLocksRevision++;
       this.pendingRemovedLockKeys.delete(event.event_key);
       this.rateLocksDirty = true;
     }
@@ -526,6 +648,7 @@ export class UsageStatsManager {
     this.cancelRead();
     this.dataDirectoryNames = nextNames;
     this.clearSummaryCache();
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
     this.discoveredStats.clear();
     const defaultGeminiDir = join(homedir(), '.gemini');
     const defaultStateDir = defaultGravityBoxStateDir();
@@ -549,9 +672,32 @@ export class UsageStatsManager {
       }
     }
     if (this.totalCachedEvents > 50_000) {
+      const canCompactToFingerprint = Boolean(this.largeLedger && !this.ledgerUnavailable && this.largeLedgerBaselinePresent);
       for (const [key, value] of this.fileCache) {
         if (this.totalCachedEvents <= 50_000) break;
-        if (key !== dbPath) {
+        if (key === dbPath || value.events.length === 0) continue;
+        const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
+        const isCommitted = Boolean(
+          resolvedSourceId &&
+          this.isLocalSourceFingerprintCommitted({
+            sourceId: resolvedSourceId,
+            mtimeMs: value.mtimeMs,
+            size: value.size,
+            walMtimeMs: value.walMtimeMs,
+            walSize: value.walSize,
+            projectionVersion: value.projectionVersion ?? 0,
+          })
+        );
+        if (canCompactToFingerprint && resolvedSourceId && isCommitted && isFileCacheEntryReusable(value)) {
+          this.totalCachedEvents -= value.events.length;
+          this.fileCache.set(key, {
+            ...value,
+            events: [],
+            sourceId: resolvedSourceId,
+            ledgerFlushed: true,
+          });
+          this.fileCacheDirty = true;
+        } else {
           this.fileCache.delete(key);
           this.totalCachedEvents -= value.events.length;
         }
@@ -561,6 +707,133 @@ export class UsageStatsManager {
     this.totalCachedEvents += entry.events.length;
   }
 
+  private isLocalSourceFingerprintCommitted(fp: {
+    sourceId: string;
+    mtimeMs: number;
+    size: number;
+    walMtimeMs: number;
+    walSize: number;
+    projectionVersion: number;
+  }): boolean {
+    if (!fp.sourceId || this.ledgerUnavailable) return false;
+    const rec = this.committedLocalSourceReceipts.get(fp.sourceId);
+    if (!rec) return false;
+    return (
+      rec.mtime_ms === fp.mtimeMs &&
+      rec.size === fp.size &&
+      rec.wal_mtime_ms === fp.walMtimeMs &&
+      rec.wal_size === fp.walSize &&
+      rec.projection_version === fp.projectionVersion
+    );
+  }
+
+  private async readCurrentLedgerFileIdentity(): Promise<string | null> {
+    try {
+      const st = await lstat(this.ledger.path);
+      return `${st.dev}:${st.ino}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private resetInMemoryLedgerForExternalRestore(fileIdentity: string | null): void {
+    this.usageLedgerLoaded = false;
+    this.largeLedger = false;
+    this.largeLedgerBaselinePresent = false;
+    this.clearLedgerEventsMap();
+    this.pendingLedgerEvents.clear();
+    this.pendingLocalSourceReceipts.clear();
+    this.usageLedgerDirty = false;
+    this.rateLocksLoaded = false;
+    this.rateLocks = Object.create(null);
+    this.pendingRemovedLockKeys.clear();
+    this.rateLocksDirty = false;
+    this.snapshots.clear();
+    this.clearSummaryCache();
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
+    this.committedLocalSourceReceipts.clear();
+    this.lastLargeLedgerScanMeta = null;
+    this.lastSmallScanCache = null;
+    this.loadedLedgerFileIdentity = fileIdentity;
+    this.loadedLedgerInstanceId = null;
+    this.loadedLedgerMaxSeq = 0;
+    this.loadedLedgerRateRevision = 0;
+    this.loadedLedgerEventsCount = 0;
+  }
+
+  private async refreshCommittedLocalSourceReceipts(): Promise<void> {
+    const fileIdentity = await this.readCurrentLedgerFileIdentity();
+    if (this.ledgerUnavailable) {
+      this.committedLocalSourceReceipts.clear();
+      return;
+    }
+    try {
+      const state = await this.ledger.ledgerState();
+      const identityChanged = Boolean(
+        (this.loadedLedgerFileIdentity && fileIdentity !== this.loadedLedgerFileIdentity) ||
+        (this.loadedLedgerInstanceId && state.instanceId !== this.loadedLedgerInstanceId)
+      );
+      const revisionRegressed = Boolean(
+        this.usageLedgerLoaded &&
+        (state.maxSeq < this.loadedLedgerMaxSeq ||
+          state.rateRevision < this.loadedLedgerRateRevision ||
+          (!this.largeLedger && state.eventsCount < this.loadedLedgerEventsCount))
+      );
+      if (identityChanged || revisionRegressed) {
+        this.resetInMemoryLedgerForExternalRestore(fileIdentity);
+        await this.ledger.recycleWorker(1000).catch(() => {});
+      } else {
+        this.loadedLedgerFileIdentity = fileIdentity;
+        if (state.instanceId) this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
+        this.loadedLedgerEventsCount = state.eventsCount;
+      }
+      this.committedLocalSourceReceipts.clear();
+      for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+        if (k && v) this.committedLocalSourceReceipts.set(k, v);
+      }
+    } catch {
+      if (this.loadedLedgerFileIdentity && fileIdentity !== this.loadedLedgerFileIdentity) {
+        this.resetInMemoryLedgerForExternalRestore(fileIdentity);
+      }
+      this.committedLocalSourceReceipts.clear();
+    }
+  }
+
+  /** In largeLedger mode, once events and source receipts are durably persisted to SQLite, compact bulky event arrays into lightweight file fingerprints. */
+  private compactFileCacheForLargeLedger(): void {
+    if (!this.largeLedger || this.ledgerUnavailable || !this.largeLedgerBaselinePresent) return;
+    let compacted = false;
+    for (const [key, value] of this.fileCache.entries()) {
+      if (value.ledgerFlushed || value.events.length === 0) continue;
+      if (!isFileCacheEntryReusable(value)) continue;
+      const resolvedSourceId = value.sourceId || value.events[0]?.source_id;
+      if (!resolvedSourceId) continue;
+      if (!this.isLocalSourceFingerprintCommitted({
+        sourceId: resolvedSourceId,
+        mtimeMs: value.mtimeMs,
+        size: value.size,
+        walMtimeMs: value.walMtimeMs,
+        walSize: value.walSize,
+        projectionVersion: value.projectionVersion ?? 0,
+      })) {
+        continue;
+      }
+      this.totalCachedEvents = Math.max(0, this.totalCachedEvents - value.events.length);
+      this.fileCache.set(key, {
+        ...value,
+        events: [],
+        sourceId: resolvedSourceId,
+        ledgerFlushed: true,
+      });
+      compacted = true;
+    }
+    if (compacted) {
+      this.fileCacheDirty = true;
+    }
+  }
+
   private async loadPersistentFileCache(): Promise<void> {
     if (this.persistLoaded || !this.persistCachePath) return;
     this.persistLoaded = true;
@@ -568,7 +841,12 @@ export class UsageStatsManager {
       const raw = JSON.parse(await readFile(this.persistCachePath, 'utf8'));
       if (raw && raw.version === 3 && typeof raw.entries === 'object' && raw.entries !== null) {
         for (const [k, v] of Object.entries(raw.entries as Record<string, any>)) {
-          if (v && typeof v.mtimeMs === 'number' && typeof v.size === 'number' && Array.isArray(v.events) && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !hasUnresolvedModelName(e.model)) && isFileCacheEntryReusable(v) && !this.fileCache.has(k)) {
+          if (!v || typeof v.mtimeMs !== 'number' || typeof v.size !== 'number' || !Array.isArray(v.events) || !isFileCacheEntryReusable(v) || this.fileCache.has(k)) {
+            continue;
+          }
+          const isValidFlushed = Boolean(v.ledgerFlushed === true && typeof v.sourceId === 'string' && v.sourceId.length > 0 && v.events.length === 0);
+          const isValidFull = !v.ledgerFlushed && v.events.every((e: GenerationEvent) => typeof e.event_key === 'string' && !hasUnresolvedModelName(e.model));
+          if (isValidFlushed || isValidFull) {
             this.setFileCacheEntry(k, {
               ...v,
               skippedLargeRecords: Number.isFinite(v.skippedLargeRecords) ? Number(v.skippedLargeRecords) : 0,
@@ -804,6 +1082,20 @@ export class UsageStatsManager {
         event.model = resolveDatabaseModelFullName(rawModel, null);
         this.setLedgerEventInMap(event.event_key!, event);
       }
+      this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+      try {
+        const state = await this.ledger.ledgerState();
+        this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
+        this.loadedLedgerEventsCount = state.eventsCount;
+        this.committedLocalSourceReceipts.clear();
+        for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+          if (k && v) this.committedLocalSourceReceipts.set(k, v);
+        }
+      } catch {
+        this.committedLocalSourceReceipts.clear();
+      }
       this.usageLedgerLoaded = true;
     } catch (error) {
       const msg = (error as Error)?.message ?? String(error);
@@ -813,7 +1105,21 @@ export class UsageStatsManager {
         // 瞬时超时/退出不标记永久损坏，允许下轮自动自愈重试
         this.usageLedgerLoaded = false;
       } else {
-        this.usageLedgerLoaded = true;
+        this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+      try {
+        const state = await this.ledger.ledgerState();
+        this.loadedLedgerInstanceId = state.instanceId;
+        this.loadedLedgerMaxSeq = state.maxSeq;
+        this.loadedLedgerRateRevision = state.rateRevision;
+        this.loadedLedgerEventsCount = state.eventsCount;
+        this.committedLocalSourceReceipts.clear();
+        for (const [k, v] of Object.entries(state.localSourceReceipts ?? {})) {
+          if (k && v) this.committedLocalSourceReceipts.set(k, v);
+        }
+      } catch {
+        this.committedLocalSourceReceipts.clear();
+      }
+      this.usageLedgerLoaded = true;
         this.ledgerCorrupt = true;
         this.storageWarnings.add(bt('usage.warn.ledger_unreadable'));
       }
@@ -931,6 +1237,7 @@ export class UsageStatsManager {
     try {
       const indexed = await this.ledger.locks();
       for (const [key, value] of Object.entries(indexed)) {
+        if (this.pendingRemovedLockKeys.has(key)) continue;
         if (!this.rateLocksDirty || !this.rateLocks[key]) {
           this.rateLocks[key] = { usd: value.usd, price: this.cachedPriceRef(value.price) };
           this.pendingRemovedLockKeys.delete(key);
@@ -1122,7 +1429,9 @@ export class UsageStatsManager {
       if ((res.saved ?? 0) > 0 || incomingEvents.length > 0) {
         this.remoteSyncRevision++;
         this.clearSummaryCache();
+        this.lastSmallScanCache = null;
       }
+      await this.syncLoadedLedgerWatermarks();
       return { ...res, revision: this.remoteSyncRevision };
     });
   }
@@ -1349,8 +1658,16 @@ export class UsageStatsManager {
         }
         if (removedFromMemory || res.deleted > 0) {
           this.clearSummaryCache();
+          this.invalidateScanBaselines();
           this.snapshots.clear();
         }
+        try {
+          const st = await this.ledger.ledgerState();
+          if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
+          this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerRateRevision = st.rateRevision;
+          this.loadedLedgerEventsCount = st.eventsCount;
+        } catch {}
       } catch {
         this.storageWarnings.add(bt('usage.warn.ledger_save_failed'));
         this.ledgerUnavailable = true;
@@ -1359,13 +1676,14 @@ export class UsageStatsManager {
   }
 
   private async saveUsageLedger(billingPricesOverride?: Record<string, ApiPricingEntry>): Promise<void> {
-    if (!this.usageLedgerDirty) return;
+    if (!this.usageLedgerDirty && this.pendingLocalSourceReceipts.size === 0) return;
     if (this.ledgerUnavailable || this.archivedUnavailable) return;
     await this.runSerializedLedgerSave(async () => {
-      if (!this.usageLedgerDirty) return;
+      if (!this.usageLedgerDirty && this.pendingLocalSourceReceipts.size === 0) return;
       if (this.ledgerUnavailable || this.archivedUnavailable) return;
       const pending = [...this.pendingLedgerEvents.values()];
-      if (pending.length === 0) {
+      const pendingReceipts = [...this.pendingLocalSourceReceipts.values()];
+      if (pending.length === 0 && pendingReceipts.length === 0) {
         this.usageLedgerDirty = false;
         return;
       }
@@ -1375,12 +1693,31 @@ export class UsageStatsManager {
           ?? (!this.rateLocksUnavailable ? await this.getBillingPricingTable() : undefined);
         const res = await this.ledger.save(
           pending,
-          billingPrices ? { billingPrices } : undefined
+          (billingPrices || pendingReceipts.length > 0)
+            ? {
+                ...(billingPrices ? { billingPrices } : {}),
+                ...(pendingReceipts.length > 0 ? { localSourceReceipts: pendingReceipts } : {}),
+              }
+            : undefined
         );
         for (const event of pending) {
           if (this.pendingLedgerEvents.get(event.event_key!) === event) this.pendingLedgerEvents.delete(event.event_key!);
         }
-        this.usageLedgerDirty = this.pendingLedgerEvents.size > 0;
+        for (const rec of pendingReceipts) {
+          if (this.pendingLocalSourceReceipts.get(rec.source_id) === rec) {
+            this.pendingLocalSourceReceipts.delete(rec.source_id);
+          }
+          this.committedLocalSourceReceipts.set(rec.source_id, rec);
+        }
+        this.loadedLedgerFileIdentity = await this.readCurrentLedgerFileIdentity();
+        try {
+          const st = await this.ledger.ledgerState();
+          if (st.instanceId) this.loadedLedgerInstanceId = st.instanceId;
+          this.loadedLedgerMaxSeq = st.maxSeq;
+          this.loadedLedgerRateRevision = st.rateRevision;
+          this.loadedLedgerEventsCount = st.eventsCount;
+        } catch {}
+        this.usageLedgerDirty = this.pendingLedgerEvents.size > 0 || this.pendingLocalSourceReceipts.size > 0;
         if ((res.locksWritten ?? 0) > 0 && this.rateLocksLoaded && !this.rateLocksUnavailable && !this.largeLedger) {
           await this.syncInMemoryRateLocks();
         }
@@ -1434,8 +1771,7 @@ export class UsageStatsManager {
 
   public invalidateCache(): void {
     this.clearSummaryCache();
-    this.lastLargeLedgerScanAtMs = 0;
-    this.lastLargeLedgerScanMeta = null;
+    this.invalidateScanBaselines({ resetArchivedFlush: true });
     this.discoveredStats.clear();
   }
 
@@ -1457,8 +1793,7 @@ export class UsageStatsManager {
     if (invalidated > 0) {
       this.fileCacheDirty = true;
       this.clearSummaryCache();
-      this.lastLargeLedgerScanAtMs = 0;
-      this.lastLargeLedgerScanMeta = null;
+      this.invalidateScanBaselines();
     }
     return invalidated;
   }
@@ -1566,7 +1901,8 @@ export class UsageStatsManager {
   }
 
   async getRawPricingCatalog(): Promise<{ raw: Record<string, ApiPricingEntry>; publicKeys: Set<string> }> {
-    const { merged, warnings, publicKeys } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    const { merged, billingPrices, warnings, publicKeys } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    this.lastBillingPricingTable = billingPrices;
     this.pricingWarnings = this.withStickyPricingWarnings(warnings);
     return { raw: merged, publicKeys };
   }
@@ -1578,6 +1914,7 @@ export class UsageStatsManager {
 
   async getBillingPricingTable(): Promise<Record<string, ApiPricingEntry>> {
     const { billingPrices, warnings } = await loadRawPricingTable(this.remotePricingCachePath, this.pricingCachePath);
+    this.lastBillingPricingTable = billingPrices;
     this.pricingWarnings = this.withStickyPricingWarnings(warnings);
     return billingPrices;
   }
@@ -1691,6 +2028,7 @@ export class UsageStatsManager {
         state: snapshot,
         now,
         force,
+        allowLoopback: this.customRemoteUrlConfigured,
       });
       this.applyPricingSyncState(snapshot);
       this.syncStateLoaded = true;
@@ -1900,6 +2238,12 @@ export class UsageStatsManager {
       loadUsageLedger: () => this.loadUsageLedger(),
       upsertLedger: (event) => this.upsertLedger(event),
       getLedgerEvent: (eventKey) => this.usageLedgerEvents.get(eventKey),
+      allowLedgerFlushedCacheHit: (fp) => Boolean(
+        this.largeLedger &&
+        !this.ledgerUnavailable &&
+        this.largeLedgerBaselinePresent &&
+        this.isLocalSourceFingerprintCommitted(fp)
+      ),
     };
   }
 
@@ -1911,6 +2255,7 @@ export class UsageStatsManager {
     generationsScanned: number;
     skippedLargeRecords: number;
     excludedForkedGenIndices?: number[];
+    sourceReceipt?: LocalSourceReceipt;
     hasError?: boolean;
     error?: string;
     usedCached?: boolean;
@@ -1932,7 +2277,8 @@ export class UsageStatsManager {
     force = false,
     accountId?: string,
     environmentId?: string,
-    customRange?: CustomDateRange
+    customRange?: CustomDateRange,
+    cursor?: string
   ) {
     if (period === 'custom' && !snapshotId && !customRange) {
       throw Error(bt('usage.err.custom_range_required', undefined, 'Custom date range is required'));
@@ -1979,12 +2325,14 @@ export class UsageStatsManager {
       const effectiveSnapshot = (effectiveAccountId === snapshotAccountId && effectiveEnvironmentId === snapshotEnvId)
         ? snapshot.ledger
         : { ...snapshot.ledger, accountId: effectiveAccountId, environmentId: effectiveEnvironmentId };
+      const cleanCursor = typeof cursor === 'string' && cursor.trim().length > 0 ? cursor.trim() : undefined;
       const page = await this.ledger.events({
         snapshot: effectiveSnapshot,
         period,
         query: query.slice(0, 200),
         offset: Math.max(0, Math.floor(offset) || 0),
         limit: Math.min(500, Math.max(1, Math.floor(limit) || 200)),
+        ...(cleanCursor ? { cursor: cleanCursor } : {}),
         targetEmail,
         environmentId: effectiveEnvironmentId,
         ...(effectiveCustomRange ? { customRange: effectiveCustomRange } : {}),
@@ -2016,11 +2364,12 @@ export class UsageStatsManager {
       }
       return matcher(e.model, e.thinking_effort);
     });
+    let targetEmail: string | null = null;
     if (effectiveAccountId === 'unattributed') {
       events = events.filter(e => !e.account_id && !e.account_email);
     } else if (effectiveAccountId && effectiveAccountId !== 'all') {
       const targetOpt = this.knownAccounts.find(a => a.id === effectiveAccountId || (a.email && a.email.toLowerCase() === effectiveAccountId.toLowerCase()));
-      const targetEmail = targetOpt?.email?.toLowerCase() || (effectiveAccountId.includes('@') ? effectiveAccountId.toLowerCase() : null);
+      targetEmail = targetOpt?.email?.toLowerCase() || (effectiveAccountId.includes('@') ? effectiveAccountId.toLowerCase() : null);
       events = events.filter(e => {
         if (e.account_id && e.account_id === effectiveAccountId) return true;
         if (targetEmail && e.account_email && e.account_email.toLowerCase() === targetEmail) return true;
@@ -2030,7 +2379,29 @@ export class UsageStatsManager {
     if (effectiveEnvironmentId && effectiveEnvironmentId !== 'all') {
       events = events.filter(e => normalizeEventEnvironment(e).id === effectiveEnvironmentId);
     }
-    const safeOffset = Math.max(0, Math.floor(offset) || 0);
+    const scopeDigest = createHash('sha256').update(JSON.stringify([
+      summary.snapshot_id, summary.generated_at, period, cutoff, upper, query,
+      effectiveAccountId, targetEmail, effectiveEnvironmentId, events.length,
+    ])).digest('base64url');
+    const signOffset = (nextOffset: number) => createHmac('sha256', this.memoryCursorKey)
+      .update(JSON.stringify([scopeDigest, nextOffset])).digest('base64url');
+    let safeOffset = Math.max(0, Math.floor(offset) || 0);
+    if (typeof cursor === 'string' && cursor.trim()) {
+      try {
+        const parsed = JSON.parse(Buffer.from(cursor.trim(), 'base64url').toString('utf8')) as Record<string, unknown>;
+        const nextOffset = parsed.nextOffset;
+        if (parsed.k !== 'mem' || parsed.f !== scopeDigest || typeof parsed.sig !== 'string' ||
+          typeof nextOffset !== 'number' || !Number.isSafeInteger(nextOffset) || nextOffset < 0 || nextOffset >= events.length) {
+          throw new Error();
+        }
+        const actual = Buffer.from(parsed.sig);
+        const expected = Buffer.from(signOffset(nextOffset));
+        if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new Error();
+        safeOffset = nextOffset;
+      } catch {
+        throw Error(bt('usage.err.snapshot_expired'));
+      }
+    }
     const safeLimit = Math.min(500, Math.max(1, Math.floor(limit) || 200));
     const pricingSource = rawPricing ?? prices;
     const rows = events.slice().reverse().slice(safeOffset, safeOffset + safeLimit).map(e => {
@@ -2072,7 +2443,12 @@ export class UsageStatsManager {
       this.rateLocksDirty = false;
       await this.saveRateLocks().catch(() => {});
     }
-    return { rows, total: events.length, offset: safeOffset, limit: safeLimit, generated_at: summary.generated_at, snapshot_id: summary.snapshot_id, availability: summary.availability, scope: summary.scan_scope_description };
+    const hasMore = safeOffset + rows.length < events.length;
+    const nextOffset = safeOffset + rows.length;
+    const nextCursor = hasMore
+      ? Buffer.from(JSON.stringify({ k: 'mem', nextOffset, f: scopeDigest, sig: signOffset(nextOffset) }), 'utf8').toString('base64url')
+      : null;
+    return { rows, total: events.length, offset: safeOffset, limit: safeLimit, next_cursor: nextCursor, has_more: hasMore, generated_at: summary.generated_at, snapshot_id: summary.snapshot_id, availability: summary.availability, scope: summary.scan_scope_description };
   }
 
   releaseSnapshot(id: string) {
@@ -2098,43 +2474,63 @@ export class UsageStatsManager {
     }
   }
 
+  private computeEventsDigest(events: readonly GenerationEvent[]): string {
+    const hash = createHash('sha256');
+    for (const ev of events) {
+      hash.update(`${ev.model}|${ev.thinking_effort ?? ''}|${ev.timestamp_seconds}|${ev.input_tokens}|${ev.output_tokens}|${ev.cached_tokens}|${ev.cache_write_tokens ?? 0}|${ev.total_tokens}|${ev.streaming_duration_seconds ?? ''}|${ev.ttft_seconds ?? ''}\n`);
+      hash.update(`locked-cost:${ev.event_key ? this.rateLocks[ev.event_key]?.usd ?? 'unpriced' : 'unpriced'}\n`);
+    }
+    return hash.digest('hex');
+  }
+
   /**
-   * 收集并聚合全量 Token 统计与 API 账单报告（带 30 秒内存 TTL 缓存）
+   * 收集并聚合全量 Token 统计与 API 账单报告（带 30 秒内存 TTL 缓存与扫描基线解耦复用）
    */
   cancelRead() { this.scanAbort?.abort(new Error(bt('usage.err.read_cancelled'))); return !!this.scanAbort; }
   async getUsageSummary(forceRefresh = false, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
     while (this.pricingMutation) await this.pricingMutation.catch(() => {});
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
-    const customKey = customRange ? `${customRange.startDate}:${customRange.endDate}` : '';
-    if(this.inFlight) {
-      if(this.inFlightAccountKey===accKey && this.inFlightEnvironmentKey===envKey && this.inFlightCustomRangeKey===customKey && (!forceRefresh||this.inFlightForced)) return this.inFlight;
-      if(this.inFlightAccountKey!==accKey || this.inFlightEnvironmentKey!==envKey || this.inFlightCustomRangeKey!==customKey) {
-        return this.inFlight.catch(()=>{}).then(()=>this.getUsageSummary(forceRefresh, accountId, environmentId, customRange));
+    const cacheKey = this.getSummaryCacheKey(accKey, envKey, customRange);
+    const existing = this.inFlightByKey.get(cacheKey);
+    if (existing) {
+      if (!forceRefresh || existing.forced) return existing.promise;
+      let pending = this.pendingForcedByKey.get(cacheKey);
+      if (!pending) {
+        pending = existing.promise
+          .catch(() => {})
+          .then(() => this.getUsageSummary(true, accountId, environmentId, customRange))
+          .finally(() => {
+            if (this.pendingForcedByKey.get(cacheKey) === pending) {
+              this.pendingForcedByKey.delete(cacheKey);
+            }
+          });
+        this.pendingForcedByKey.set(cacheKey, pending);
       }
-      if(!this.pendingForced)this.pendingForced=this.inFlight.catch(()=>{}).then(()=>this.getUsageSummary(true, accountId, environmentId, customRange)).finally(()=>{this.pendingForced=undefined;});
-      return this.pendingForced;
+      return pending;
     }
-    const abort=this.scanAbort=new AbortController(), timer=setTimeout(()=>abort.abort(new Error(bt('usage.err.read_timeout_budget'))),30000);timer.unref();
-    this.inFlightForced=forceRefresh;
-    this.inFlightAccountKey=accKey;
-    this.inFlightEnvironmentKey=envKey;
-    this.inFlightCustomRangeKey=customKey;
-    const work=this.collectUsage(forceRefresh,abort.signal,accountId,environmentId,customRange);this.inFlight=work;
-    try{return await work;}finally{clearTimeout(timer);if(this.inFlight===work){this.inFlight=undefined;this.scanAbort=undefined;this.inFlightForced=false;this.inFlightAccountKey='all';this.inFlightEnvironmentKey='all';this.inFlightCustomRangeKey='';}}
+    const work = this.collectUsage(forceRefresh, accountId, environmentId, customRange);
+    const entry = { promise: work, forced: forceRefresh };
+    this.inFlightByKey.set(cacheKey, entry);
+    try {
+      return await work;
+    } finally {
+      if (this.inFlightByKey.get(cacheKey) === entry) {
+        this.inFlightByKey.delete(cacheKey);
+      }
+    }
   }
-  private async collectUsage(forceRefresh: boolean, signal: AbortSignal, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
+  private async collectUsage(forceRefresh: boolean, accountId?: string, environmentId?: string, customRange?: CustomDateRange): Promise<TokenUsageSummary> {
     const currentMappingEpoch = getModelMappingEpoch();
     if (currentMappingEpoch !== this.lastScanMappingEpoch) {
       this.lastScanMappingEpoch = currentMappingEpoch;
       this.invalidateUnresolvedModelCache();
       this.clearSummaryCache();
-      this.lastLargeLedgerScanAtMs = 0;
-      this.lastLargeLedgerScanMeta = null;
+      this.invalidateScanBaselines();
     }
     const accKey = accountId || 'all';
     const envKey = environmentId || 'all';
-    const customKey = customRange ? `${customRange.startDate}:${customRange.endDate}` : '';
+    const customKey = customRange ? formatCustomRangeCacheKey(customRange) : '';
     const cacheKey = this.getSummaryCacheKey(accKey, envKey, customRange);
     const nowMs = Date.now();
     const cachedByAcc = this.cachedSummariesByAccount.get(cacheKey);
@@ -2146,6 +2542,7 @@ export class UsageStatsManager {
       cachedByAcc.data.failed_databases_count === 0 &&
       (cachedByAcc.data.remote_sync_revision ?? 0) === this.remoteSyncRevision
     ) {
+      this.touchCustomSummaryCacheOrder(cacheKey);
       return cachedByAcc.data;
     }
 
@@ -2158,21 +2555,51 @@ export class UsageStatsManager {
         }
       }
     }
-    const reuseRecentLargeScan = Boolean(
+
+    const canReuseLargeScan = (tsMs: number): boolean => Boolean(
       !forceRefresh &&
       this.largeLedger &&
       this.largeLedgerBaselinePresent &&
       !this.ledgerUnavailable &&
       this.lastLargeLedgerScanMeta &&
       this.lastLargeLedgerScanMeta.failedDatabasesCount === 0 &&
-      (nowMs - this.lastLargeLedgerScanAtMs) < 10_000
+      this.lastLargeLedgerScanMeta.skippedLargeRecords === 0 &&
+      (tsMs - this.lastLargeLedgerScanAtMs) < 30_000
+    );
+    const canReuseSmallScan = (tsMs: number): boolean => Boolean(
+      !forceRefresh &&
+      !this.largeLedger &&
+      !this.ledgerUnavailable &&
+      !this.usageLedgerDirty &&
+      this.lastSmallScanCache &&
+      this.lastSmallScanCache.failedDatabasesCount === 0 &&
+      this.lastSmallScanCache.skippedLargeRecords === 0 &&
+      this.lastSmallScanCache.remoteSyncRevision === this.remoteSyncRevision &&
+      this.lastSmallScanCache.mappingEpoch === currentMappingEpoch &&
+      this.periodKey === this.calendarKey() &&
+      (tsMs - this.lastSmallScanCache.scannedAtMs) < 30_000
     );
 
-    const allEvents: GenerationEvent[] = [];
+    // 若已有并发扫盘在进行，且当前并非需要覆盖的非强制强制冲突，等待该单飞扫盘结束再复用结果
+    while (this.scanInFlight && (!forceRefresh || this.scanInFlight.forced)) {
+      await this.scanInFlight.promise.catch(() => {});
+      if (canReuseLargeScan(Date.now()) || canReuseSmallScan(Date.now())) break;
+    }
+    if (this.scanInFlight && forceRefresh && !this.scanInFlight.forced) {
+      await this.scanInFlight.promise.catch(() => {});
+    }
+
+    const postWaitNowMs = Date.now();
+    const reuseRecentLargeScan = canReuseLargeScan(postWaitNowMs);
+    const reuseRecentSmallScan = !reuseRecentLargeScan && canReuseSmallScan(postWaitNowMs);
+
+    let allEvents: GenerationEvent[] = [];
     let dbPaths: string[] = [];
     let liveFileNames: string[] = [];
     let archivedDbCount = 0;
-    const archivedStampParts: string[] = [];
+    let archivedStampParts: string[] = [];
+    let archivedStamp = '';
+    let shouldFlushArchivedToLargeLedger = false;
     let generationsScanned = 0;
     let skippedLargeRecords = 0;
     let failedDatabasesCount = 0;
@@ -2180,6 +2607,9 @@ export class UsageStatsManager {
     let diagnostics: NonNullable<TokenUsageSummary['database_diagnostics']> = [];
     let allCacheHits = false;
     let clearedMemoryDuringLargeScan = false;
+    let reusedSmallScan = false;
+    let liveEventsCount = 0;
+    let precomputedEventsDigest: string | undefined;
 
     if (reuseRecentLargeScan) {
       const meta = this.lastLargeLedgerScanMeta!;
@@ -2190,7 +2620,39 @@ export class UsageStatsManager {
       failedDatabasesCount = meta.failedDatabasesCount;
       diagnostics = meta.diagnostics;
       allCacheHits = true;
+    } else if (reuseRecentSmallScan) {
+      const snap = this.lastSmallScanCache!;
+      allEvents = snap.allEvents;
+      liveEventsCount = snap.liveEventsCount;
+      dbPaths = snap.dbPaths;
+      liveFileNames = snap.dbPaths.map(p => basename(p));
+      archivedDbCount = snap.archivedDbCount;
+      cachedDatabasesCount = snap.cachedDatabasesCount;
+      generationsScanned = snap.generationsScanned;
+      skippedLargeRecords = snap.skippedLargeRecords;
+      failedDatabasesCount = snap.failedDatabasesCount;
+      diagnostics = snap.diagnostics;
+      allCacheHits = snap.allCacheHits;
+      archivedStampParts = snap.archivedStampParts;
+      if (snap.rateLocksRevision === this.rateLocksRevision && snap.pricingRevision === this.getPricingRevision()) {
+        precomputedEventsDigest = snap.eventsDigest;
+      }
+      reusedSmallScan = true;
     } else {
+      const abort = new AbortController();
+      this.scanAbort = abort;
+      const timer = setTimeout(() => abort.abort(new Error(bt('usage.err.read_timeout_budget'))), 30000);
+      timer.unref();
+      let releaseScan!: () => void;
+      const scanGate = new Promise<void>(resolve => { releaseScan = resolve; });
+      const scanEntry = { promise: scanGate, forced: forceRefresh };
+      this.scanInFlight = scanEntry;
+      try {
+      const signal = abort.signal;
+      if (forceRefresh || this.fileCache.size > 0 || this.largeLedger) {
+        await this.refreshCommittedLocalSourceReceipts();
+        await this.loadUsageLedger();
+      }
       dbPaths = await this.discoverDatabaseFiles();
       liveFileNames = dbPaths.map(p => basename(p));
       failedDatabasesCount = this.discoveryErrors.length;
@@ -2216,9 +2678,24 @@ export class UsageStatsManager {
         const res = await this.scanDatabaseEvents(p, bypassFileCache, signal);
         this.recordExcludedForkedClones(p, res.excludedForkedGenIndices);
         if (!res.cacheHit) allCacheHits = false;
+        const sourceCommitted = Boolean(
+          res.sourceReceipt &&
+          this.isLocalSourceFingerprintCommitted({
+            sourceId: res.sourceReceipt.source_id,
+            mtimeMs: res.sourceReceipt.mtime_ms,
+            size: res.sourceReceipt.size,
+            walMtimeMs: res.sourceReceipt.wal_mtime_ms,
+            walSize: res.sourceReceipt.wal_size,
+            projectionVersion: res.sourceReceipt.projection_version,
+          })
+        );
         if (this.largeLedger && !this.ledgerUnavailable) {
-          if (!res.cacheHit || !this.largeLedgerBaselinePresent) {
+          if (!sourceCommitted) {
             for (const event of res.events) this.upsertLedger(event);
+            if (!res.hasError && res.sourceReceipt) {
+              this.pendingLocalSourceReceipts.set(res.sourceReceipt.source_id, res.sourceReceipt);
+              this.usageLedgerDirty = true;
+            }
           }
           if (this.pendingLedgerEvents.size >= 10_000) {
             await runBatchFlush(async () => {
@@ -2232,6 +2709,10 @@ export class UsageStatsManager {
           }
         } else {
           for (const ev of res.events) allEvents.push(ev);
+          if (!res.hasError && res.sourceReceipt && !sourceCommitted) {
+            this.pendingLocalSourceReceipts.set(res.sourceReceipt.source_id, res.sourceReceipt);
+            this.usageLedgerDirty = true;
+          }
           if (allEvents.length > 50_000 && !this.ledgerUnavailable) {
             await runBatchFlush(async () => {
               if (allEvents.length <= 50_000 || this.ledgerUnavailable) return;
@@ -2276,13 +2757,13 @@ export class UsageStatsManager {
       }
 
       await this.loadArchivedEvents();
+      await this.loadUsageLedger();
+      await this.purgePendingForkedClones();
+
       if (this.archivedByDb.size > 0) {
         const allowedDirs = new Set<string>(this.dataDirectoryNames);
         const liveDbKeys = new Set(dbPaths.map(p => this.normalizeArchivedDbKey(p).key));
-        const seenEventKeys = new Set<string>();
-        for (const ev of allEvents) {
-          if (ev.event_key) seenEventKeys.add(ev.event_key);
-        }
+        const activeArchEntries: Array<[string, { archivedAt: string; generationsScanned: number; skippedLargeRecords: number; events: GenerationEvent[] }]> = [];
         for (const [archKey, archEntry] of this.archivedByDb.entries()) {
           const slashIdx = archKey.indexOf('/');
           const dirName = slashIdx > 0 ? archKey.slice(0, slashIdx) : 'antigravity';
@@ -2291,12 +2772,30 @@ export class UsageStatsManager {
           generationsScanned += archEntry.generationsScanned;
           skippedLargeRecords += archEntry.skippedLargeRecords;
           archivedStampParts.push(`${archKey}:${archEntry.events.length}:${archEntry.archivedAt}`);
-          for (const ev of archEntry.events) {
-            if (ev.event_key) {
-              if (seenEventKeys.has(ev.event_key)) continue;
-              seenEventKeys.add(ev.event_key);
+          activeArchEntries.push([archKey, archEntry]);
+        }
+        archivedStamp = archivedStampParts.join(';');
+        const skipLargeArchivedPush = Boolean(
+          this.largeLedger &&
+          !this.ledgerUnavailable &&
+          this.largeLedgerBaselinePresent &&
+          archivedStamp.length > 0 &&
+          archivedStamp === this.archivedLedgerFlushedStamp
+        );
+        if (!skipLargeArchivedPush) {
+          shouldFlushArchivedToLargeLedger = Boolean(this.largeLedger && !this.ledgerUnavailable && archivedStamp.length > 0);
+          const seenEventKeys = new Set<string>();
+          for (const ev of allEvents) {
+            if (ev.event_key) seenEventKeys.add(ev.event_key);
+          }
+          for (const [, archEntry] of activeArchEntries) {
+            for (const ev of archEntry.events) {
+              if (ev.event_key) {
+                if (seenEventKeys.has(ev.event_key)) continue;
+                seenEventKeys.add(ev.event_key);
+              }
+              allEvents.push(ev);
             }
-            allEvents.push(ev);
           }
         }
         if (dbPaths.length === 0 && archivedDbCount > 0 && failedDatabasesCount === 0) {
@@ -2304,14 +2803,42 @@ export class UsageStatsManager {
         }
       }
 
-      await this.loadUsageLedger();
-      await this.purgePendingForkedClones();
+      // 大账本模式下在释放 scanInFlight 前完成增量入库与基线快照更新，使并发筛选请求立刻复用本次扫描结果
+      if (this.largeLedger && !this.ledgerUnavailable) {
+        for (const event of allEvents) this.upsertLedger(event);
+        await this.saveUsageLedger();
+        if (!this.ledgerUnavailable) {
+          this.largeLedgerBaselinePresent = true;
+          this.compactFileCacheForLargeLedger();
+          if (shouldFlushArchivedToLargeLedger && archivedStamp) {
+            this.archivedLedgerFlushedStamp = archivedStamp;
+          }
+          this.lastLargeLedgerScanAtMs = Date.now();
+          this.lastLargeLedgerScanMeta = {
+            dbPathsCount: dbPaths.length,
+            archivedDbCount,
+            generationsScanned,
+            skippedLargeRecords,
+            failedDatabasesCount,
+            diagnostics,
+            liveFiles: liveFileNames,
+            lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount || dbPaths.length,
+          };
+        }
+        void this.savePersistentFileCache();
+      }
+      } finally {
+        clearTimeout(timer);
+        if (this.scanAbort === abort) this.scanAbort = undefined;
+        if (this.scanInFlight === scanEntry) this.scanInFlight = undefined;
+        releaseScan();
+      }
     }
     if (this.autoRemotePricingSync && Date.now() >= this.nextAutoSyncAt) {
       void this.syncRemotePricing().catch(() => {});
     }
     const runLargeLedgerAggregate = async (): Promise<TokenUsageSummary | null> => {
-      if (!reuseRecentLargeScan) {
+      if (!reuseRecentLargeScan && !this.lastLargeLedgerScanMeta) {
         void this.savePersistentFileCache();
         for (const event of allEvents) this.upsertLedger(event);
         await this.saveUsageLedger();
@@ -2321,6 +2848,9 @@ export class UsageStatsManager {
             if (!ev.event_key || !existingKeys.has(ev.event_key)) allEvents.push(ev);
           }
           return null;
+        }
+        if (shouldFlushArchivedToLargeLedger && archivedStamp) {
+          this.archivedLedgerFlushedStamp = archivedStamp;
         }
         this.lastLargeLedgerScanAtMs = Date.now();
         this.lastLargeLedgerScanMeta = {
@@ -2334,10 +2864,27 @@ export class UsageStatsManager {
           lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount || dbPaths.length,
         };
       }
+      if (this.ledgerUnavailable) {
+        const existingKeys = new Set(allEvents.map(ev => ev.event_key).filter(Boolean));
+        for (const ev of this.pendingLedgerEvents.values()) {
+          if (!ev.event_key || !existingKeys.has(ev.event_key)) allEvents.push(ev);
+        }
+        return null;
+      }
       const rawPricing = await this.getBillingPricingTable();
       if (this.rateLocksUnavailable && !this.pricingWarnings.some(w => /费率账本|rate ledger/i.test(w))) this.pricingWarnings.push(bt('usage.warn.rate_ledger_unreadable_no_reprice'));
       const revision = await this.ledger.version();
-      const aggregateKey = JSON.stringify([revision, this.calendarKey(), rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]);
+      const nowSecForLarge = Math.floor(Date.now() / 1000);
+      const pricingWindowSig = computeActivePricingWindowSignature(rawPricing, nowSecForLarge);
+      const aggregateKey = this.buildLargeLedgerAggregationKey(
+        revision,
+        pricingWindowSig,
+        rawPricing,
+        accKey,
+        envKey,
+        skippedLargeRecords,
+        customKey
+      );
       const prior = this.cachedSummariesByAccount.get(cacheKey)?.data;
       const existingSnapshot = prior?.snapshot_id ? this.snapshots.get(prior.snapshot_id) : undefined;
       const effectiveDbCount = reuseRecentLargeScan ? this.lastLargeLedgerScanMeta!.dbPathsCount : dbPaths.length;
@@ -2388,7 +2935,20 @@ export class UsageStatsManager {
       this.snapshots.set(id, { summary: result, ledger: aggregated.ledger_snapshot, events: [], prices: {}, rawPricing,
         expires: Date.now() + 600000, pins: previous?.pins ?? 0 });
       const ledgerVersion = JSON.stringify([aggregated.ledger_snapshot.revision, aggregated.ledger_snapshot.rateRevision]);
-      this.lastAggregationKeysByAccount.set(cacheKey, JSON.stringify([ledgerVersion, this.calendarKey(), rawPricing, accKey, envKey, this.knownAccounts, this.remoteSyncRevision, this.onlineRemoteEnvSig, skippedLargeRecords, customKey]));
+      const postPricingWindowSig = computeActivePricingWindowSignature(rawPricing, Math.floor(Date.now() / 1000));
+      this.lastAggregationKeysByAccount.set(
+        cacheKey,
+        this.buildLargeLedgerAggregationKey(
+          ledgerVersion,
+          postPricingWindowSig,
+          rawPricing,
+          accKey,
+          envKey,
+          skippedLargeRecords,
+          customKey
+        )
+      );
+      await this.syncLoadedLedgerWatermarks();
       this.setSummaryCacheEntry(cacheKey, result, Date.now() + (failedDatabasesCount > 0 ? 2000 : 30000), customRange);
       this.periodKey = this.calendarKey();
       this.clearLedgerEventsMap();
@@ -2400,52 +2960,54 @@ export class UsageStatsManager {
       if (largeResult) return largeResult;
     }
 
-    const liveEventsCount = allEvents.length;
+    if (!reusedSmallScan) {
+      liveEventsCount = allEvents.length;
 
-    for (const event of allEvents) this.upsertLedger(event);
+      for (const event of allEvents) this.upsertLedger(event);
 
-    // 从追加型永久总账（UsageLedger）合并已离线/已归档或被官方清理的会话事件
-    const seenEventKeys = new Set<string>();
-    const seenDbLegacyKeys = new Set<string>();
-    const uniqueLiveEvents: GenerationEvent[] = [];
-    for (const ev of allEvents) {
-      if (ev.event_key) {
-        if (seenEventKeys.has(ev.event_key)) continue;
-        seenEventKeys.add(ev.event_key);
+      // 从追加型永久总账（UsageLedger）合并已离线/已归档或被官方清理的会话事件
+      const seenEventKeys = new Set<string>();
+      const seenDbLegacyKeys = new Set<string>();
+      const uniqueLiveEvents: GenerationEvent[] = [];
+      for (const ev of allEvents) {
+        if (ev.event_key) {
+          if (seenEventKeys.has(ev.event_key)) continue;
+          seenEventKeys.add(ev.event_key);
+        }
+        if (ev.legacy_event_key) {
+          const dbFile = 'db_file' in ev && typeof ev.db_file === 'string' ? ev.db_file : '';
+          const legacySig = `${dbFile}:${ev.legacy_event_key}`;
+          if (seenDbLegacyKeys.has(legacySig)) continue;
+          seenDbLegacyKeys.add(legacySig);
+        }
+        uniqueLiveEvents.push(ev);
       }
-      if (ev.legacy_event_key) {
-        const dbFile = 'db_file' in ev && typeof ev.db_file === 'string' ? ev.db_file : '';
-        const legacySig = `${dbFile}:${ev.legacy_event_key}`;
-        if (seenDbLegacyKeys.has(legacySig)) continue;
-        seenDbLegacyKeys.add(legacySig);
+      if (uniqueLiveEvents.length !== allEvents.length) {
+        allEvents.splice(0, allEvents.length, ...uniqueLiveEvents);
       }
-      uniqueLiveEvents.push(ev);
-    }
-    if (uniqueLiveEvents.length !== allEvents.length) {
-      allEvents.splice(0, allEvents.length, ...uniqueLiveEvents);
-    }
-    const currentLegacyKeys = new Set(allEvents.map(event => event.legacy_event_key).filter(Boolean));
-    for (const ledgerEv of this.usageLedgerEvents.values()) {
-      if (ledgerEv.legacy_event_key) currentLegacyKeys.add(ledgerEv.legacy_event_key);
-    }
-    const liveSourceFiles = new Set(dbPaths.map(path => basename(path)));
-    const representedFiles = new Set([...dbPaths.map(path => basename(path)), ...[...this.archivedByDb.keys()].map(path => basename(path))]);
-    const mergedLedgerDbs = new Set<string>();
-    for (const [evKey, ledgerEv] of this.usageLedgerEvents.entries()) {
-      if (currentLegacyKeys.has(evKey)) continue;
-      if (ledgerEv.legacy_event_key && seenDbLegacyKeys.has(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`)) continue;
-      if (!ledgerEv.source_id && ledgerEv.db_file && liveSourceFiles.has(ledgerEv.db_file)) {
-        this.storageWarnings.add(bt('usage.warn.ledger_missing_source_id'));
-        continue;
+      const currentLegacyKeys = new Set(allEvents.map(event => event.legacy_event_key).filter(Boolean));
+      for (const ledgerEv of this.usageLedgerEvents.values()) {
+        if (ledgerEv.legacy_event_key) currentLegacyKeys.add(ledgerEv.legacy_event_key);
       }
-      if (!seenEventKeys.has(evKey)) {
-        seenEventKeys.add(evKey);
-        if (ledgerEv.legacy_event_key) seenDbLegacyKeys.add(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`);
-        allEvents.push(ledgerEv);
-        if (ledgerEv.db_file && !representedFiles.has(ledgerEv.db_file)) mergedLedgerDbs.add(ledgerEv.db_file);
+      const liveSourceFiles = new Set(dbPaths.map(path => basename(path)));
+      const representedFiles = new Set([...dbPaths.map(path => basename(path)), ...[...this.archivedByDb.keys()].map(path => basename(path))]);
+      const mergedLedgerDbs = new Set<string>();
+      for (const [evKey, ledgerEv] of this.usageLedgerEvents.entries()) {
+        if (currentLegacyKeys.has(evKey)) continue;
+        if (ledgerEv.legacy_event_key && seenDbLegacyKeys.has(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`)) continue;
+        if (!ledgerEv.source_id && ledgerEv.db_file && liveSourceFiles.has(ledgerEv.db_file)) {
+          this.storageWarnings.add(bt('usage.warn.ledger_missing_source_id'));
+          continue;
+        }
+        if (!seenEventKeys.has(evKey)) {
+          seenEventKeys.add(evKey);
+          if (ledgerEv.legacy_event_key) seenDbLegacyKeys.add(`${ledgerEv.db_file ?? ''}:${ledgerEv.legacy_event_key}`);
+          allEvents.push(ledgerEv);
+          if (ledgerEv.db_file && !representedFiles.has(ledgerEv.db_file)) mergedLedgerDbs.add(ledgerEv.db_file);
+        }
       }
+      archivedDbCount += mergedLedgerDbs.size;
     }
-    archivedDbCount += mergedLedgerDbs.size;
 
     const existingAccCache = this.cachedSummariesByAccount.get(cacheKey);
     const calNowKey = this.calendarKey();
@@ -2465,9 +3027,11 @@ export class UsageStatsManager {
       };
     }
 
-    void this.savePersistentFileCache();
-    if (this.usageLedgerDirty) {
-      await this.saveUsageLedger();
+    if (!reusedSmallScan) {
+      void this.savePersistentFileCache();
+      if (this.usageLedgerDirty) {
+        await this.saveUsageLedger();
+      }
     }
     const rawPricing = await this.getBillingPricingTable();
     await this.loadRateLocks();
@@ -2490,10 +3054,11 @@ export class UsageStatsManager {
     }
     const now = Math.floor(Date.now() / 1000);
     const pricing = this.resolvePricingTableFromRaw(rawPricing, now);
+    const pricingWindowSig = computeActivePricingWindowSignature(rawPricing, now);
     const calKey = this.calendarKey();
     const knownAccountsSig = this.knownAccounts.map(a => `${a.id}:${a.email || ''}:${a.name || ''}`).join(',');
     const aggKey = allCacheHits && failedDatabasesCount === 0
-      ? `${cacheKey}|rev:${this.remoteSyncRevision}|envs:${this.onlineRemoteEnvSig}|accs:${knownAccountsSig}|${calKey}|${this.lastDiscoveredDatabaseCount}|${dbPaths.map(p => { const c = this.fileCache.get(p); return c ? `${p}:${c.mtimeMs}:${c.size}:${c.walMtimeMs}:${c.walSize}:${c.hasError ? 1 : 0}:${c.skippedLargeRecords}:${c.projectionVersion ?? 0}` : p; }).join(';')}|arch:${archivedStampParts.join(';')}|${JSON.stringify(rawPricing)}|${this.pricingWarnings.join(',')}`
+      ? `${cacheKey}|rev:${this.remoteSyncRevision}|envs:${this.onlineRemoteEnvSig}|accs:${knownAccountsSig}|${calKey}|pw:${pricingWindowSig}|${this.lastDiscoveredDatabaseCount}|${dbPaths.map(p => { const c = this.fileCache.get(p); return c ? `${p}:${c.mtimeMs}:${c.size}:${c.walMtimeMs}:${c.walSize}:${c.hasError ? 1 : 0}:${c.skippedLargeRecords}:${c.projectionVersion ?? 0}` : p; }).join(';')}|arch:${archivedStampParts.join(';')}|${JSON.stringify(rawPricing)}|${this.pricingWarnings.join(',')}`
       : '';
     const cachedByAccEntry = this.cachedSummariesByAccount.get(cacheKey);
     if (aggKey && aggKey === this.lastAggregationKeysByAccount.get(cacheKey) && cachedByAccEntry?.data && this.periodKey === calKey) {
@@ -2612,7 +3177,9 @@ export class UsageStatsManager {
       item.request_count = (item.request_count ?? 0) + 1;
     }
 
-    allEvents.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? ''));
+    if (!reusedSmallScan) {
+      allEvents.sort((a, b) => a.timestamp_seconds - b.timestamp_seconds || (a.event_key ?? '').localeCompare(b.event_key ?? ''));
+    }
 
     // 账号下钻过滤
     let effectiveEvents = allEvents;
@@ -2628,6 +3195,7 @@ export class UsageStatsManager {
       });
     }
 
+    const rateLocksRevBeforeReport = this.rateLocksRevision;
     const summary = buildUsageSummaryReport({
       allEvents,
       effectiveEvents,
@@ -2650,7 +3218,9 @@ export class UsageStatsManager {
       lockedCost: (ev, price) => this.lockedCost(ev, price),
       dbPathsCount: dbPaths.length,
       archivedDbCount,
-      lastDiscoveredDatabaseCount: this.lastDiscoveredDatabaseCount,
+      lastDiscoveredDatabaseCount: reusedSmallScan
+        ? (this.lastSmallScanCache?.lastDiscoveredDatabaseCount ?? this.lastDiscoveredDatabaseCount)
+        : this.lastDiscoveredDatabaseCount,
       cachedDatabasesCount,
       liveEventsCount,
       generationsScanned,
@@ -2662,6 +3232,7 @@ export class UsageStatsManager {
       storageWarnings: this.storageWarnings,
       pricingWarnings: this.pricingWarnings,
       ...(customRange ? { customRange } : {}),
+      ...(precomputedEventsDigest && this.rateLocksRevision === rateLocksRevBeforeReport ? { precomputedEventsDigest } : {}),
     });
 
 
@@ -2677,6 +3248,44 @@ export class UsageStatsManager {
       this.rateLocksDirty = false;
     }
     this.periodKey=calKey;
+    if (
+      !incompleteLargeFallback &&
+      !this.largeLedger &&
+      !this.ledgerUnavailable &&
+      failedDatabasesCount === 0 &&
+      skippedLargeRecords === 0
+    ) {
+      if (
+        !reusedSmallScan ||
+        !this.lastSmallScanCache ||
+        this.lastSmallScanCache.rateLocksRevision !== this.rateLocksRevision ||
+        this.lastSmallScanCache.pricingRevision !== this.getPricingRevision()
+      ) {
+        const freshDigest = this.computeEventsDigest(allEvents);
+        this.lastSmallScanCache = {
+          scannedAtMs: reusedSmallScan && this.lastSmallScanCache ? this.lastSmallScanCache.scannedAtMs : Date.now(),
+          allEvents,
+          liveEventsCount,
+          dbPaths,
+          archivedDbCount,
+          lastDiscoveredDatabaseCount: reusedSmallScan && this.lastSmallScanCache
+            ? this.lastSmallScanCache.lastDiscoveredDatabaseCount
+            : (this.lastDiscoveredDatabaseCount || dbPaths.length),
+          cachedDatabasesCount,
+          generationsScanned,
+          skippedLargeRecords,
+          failedDatabasesCount,
+          diagnostics,
+          allCacheHits,
+          archivedStampParts,
+          remoteSyncRevision: this.remoteSyncRevision,
+          mappingEpoch: currentMappingEpoch,
+          eventsDigest: freshDigest,
+          rateLocksRevision: this.rateLocksRevision,
+          pricingRevision: this.getPricingRevision(),
+        };
+      }
+    }
     if (aggKey && !incompleteLargeFallback) {
       this.lastAggregationKeysByAccount.set(cacheKey, aggKey);
     }

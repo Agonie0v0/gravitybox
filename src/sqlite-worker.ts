@@ -467,7 +467,7 @@ function executeHudScan(req: HudWorkerScanRequest): { result: HudWorkerScanResul
                     () => (chunkStmt ??= db.prepare('SELECT substr(data, ?, ?) AS chunk FROM trajectory_metadata_blob WHERE id = ?')),
                     () => (fullStmt ??= db.prepare('SELECT data AS data FROM trajectory_metadata_blob WHERE id = ?'))
                   );
-              const projected = projectProtobuf(sz, readChunk, { 5: true, 6: true });
+              const projected = projectProtobuf(sz, readChunk, { 5: true, 6: true }, HUD_GEN_PROTO_LIMITS);
               const slice = detachBuf(projected.data);
               if (slice) metaBlobProjectedSlices.push(slice);
             }
@@ -520,7 +520,7 @@ function executeHudScan(req: HudWorkerScanRequest): { result: HudWorkerScanResul
             metadataLen,
             readMetaChunk,
             HUD_STEP_METADATA_PROJECTION,
-            { skipOversizedLeafFields: true }
+            HUD_GEN_PROTO_LIMITS
           );
           effectiveMeta = detachBuf(projected.data);
         } catch {
@@ -529,7 +529,7 @@ function executeHudScan(req: HudWorkerScanRequest): { result: HudWorkerScanResul
               metadataLen,
               readMetaChunk,
               HUD_STEP_METADATA_MINIMAL_PROJECTION,
-              { skipOversizedLeafFields: true }
+              HUD_GEN_PROTO_LIMITS
             );
             effectiveMeta = detachBuf(minimal.data);
           } catch {
@@ -552,7 +552,7 @@ function executeHudScan(req: HudWorkerScanRequest): { result: HudWorkerScanResul
               () => (projectRenderInfoFullStmt ??= db.prepare('SELECT render_info AS data FROM steps WHERE idx = ?'))
             ),
             HUD_STEP_RENDER_INFO_PROJECTION,
-            { skipOversizedLeafFields: true }
+            HUD_GEN_PROTO_LIMITS
           );
           effectiveRenderInfo = detachBuf(projectedRenderInfo.data);
         } catch {

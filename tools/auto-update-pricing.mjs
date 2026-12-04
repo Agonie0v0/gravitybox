@@ -251,7 +251,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
     const rows = [];
     for (const line of lines) {
       const trimmed = line.trim();
-      if (/^#{1,3}\s+/.test(trimmed)) {
+      if (/^#{1,2}\s+/.test(trimmed)) {
         if (sectionHeaderRe.test(trimmed)) {
           inSection = true;
           continue;
@@ -259,7 +259,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
         if (inSection) break;
       }
       if (!inSection || !trimmed.startsWith('|')) continue;
-      const cells = trimmed.split('|').slice(1, -1).map((c) => c.trim());
+      const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
       if (cells.length < 2) continue;
       if (cells.every((c) => /^:?-+:?$/.test(c)) || /^model$/i.test(cells[0])) continue;
       rows.push(cells);
@@ -298,7 +298,7 @@ export function parseAntigravityHostModels(modelsMd, enterpriseMd = '') {
     const idMatch = idRaw.match(/`([^`]+)`/);
     if (idMatch?.[1]) {
       const cleanedId = idMatch[1]
-        .replace(/-(?:<level>|extra-high|extra-low|xhigh|high|medium|low|minimal|max)$/i, '')
+        .replace(/(?:-(?:<level>|tiered|extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking))+$/i, '')
         .replace(/-preview$/i, '')
         .trim();
       registerKeyVariants(cleanedId, isConsumer);
@@ -484,7 +484,10 @@ export function verifyOfficialPromoEvidence(cleanText, item) {
     : item.evidenceQuote;
   const normQuote = extractMatchedNormalizedQuote(cleanText, rawQuote);
   if (!normQuote) return false;
-  if (!quoteContainsDate(normQuote, promoDate)) return false;
+  const nextDayDate = nextDayStartIso(promoDate)?.slice(0, 10) ?? '';
+  if (!quoteContainsDate(normQuote, promoDate) && !(nextDayDate && quoteContainsDate(normQuote, nextDayDate))) {
+    return false;
+  }
 
   const priceNums = extractUsdPricesFromQuote(normQuote);
   return quoteMatchesRates(priceNums, {
@@ -504,26 +507,69 @@ export function isTrackedCanonicalModel(key, catalog) {
   return entry.provenance?.verification === 'confirmed';
 }
 
+function findActiveIntervalWithGapTolerance(intervals, nowMs) {
+  if (!Array.isArray(intervals) || intervals.length === 0) return null;
+  const direct = intervals.find((iv) => {
+    const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
+    const u = iv?.validUntil ? Date.parse(iv.validUntil) : Infinity;
+    return nowMs >= f && nowMs < u;
+  });
+  if (direct) return direct;
+  // 1 秒缝隙容错保护（与 src/pricing.ts 对齐：23:59:59.000Z ~ 23:59:59.999Z 归属前一段）
+  const gapMatch = intervals.find((iv) => {
+    if (!iv?.validUntil) return false;
+    const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
+    const u = Date.parse(iv.validUntil);
+    return Number.isFinite(u) && nowMs >= f && nowMs >= u && nowMs <= u + 1000;
+  });
+  return gapMatch ?? null;
+}
+
 export function resolveCurrentRate(entry, nowMs = Date.now()) {
   if (!entry) return null;
   if (Array.isArray(entry)) {
-    return (
-      entry.find((iv) => {
-        const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
-        const u = iv?.validUntil ? Date.parse(iv.validUntil) : Infinity;
-        return nowMs >= f && nowMs < u;
-      }) ?? entry[entry.length - 1]
-    );
+    return findActiveIntervalWithGapTolerance(entry, nowMs) ?? entry[entry.length - 1];
   }
   if (Array.isArray(entry.intervals) && entry.intervals.length > 0) {
-    const matched = entry.intervals.find((iv) => {
-      const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
-      const u = iv?.validUntil ? Date.parse(iv.validUntil) : Infinity;
-      return nowMs >= f && nowMs < u;
-    });
+    const matched = findActiveIntervalWithGapTolerance(entry.intervals, nowMs);
     if (matched) return matched;
   }
   return entry;
+}
+
+const TRANSITION_GRACE_WINDOW_MS = 72 * 3600 * 1000;
+
+function getRecentlyExpiredPrevInterval(entry, nowMs = Date.now()) {
+  const intervals = Array.isArray(entry) ? entry : entry?.intervals;
+  if (!Array.isArray(intervals) || intervals.length < 2) return null;
+  const active = findActiveIntervalWithGapTolerance(intervals, nowMs);
+  if (!active?.validFrom) return null;
+  const activeFromMs = Date.parse(active.validFrom);
+  if (!Number.isFinite(activeFromMs)) return null;
+  const elapsed = nowMs - activeFromMs;
+  if (elapsed < 0 || elapsed > TRANSITION_GRACE_WINDOW_MS) return null;
+  const prev = intervals.find((iv) => {
+    if (!iv || iv === active || !iv.validUntil) return false;
+    const u = Date.parse(iv.validUntil);
+    return Number.isFinite(u) && activeFromMs >= u - 1000 && activeFromMs <= u + 2000;
+  });
+  return prev ? { active, prev } : null;
+}
+
+function isRecentTransitionRollback({ entry, officialValid, official, litellm, nowMs = Date.now() }) {
+  const transition = getRecentlyExpiredPrevInterval(entry, nowMs);
+  if (!transition) return null;
+  const { prev } = transition;
+  const officialHitsPrev =
+    officialValid &&
+    tupleMatchesRate(prev, official.inputPer1M, official.outputPer1M, official.cachedPer1M, official.cacheWritePer1M);
+  const litellmHitsPrev =
+    Boolean(litellm) &&
+    tupleMatchesRate(prev, litellm.input, litellm.output, litellm.cached, litellm.cacheWrite);
+  if (officialHitsPrev || litellmHitsPrev) {
+    return transition;
+  }
+  return null;
 }
 
 export function hasPendingFutureInterval(entry, nowMs = Date.now()) {
@@ -554,24 +600,78 @@ function tupleMatchesRate(rate, inputVal, outputVal, cachedVal, cacheWriteVal) {
   return true;
 }
 
+function tierMatchesRate(rate, officialValid, official, litellm) {
+  const primaryTier = Array.isArray(rate?.contextTiers) && rate.contextTiers.length > 0 ? rate.contextTiers[0] : null;
+  if (officialValid) {
+    if (official.hasMultipleContextTiers === true) return false;
+    if (Boolean(official.hasContextTiers) !== Boolean(primaryTier)) return false;
+    const hasOfficialTierNums =
+      Number.isFinite(official.tierInputPer1M) &&
+      official.tierInputPer1M > 0 &&
+      Number.isFinite(official.tierOutputPer1M) &&
+      official.tierOutputPer1M > 0;
+    if (primaryTier && hasOfficialTierNums) {
+      if (
+        Number.isSafeInteger(official.contextThresholdTokens) &&
+        official.contextThresholdTokens > 0 &&
+        official.contextThresholdTokens !== primaryTier.thresholdTokens
+      ) {
+        return false;
+      }
+      if (!ratesClose(primaryTier.input, official.tierInputPer1M) || !ratesClose(primaryTier.output, official.tierOutputPer1M)) {
+        return false;
+      }
+      if (Number.isFinite(official.tierCachedPer1M) && !ratesClose(primaryTier.cached, official.tierCachedPer1M)) {
+        return false;
+      }
+      if (primaryTier.cacheWrite !== undefined && Number.isFinite(official.tierCacheWritePer1M) && !ratesClose(primaryTier.cacheWrite, official.tierCacheWritePer1M)) {
+        return false;
+      }
+    }
+  }
+  if (litellm?.contextTier && primaryTier && primaryTier.thresholdTokens === litellm.contextTier.thresholdTokens) {
+    if (!ratesClose(primaryTier.input, litellm.contextTier.input) || !ratesClose(primaryTier.output, litellm.contextTier.output)) {
+      return false;
+    }
+    if (Number.isFinite(litellm.contextTier.cached) && !ratesClose(primaryTier.cached, litellm.contextTier.cached)) {
+      return false;
+    }
+    if (primaryTier.cacheWrite !== undefined && Number.isFinite(litellm.contextTier.cacheWrite) && !ratesClose(primaryTier.cacheWrite, litellm.contextTier.cacheWrite)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * 若本地已预设未来区间且上游出现的差异正好吻合该预设未来区间（同时未出现未预期的其它价格偏离），
+ * 若本地已预设未来区间且上游出现的差异正好吻合该预设未来区间（同时未出现未预期的其它价格、阶梯或截止日偏离），
  * 说明属于已知且已排期生效的过渡期定价，无需每日重复报黄灯。
  */
 export function isAccountedByFutureInterval({ local, entry, officialValid, official, litellm, nowMs = Date.now() }) {
   const futureIntervals = getPendingFutureIntervals(entry, nowMs);
   if (futureIntervals.length === 0) return false;
 
+  if (officialValid && official.promoValidUntil) {
+    const existingUntil = local.validUntil ?? local.provenance?.validUntil ?? '';
+    if (!existingUntil || !existingUntil.startsWith(official.promoValidUntil.slice(0, 10))) {
+      return false;
+    }
+  }
+
   return futureIntervals.some((iv) => {
     const officialMatchesLocalOrFuture =
       !officialValid ||
-      tupleMatchesRate(local, official.inputPer1M, official.outputPer1M, official.cachedPer1M, official.cacheWritePer1M) ||
-      tupleMatchesRate(iv, official.inputPer1M, official.outputPer1M, official.cachedPer1M, official.cacheWritePer1M);
+      (tupleMatchesRate(local, official.inputPer1M, official.outputPer1M, official.cachedPer1M, official.cacheWritePer1M) &&
+        tierMatchesRate(local, true, official, null)) ||
+      (tupleMatchesRate(iv, official.inputPer1M, official.outputPer1M, official.cachedPer1M, official.cacheWritePer1M) &&
+        tierMatchesRate(iv, true, official, null));
 
     const litellmMatchesLocalOrFuture =
       !litellm ||
-      tupleMatchesRate(local, litellm.input, litellm.output, litellm.cached, litellm.cacheWrite) ||
-      tupleMatchesRate(iv, litellm.input, litellm.output, litellm.cached, litellm.cacheWrite);
+      (tupleMatchesRate(local, litellm.input, litellm.output, litellm.cached, litellm.cacheWrite) &&
+        tierMatchesRate(local, false, null, litellm)) ||
+      (tupleMatchesRate(iv, litellm.input, litellm.output, litellm.cached, litellm.cacheWrite) &&
+        tierMatchesRate(iv, false, null, litellm));
 
     return officialMatchesLocalOrFuture && litellmMatchesLocalOrFuture;
   });
@@ -696,7 +796,7 @@ export function parseOpenRouterRates(payload) {
 }
 
 const CLAUDE_FAMILY_TOKEN_SRC =
-  '(?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|extra|tiered|fast|batch|exp)[a-z]{3,16}';
+  '(?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extra|tiered|fast|batch|exp)[a-z]{3,16}';
 const CLAUDE_FAMILY_HYPHEN_RE = new RegExp(`^(claude-${CLAUDE_FAMILY_TOKEN_SRC}-)(\\d+)\\.(\\d+)$`, 'i');
 const CLAUDE_FAMILY_DOT_RE = new RegExp(`^(claude-${CLAUDE_FAMILY_TOKEN_SRC}-)(\\d+)-(\\d+)$`, 'i');
 const CLAUDE_FAMILY_FWD_RE = new RegExp(`^claude-(${CLAUDE_FAMILY_TOKEN_SRC})-(\\d+)[.-](\\d+)$`, 'i');
@@ -878,6 +978,28 @@ export function evaluateModelConsensus({
         Number.isFinite(official.tierCacheWritePer1M) &&
         !ratesClose(localPrimaryTier.cacheWrite, official.tierCacheWritePer1M)));
 
+  const promoDateChanged = Boolean(
+    officialValid &&
+      official.promoValidUntil &&
+      (() => {
+        const existingUntil = local.validUntil ?? local.provenance?.validUntil ?? '';
+        return !existingUntil || !existingUntil.startsWith(official.promoValidUntil.slice(0, 10));
+      })()
+  );
+
+  const officialHasNewCacheWrite = Boolean(
+    officialValid &&
+      local.cacheWrite === undefined &&
+      Number.isFinite(official.cacheWritePer1M) &&
+      official.cacheWritePer1M > 0
+  );
+  const litellmHasNewCacheWrite = Boolean(
+    litellm &&
+      local.cacheWrite === undefined &&
+      Number.isFinite(litellm.cacheWrite) &&
+      litellm.cacheWrite > 0
+  );
+
   const officialDiffers =
     officialValid &&
     (!ratesClose(local.input, official.inputPer1M) ||
@@ -886,8 +1008,10 @@ export function evaluateModelConsensus({
       (local.cacheWrite !== undefined &&
         Number.isFinite(official.cacheWritePer1M) &&
         !ratesClose(local.cacheWrite, official.cacheWritePer1M)) ||
+      officialHasNewCacheWrite ||
       officialTierDiffers ||
-      official.hasMultipleContextTiers === true);
+      official.hasMultipleContextTiers === true ||
+      promoDateChanged);
 
   const litellmTierDiffers =
     Boolean(litellm?.contextTier && localPrimaryTier && localPrimaryTier.thresholdTokens === litellm.contextTier.thresholdTokens) &&
@@ -906,6 +1030,7 @@ export function evaluateModelConsensus({
       (local.cacheWrite !== undefined &&
         Number.isFinite(litellm.cacheWrite) &&
         !ratesClose(local.cacheWrite, litellm.cacheWrite)) ||
+      litellmHasNewCacheWrite ||
       litellmTierDiffers);
 
   if (!officialDiffers && !litellmDiffers) {
@@ -917,6 +1042,12 @@ export function evaluateModelConsensus({
   }
 
   const reasons = [];
+  const recentRollback = isRecentTransitionRollback({ entry: localEntry, officialValid, official, litellm, nowMs });
+  if (recentRollback) {
+    reasons.push(
+      `当前处于预定调价过渡宽限期（原区间刚于 ${String(recentRollback.prev.validUntil).slice(0, 10)} 结束，上游仍报旧区间价格），禁止自动回滚，需人工复核`
+    );
+  }
   const officialSelfVerified = Boolean(
     officialValid && official.confidence === 'high' && official.evidenceVerified === true
   );
@@ -929,6 +1060,17 @@ export function evaluateModelConsensus({
     }
     if (local.cacheWrite !== undefined && local.cacheWrite > 0 && !Number.isFinite(official.cacheWritePer1M)) {
       reasons.push('本地已配置cacheWrite且官网未提取cacheWrite报价，无法单源自证');
+    }
+    if (
+      local.cacheWrite !== undefined &&
+      Number.isFinite(official.cacheWritePer1M) &&
+      !ratesClose(local.cacheWrite, official.cacheWritePer1M) &&
+      !officialSelfVerified
+    ) {
+      reasons.push('cacheWrite变动但LiteLLM缺失且官网未通过原文核验');
+    }
+    if (officialHasNewCacheWrite && !officialSelfVerified) {
+      reasons.push('官网新增cacheWrite报价但未通过原文核验，需人工复核');
     }
   }
 
@@ -946,11 +1088,27 @@ export function evaluateModelConsensus({
       reasons.push('LiteLLM缺少cached报价无法交叉印证');
     }
 
-    if (local.cacheWrite !== undefined && local.cacheWrite > 0) {
+    if (local.cacheWrite !== undefined || officialHasNewCacheWrite || litellmHasNewCacheWrite) {
       const offCw = Number.isFinite(official.cacheWritePer1M) ? official.cacheWritePer1M : null;
       const ltCw = Number.isFinite(litellm.cacheWrite) ? litellm.cacheWrite : null;
-      if (offCw === null || (ltCw !== null && !ratesClose(offCw, ltCw)) || (ltCw === null && !officialSelfVerified)) {
+      if (local.cacheWrite !== undefined && local.cacheWrite > 0 && offCw === null) {
         reasons.push('本地已配置cacheWrite但双源未能一致印证');
+      } else if (offCw !== null && ltCw !== null && !ratesClose(offCw, ltCw)) {
+        reasons.push(`官网cacheWrite($${offCw})与LiteLLM($${ltCw})偏差>1%`);
+      } else if (
+        offCw !== null &&
+        ltCw === null &&
+        (local.cacheWrite === undefined || !ratesClose(local.cacheWrite, offCw)) &&
+        !officialSelfVerified
+      ) {
+        reasons.push('本地已配置cacheWrite但双源未能一致印证');
+      } else if (
+        offCw === null &&
+        ltCw !== null &&
+        ltCw > 0 &&
+        (local.cacheWrite === undefined || !ratesClose(local.cacheWrite, ltCw))
+      ) {
+        reasons.push(`LiteLLM含cacheWrite($${ltCw})但官网未提取对应报价，需人工复核`);
       }
     }
   }
@@ -970,7 +1128,8 @@ export function evaluateModelConsensus({
     if (
       official.inputPer1M > MAX_SAFE_USD_PER_M ||
       official.outputPer1M > MAX_SAFE_USD_PER_M ||
-      (Number.isFinite(official.cachedPer1M) && official.cachedPer1M > MAX_SAFE_USD_PER_M)
+      (Number.isFinite(official.cachedPer1M) && (official.cachedPer1M < 0 || official.cachedPer1M > MAX_SAFE_USD_PER_M)) ||
+      (Number.isFinite(official.cacheWritePer1M) && (official.cacheWritePer1M < 0 || official.cacheWritePer1M > MAX_SAFE_USD_PER_M))
     ) {
       reasons.push(`提取单价超过$${MAX_SAFE_USD_PER_M}/1M安全上限`);
     }
@@ -1404,13 +1563,15 @@ export function evaluateNewModelStagingCandidate({ id, vendor = 'Upstream', url 
     reasons.push('官网与 LiteLLM 均缺少 cached 读缓存报价，拒绝静默置零');
   }
 
-  const offCw = official && Number.isFinite(official.cacheWritePer1M) && official.cacheWritePer1M > 0 ? official.cacheWritePer1M : null;
+  const offCw = official && Number.isFinite(official.cacheWritePer1M) && official.cacheWritePer1M >= 0 ? official.cacheWritePer1M : null;
   const ltCw = litellm && Number.isFinite(litellm.cacheWrite) && litellm.cacheWrite >= 0 ? litellm.cacheWrite : null;
   if (offCw !== null) {
     if (offCw > MAX_SAFE_USD_PER_M) {
       reasons.push(`提取 cacheWrite 单价超过$${MAX_SAFE_USD_PER_M}/1M安全上限`);
-    } else if ((ltCw !== null && !ratesClose(offCw, ltCw)) || (ltCw === null && !officialSelfVerified)) {
+    } else if (offCw > 0 && ((ltCw !== null && !ratesClose(offCw, ltCw)) || (ltCw === null && !officialSelfVerified))) {
       reasons.push('官网含未经 LiteLLM 一致确认的 cacheWrite（或延迟生效条款）');
+    } else if (offCw === 0 && ltCw !== null && ltCw > 0) {
+      reasons.push(`官网cacheWrite($0)与LiteLLM($${ltCw})偏差>1%`);
     }
   } else if (ltCw !== null && ltCw > 0) {
     reasons.push(`LiteLLM 含 cacheWrite($${ltCw}) 但官网未提取到对应报价，需人工复核`);
@@ -1622,6 +1783,60 @@ export function applyStagedNewModels(catalog, stagedModels, nowMs = Date.now(), 
 }
 
 /**
+ * 依据 Antigravity 官方 models.md 消费级在售表（Free/Pro/Ultra 任一列为 ✅）同步 catalog.activeModels：
+ * - 移出已下架或转入仅 Enterprise 的旧模型（绝不删除 catalog.prices / feedModels，保障历史账本核算）；
+ * - 提升已在 feedModels 中有官方定价且恢复消费级在售的模型。
+ * 为防官网表格解析异常误清空 activeModels，要求 consumerKeys 不少于 2 项且同步后列表不少于 2 项。
+ */
+export function syncActiveModelsWithHostCatalog(catalog, antigravityHost, options = {}) {
+  const { mutate = true } = options;
+  if (
+    !catalog ||
+    !Array.isArray(catalog.activeModels) ||
+    !catalog.prices ||
+    typeof catalog.prices !== 'object' ||
+    !antigravityHost ||
+    !(antigravityHost.consumerKeys instanceof Set) ||
+    antigravityHost.consumerKeys.size < 2
+  ) {
+    return { changed: false, added: [], removed: [] };
+  }
+
+  const consumerKeys = antigravityHost.consumerKeys;
+  const feedSet = new Set(Array.isArray(catalog.feedModels) ? catalog.feedModels : []);
+  const currentActive = catalog.activeModels;
+  const retained = [];
+  const removed = [];
+  for (const key of currentActive) {
+    if (consumerKeys.has(key)) {
+      retained.push(key);
+    } else {
+      removed.push(key);
+    }
+  }
+
+  const retainedSet = new Set(retained);
+  const added = [];
+  for (const key of consumerKeys) {
+    if (retainedSet.has(key)) continue;
+    if (!Object.hasOwn(catalog.prices, key)) continue;
+    if (feedSet.size > 0 && !feedSet.has(key)) continue;
+    retained.push(key);
+    retainedSet.add(key);
+    added.push(key);
+  }
+
+  if ((added.length === 0 && removed.length === 0) || retained.length < 2) {
+    return { changed: false, added: [], removed: [] };
+  }
+
+  if (mutate) {
+    catalog.activeModels = retained;
+  }
+  return { changed: true, added, removed };
+}
+
+/**
  * 以不篡改历史的方式安全增量更新 catalog.prices[key] 与顶层版本元数据。
  */
 export function applyVerifiedPriceUpdate(catalog, key, proposed, nowMs = Date.now(), options = {}) {
@@ -1637,12 +1852,28 @@ export function applyVerifiedPriceUpdate(catalog, key, proposed, nowMs = Date.no
   const currentActive = resolveCurrentRate(entry, nowMs);
   const baseProv = currentActive?.provenance ?? entry.provenance ?? {};
 
+  const tierTag = Array.isArray(proposed.contextTiers) && proposed.contextTiers.length > 0
+    ? formatThresholdTag(proposed.contextTiers[0].thresholdTokens)
+    : null;
+  const cwTag = Number.isFinite(proposed.cacheWrite) && proposed.cacheWrite > 0 ? `$${proposed.cacheWrite}` : null;
+  const extraPartsZh = [
+    ...(tierTag ? [`含 >${tierTag} 长上下文阶梯价`] : []),
+    ...(cwTag ? [`含缓存写入 ${cwTag}`] : []),
+  ];
+  const extraPartsEn = [
+    ...(tierTag ? [`includes >${tierTag} context tier`] : []),
+    ...(cwTag ? [`includes cache write ${cwTag}`] : []),
+  ];
   const newProv = {
     ...(baseProv.sourceUrl ? { sourceUrl: baseProv.sourceUrl } : {}),
     ...(baseProv.platform ? { platform: baseProv.platform } : {}),
     ...(baseProv.platformEn ? { platformEn: baseProv.platformEn } : {}),
-    conditions: `标准全量定价（${todayDate}生效）`,
-    conditionsEn: `Standard list pricing (effective ${todayDate})`,
+    conditions: extraPartsZh.length > 0
+      ? `标准全量定价（${todayDate}生效；${extraPartsZh.join('；')}）`
+      : `标准全量定价（${todayDate}生效）`,
+    conditionsEn: extraPartsEn.length > 0
+      ? `Standard list pricing (effective ${todayDate}; ${extraPartsEn.join('; ')})`
+      : `Standard list pricing (effective ${todayDate})`,
     checkedAt: todayDate,
     validFrom: todayStartIso,
     validUntil: null,
@@ -1699,24 +1930,22 @@ export function applyVerifiedPriceUpdate(catalog, key, proposed, nowMs = Date.no
       ];
     }
   } else {
-    const activeIdx = entry.intervals.findIndex((iv) => {
-      const f = iv?.validFrom ? Date.parse(iv.validFrom) : -Infinity;
-      const u = iv?.validUntil ? Date.parse(iv.validUntil) : Infinity;
-      return nowMs >= f && nowMs < u;
-    });
+    const matchedIv = findActiveIntervalWithGapTolerance(entry.intervals, nowMs);
+    const activeIdx = matchedIv ? entry.intervals.indexOf(matchedIv) : -1;
     const targetIdx = activeIdx >= 0 ? activeIdx : entry.intervals.length - 1;
     const activeIv = entry.intervals[targetIdx];
     const activeFromMs = activeIv?.validFrom ? Date.parse(activeIv.validFrom) : NaN;
     const isSameDayOrLaterActive =
       Number.isFinite(activeFromMs) && Number.isFinite(todayStartMs) && activeFromMs >= todayStartMs;
 
-    if (isSameDayOrLaterActive && !activeIv.validUntil) {
+    if (isSameDayOrLaterActive) {
       activeIv.input = proposed.input;
       activeIv.output = proposed.output;
       activeIv.cached = proposed.cached;
+      activeIv.validUntil = null;
       if (proposed.cacheWrite !== undefined) activeIv.cacheWrite = proposed.cacheWrite;
       if (Array.isArray(proposed.contextTiers)) activeIv.contextTiers = proposed.contextTiers;
-      activeIv.provenance = { ...newProv, validFrom: activeIv.validFrom };
+      activeIv.provenance = { ...newProv, validFrom: activeIv.validFrom, validUntil: null };
     } else {
       activeIv.validUntil = yesterdayEndIso;
       activeIv.provenance = { ...(activeIv.provenance ?? baseProv), validUntil: yesterdayEndIso };
@@ -1752,6 +1981,7 @@ function collectExpiringIntervals(catalog, nowMs = Date.now()) {
   const expiring = [];
   const seen = new Set();
   for (const [key, entry] of Object.entries(catalog.prices ?? {})) {
+    const intervals = Array.isArray(entry) ? entry : (Array.isArray(entry?.intervals) ? entry.intervals : null);
     const items = Array.isArray(entry) ? entry : [entry, ...(entry.intervals ?? [])];
     for (const item of items) {
       const validUntil = item?.validUntil ?? item?.provenance?.validUntil;
@@ -1759,10 +1989,11 @@ function collectExpiringIntervals(catalog, nowMs = Date.now()) {
       const untilMs = Date.parse(validUntil);
       if (!Number.isFinite(untilMs)) continue;
       const hasSuccessor =
-        Array.isArray(entry?.intervals) &&
-        entry.intervals.some((iv) => {
-          const fromMs = iv?.validFrom ? Date.parse(iv.validFrom) : NaN;
-          return Number.isFinite(fromMs) && fromMs >= untilMs - 1000 && !iv.validUntil;
+        Array.isArray(intervals) &&
+        intervals.some((iv) => {
+          if (!iv || iv === item || !iv.validFrom) return false;
+          const fromMs = Date.parse(iv.validFrom);
+          return Number.isFinite(fromMs) && fromMs >= untilMs - 1000 && fromMs <= untilMs + 1000;
         });
       if (!hasSuccessor && untilMs - nowMs <= WARN_HORIZON_MS) {
         const dedupKey = `${key}\0${validUntil}`;
@@ -2017,6 +2248,7 @@ export async function runAutoUpdatePricing(options = {}) {
           })?.key ??
           null;
 
+        const canonicalNewKey = canonicalCatalogKeyForNewModel(normName) || normName;
         if (matchedKey) {
           if (!officialByKey.has(matchedKey) || enrichedItem.catalogKey === matchedKey) {
             officialByKey.set(matchedKey, enrichedItem);
@@ -2026,9 +2258,9 @@ export async function runAutoUpdatePricing(options = {}) {
           MODERN_RADAR_MODEL_RE.test(normName) &&
           !IGNORED_RADAR_SUFFIX_RE.test(normName) &&
           ![...normVariants].some((v) => knownAliasSet.has(v)) &&
-          !seenNewModels.has(normName)
+          !seenNewModels.has(canonicalNewKey)
         ) {
-          seenNewModels.add(normName);
+          seenNewModels.add(canonicalNewKey);
           if (filterByAntigravityHost) {
             if (!antigravityHost) {
               continue;
@@ -2155,9 +2387,28 @@ export async function runAutoUpdatePricing(options = {}) {
 
   const expiring = collectExpiringIntervals(catalog, nowMs);
 
+  const canSyncHostActiveModels = Boolean(
+    filterByAntigravityHost && antigravityHost && pageAlerts.length === 0
+  );
+  const previewActiveList = Array.isArray(catalog.activeModels) ? [...catalog.activeModels] : [];
+  if (canSyncHostActiveModels && stagedNewModels.length > 0) {
+    for (const candidate of stagedNewModels) {
+      if (antigravityHost.consumerKeys.has(candidate.catalogKey) && !previewActiveList.includes(candidate.catalogKey)) {
+        previewActiveList.push(candidate.catalogKey);
+      }
+    }
+  }
+  const activeModelsSync = canSyncHostActiveModels
+    ? syncActiveModelsWithHostCatalog(
+        { ...catalog, activeModels: previewActiveList },
+        antigravityHost,
+        { mutate: false }
+      )
+    : { changed: false, added: [], removed: [] };
+
   // 5. 执行增量写入
   let filesModified = false;
-  if (writeMode && (greenUpdates.length > 0 || stagedNewModels.length > 0)) {
+  if (writeMode && (greenUpdates.length > 0 || stagedNewModels.length > 0 || activeModelsSync.changed)) {
     const todayDate = new Date(nowMs).toISOString().slice(0, 10);
     for (const item of greenUpdates) {
       applyVerifiedPriceUpdate(catalog, item.key, item.proposed, nowMs, { bumpVersion: false });
@@ -2167,6 +2418,9 @@ export async function runAutoUpdatePricing(options = {}) {
         bumpVersion: false,
         promoteActiveKeys: filterByAntigravityHost && antigravityHost ? antigravityHost.consumerKeys : null,
       });
+    }
+    if (canSyncHostActiveModels) {
+      syncActiveModelsWithHostCatalog(catalog, antigravityHost, { mutate: true });
     }
     catalog.pricingVersion = bumpCatalogVersion(catalog.pricingVersion, todayDate);
     catalog.pricingUpdatedAt = new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -2181,7 +2435,7 @@ export async function runAutoUpdatePricing(options = {}) {
   const unapprovedNewModels = filterByAntigravityHost ? newModelsRadar.length > 0 : (newModelsRadar.length > 0 || stagedNewModels.length > 0);
   if (yellowItems.length > 0 || expiring.length > 0 || unapprovedNewModels) {
     decision = 'yellow_needs_review';
-  } else if (greenUpdates.length > 0 || (filterByAntigravityHost && stagedNewModels.length > 0)) {
+  } else if (greenUpdates.length > 0 || (filterByAntigravityHost && (stagedNewModels.length > 0 || activeModelsSync.changed))) {
     decision = 'green_auto_merge';
   } else if (pageAlerts.length > 0) {
     decision = 'fetch_failed';
@@ -2205,6 +2459,15 @@ export async function runAutoUpdatePricing(options = {}) {
     `- **Gemini Flash Extraction**: ${geminiApiKey ? `enabled (\`${geminiUsage.model}\`${geminiTokenSummary})` : 'skipped (GEMINI_API_KEY not set)'}`,
     `- **Verified Consensus Updates (Green)**: ${greenUpdates.length}`,
     `- **Auto-Staged Host Models**: ${stagedNewModels.length}`,
+    ...(activeModelsSync.changed
+      ? [
+          `- **Active Models Sync**: +${activeModelsSync.added.length} / -${activeModelsSync.removed.length}` +
+            ` (${[
+              ...(activeModelsSync.added.length > 0 ? [`promoted: ${activeModelsSync.added.map((k) => `\`${k}\``).join(', ')}`] : []),
+              ...(activeModelsSync.removed.length > 0 ? [`retired: ${activeModelsSync.removed.map((k) => `\`${k}\``).join(', ')}`] : []),
+            ].join('; ')})`,
+        ]
+      : []),
     ...(filterByAntigravityHost ? [`- **Ignored Non-Antigravity Models**: ${filteredNonHostModels.length}`] : []),
     `- **Needs Review / Divergence / New Models (Yellow)**: ${yellowItems.length + newModelsRadar.length}`,
     `- **Expiring Promotional Intervals (<=14d)**: ${expiring.length}`,
@@ -2282,6 +2545,7 @@ export async function runAutoUpdatePricing(options = {}) {
     filteredNonHostModels,
     greenUpdates,
     stagedNewModels,
+    activeModelsSync,
     yellowItems,
     newModelsRadar,
     expiring,

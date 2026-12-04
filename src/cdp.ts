@@ -9,6 +9,10 @@ export function assertLoopback(raw: string, protocols: string[] = ['ws:']): URL 
   return url;
 }
 
+export function isValidExecutionContextId(contextId: unknown): contextId is number {
+  return typeof contextId === 'number' && Number.isSafeInteger(contextId) && contextId > 0;
+}
+
 export class CDP extends EventEmitter {
   private socket?: WebSocket;
   private cancelConnect?: () => void;
@@ -66,10 +70,21 @@ export class CDP extends EventEmitter {
   }
   async evaluate(expression: string, contextId?: number): Promise<any> {
     const params: Record<string, unknown> = { expression, returnByValue: true, awaitPromise: true };
-    if (contextId !== undefined) params.contextId = contextId;
+    if (arguments.length >= 2) {
+      if (!isValidExecutionContextId(contextId)) {
+        throw new Error(bt('cdp.connection_closed'));
+      }
+      params.contextId = contextId;
+    }
     const result = await this.send('Runtime.evaluate', params);
     if (result.exceptionDetails) throw new Error(bt('cdp.eval_failed'));
     return result.result?.value;
+  }
+  async evaluateIsolated(expression: string, contextId: number): Promise<any> {
+    if (!isValidExecutionContextId(contextId)) {
+      throw new Error(bt('cdp.connection_closed'));
+    }
+    return this.evaluate(expression, contextId);
   }
   private rejectAll() {
     for (const waiter of this.pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error(bt('cdp.connection_closed'))); }

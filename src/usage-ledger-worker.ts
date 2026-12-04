@@ -1,19 +1,28 @@
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { parentPort, workerData } from 'node:worker_threads';
 import { existsSync, lstatSync, readFileSync, writeFileSync, chmodSync, mkdirSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import type { LedgerEvent } from './usage-ledger.js';
 import { isOwnedByCurrentUser } from './platform/index.js';
 import {
     aggregateLedger,
     bumpAggregateModelCatalogEpoch,
+    ensureEventIndexSchema,
+    getActiveEventIndexBackfillCursor,
     invalidateAggregateIndexCache,
+    isEventIndexCurrent,
     isUnpricedZeroSentinel,
     ledgerEventPage,
+    markEventIndexSynced,
+    resetEventIndexBackfillState,
+    runUpsertEventIndex,
     safeRollback,
+    stepEventIndexBackfill,
+    UPSERT_EVENT_INDEX_SQL,
 } from './usage-aggregate.js';
-import { revalueLedger, writeRateLocksJsonMirror } from './usage-revalue.js';
+import { readRateMirror, revalueLedger, syncRateLocksJsonMirrorBounded } from './usage-revalue.js';
 import {
     registerObservedIdeModels,
     resetAndRegisterRemoteModelMetadata,
@@ -21,7 +30,7 @@ import {
 } from './model-catalog.js';
 import {
     calculateEstimatedUsd,
-    matchPricingKeys,
+    lookupPricingEntry,
     PRICING_METADATA,
     resolveContextTierPricing,
     resolvePricingForTimestamp,
@@ -29,7 +38,7 @@ import {
     type ApiPricingEntry,
 } from './pricing.js';
 import { normalizeThinkingEffort } from './model-identity.js';
-import { resolveDatabaseModelFullName, type SyncReceipt } from './usage-types.js';
+import { resolveDatabaseModelFullName, type LocalSourceReceipt, type SyncReceipt } from './usage-types.js';
 import { compareFeedFreshness } from './usage-pricing.js';
 import { bt, setActiveLocale } from './i18n.js';
 function isValidOptionalDuration(value: unknown): boolean {
@@ -59,6 +68,18 @@ export function validSyncReceipt(item: unknown): item is SyncReceipt {
         && typeof r.step_offset === 'number' && Number.isSafeInteger(r.step_offset) && r.step_offset >= 0
         && typeof r.last_modified_sec === 'number' && Number.isFinite(r.last_modified_sec) && r.last_modified_sec >= 0
         && typeof r.step_count === 'number' && Number.isSafeInteger(r.step_count) && r.step_count >= 0
+        && typeof r.committed_at === 'number' && Number.isFinite(r.committed_at) && r.committed_at >= 0;
+}
+export function validLocalSourceReceipt(item: unknown): item is LocalSourceReceipt {
+    if (!item || typeof item !== 'object')
+        return false;
+    const r = item as LocalSourceReceipt;
+    return typeof r.source_id === 'string' && r.source_id.length > 0
+        && typeof r.mtime_ms === 'number' && Number.isFinite(r.mtime_ms) && r.mtime_ms >= 0
+        && typeof r.size === 'number' && Number.isSafeInteger(r.size) && r.size >= 0
+        && typeof r.wal_mtime_ms === 'number' && Number.isFinite(r.wal_mtime_ms) && r.wal_mtime_ms >= 0
+        && typeof r.wal_size === 'number' && Number.isSafeInteger(r.wal_size) && r.wal_size >= 0
+        && typeof r.projection_version === 'number' && Number.isSafeInteger(r.projection_version) && r.projection_version >= 0
         && typeof r.committed_at === 'number' && Number.isFinite(r.committed_at) && r.committed_at >= 0;
 }
 const CONFIDENCE_RANK: Record<string, number> = {
@@ -96,8 +117,8 @@ interface LegacyBaselineCache {
     events: LedgerEvent[];
 }
 let cachedLegacyBaseline: LegacyBaselineCache | null = null;
-const importedRatesStamps = new Map<string, string>();
-const importedLegacyStamps = new Map<string, string>();
+const initializedDbIdentities = new Set<string>();
+
 
 let cachedWorkerRemoteMeta: {
     path: string;
@@ -239,21 +260,50 @@ function syncWorkerRemoteMetadata(ledgerPath: string): void {
     }
 }
 
+function syncRateLocksJsonMirrorIfBounded(db: DatabaseSync, dbPath: string, ratesPath: string): void {
+    if (!syncRateLocksJsonMirrorBounded(db, ratesPath)) {
+        return;
+    }
+    refreshImportedRatesStamp(dbPath, db);
+}
+
 function getDbIdentity(dbPath: string): string {
     const dbStat = existsSync(dbPath) ? lstatSync(dbPath) : null;
     return dbStat ? `${dbPath}|${dbStat.dev}:${dbStat.ino}` : dbPath;
 }
 
-function refreshImportedRatesStamp(dbPath: string): void {
+function getDbRuntimeIdentity(db: DatabaseSync, dbPath: string): string {
+    const instanceId = readLedgerMeta(db, 'ledger_instance_id') ?? '';
+    return instanceId ? `${getDbIdentity(dbPath)}|${instanceId}` : getDbIdentity(dbPath);
+}
+
+function readLedgerMeta(db: DatabaseSync, key: string): string | null {
+    try {
+        const row = db.prepare('SELECT value FROM ledger_meta WHERE key=?').get(key) as { value?: unknown } | undefined;
+        return typeof row?.value === 'string' ? row.value : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeLedgerMeta(db: DatabaseSync, key: string, value: string): void {
+    try {
+        db.prepare('INSERT OR REPLACE INTO ledger_meta(key,value) VALUES(?,?)').run(key, value);
+    } catch {
+        // ignore if read-only or table absent
+    }
+}
+
+function refreshImportedRatesStamp(dbPath: string, db?: DatabaseSync): void {
     const ratesPath = join(dirname(dbPath), 'usage-rate-locks.json');
     if (!existsSync(ratesPath)) return;
     try {
         regular(ratesPath);
         const ratesStat = lstatSync(ratesPath);
-        importedRatesStamps.set(
-            getDbIdentity(dbPath),
-            `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`
-        );
+        const stamp = `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`;
+        if (db) {
+            writeLedgerMeta(db, 'imported_rates_stamp', stamp);
+        }
     } catch {
         // ignore stamp refresh error
     }
@@ -265,14 +315,17 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
     if (!existsSync(ratesPath)) return;
     regular(ratesPath);
     const ratesStat = lstatSync(ratesPath);
-    if (ratesStat.size > 16 * 1024 * 1024)
-        throw Error(bt('ledger.err.legacy_rates_budget'));
     const ratesStamp = `${ratesStat.dev}:${ratesStat.ino}:${ratesStat.size}:${ratesStat.mtimeMs}`;
-    if (importedRatesStamps.get(dbIdentity) === ratesStamp) return;
-    const rates = JSON.parse(readFileSync(ratesPath, 'utf8'));
+    if (readLedgerMeta(db, 'imported_rates_stamp') === ratesStamp) {
+        return;
+    }
+    const bytes = readRateMirror(ratesPath);
+    if (!bytes) return;
+    const rates = JSON.parse(bytes.toString('utf8'));
     if (rates.version !== 1 || !rates.entries || typeof rates.entries !== 'object')
         throw Error(bt('ledger.err.legacy_rates_invalid'));
     const entries = Object.entries<any>(rates.entries);
+    let insertedCount = 0;
     if (entries.length > 0) {
         const insertRate = db.prepare('INSERT OR IGNORE INTO rate_locks VALUES(?,?,?)');
         db.exec('BEGIN IMMEDIATE');
@@ -281,26 +334,39 @@ function ensureImportedLegacyRates(db: DatabaseSync, dbPath: string): void {
                 const price = compactUnitPrice(item.price ?? rates.profiles?.[item.p]);
                 if (!price || !Number.isFinite(item.usd) || item.usd < 0)
                     throw Error(bt('ledger.err.legacy_rate_entry_invalid'));
-                insertRate.run(key, JSON.stringify(price), item.usd);
+                insertedCount += Number(insertRate.run(key, JSON.stringify(price), item.usd).changes ?? 0);
             }
+            if (insertedCount > 0) {
+                db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),0)').run();
+                db.prepare("DELETE FROM ledger_meta WHERE key='rates_reconciled_rev'").run();
+            }
+            writeLedgerMeta(db, 'imported_rates_stamp', ratesStamp);
             db.exec('COMMIT');
         }
         catch (error) {
             safeRollback(db);
             throw error;
         }
+    } else {
+        writeLedgerMeta(db, 'imported_rates_stamp', ratesStamp);
     }
-    importedRatesStamps.set(dbIdentity, ratesStamp);
+    if (insertedCount > 0) {
+        invalidateAggregateIndexCache(dbIdentity);
+    }
 }
 
-function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPath: string, legacyEvents: LedgerEvent[]): void {
+function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPath: string, legacyEvents: LedgerEvent[], importRates = true): void {
     const dbIdentity = getDbIdentity(dbPath);
-    ensureImportedLegacyRates(db, dbPath);
+    if (importRates) ensureImportedLegacyRates(db, dbPath);
     const legacyStamp = cachedLegacyBaseline?.path === legacyPath
         ? `${cachedLegacyBaseline.dev}:${cachedLegacyBaseline.ino}:${cachedLegacyBaseline.size}:${cachedLegacyBaseline.mtimeMs}`
         : `len:${legacyEvents.length}`;
-    if (legacyEvents.length > 0 && importedLegacyStamps.get(dbIdentity) !== legacyStamp) {
+    if (legacyEvents.length > 0) {
+        if (readLedgerMeta(db, 'imported_legacy_stamp') === legacyStamp) {
+            return;
+        }
         const importable = legacyEvents.filter(event => !isSyntheticRecoveredDb(event.db_file));
+        let insertedLegacy = 0;
         if (importable.length > 0) {
             const insert = db.prepare('INSERT OR IGNORE INTO events(event_key,timestamp,account_id,model,payload) VALUES(?,?,?,?,?)');
             const revision = db.prepare('INSERT INTO event_revisions(event_key,timestamp,payload) VALUES(?,?,?)');
@@ -308,17 +374,28 @@ function ensureImportedLegacyBaseline(db: DatabaseSync, dbPath: string, legacyPa
             try {
                 for (const event of importable) {
                     const payload = JSON.stringify({ ...event, account_id: undefined, account_email: undefined, account_confidence: 'legacy' });
-                    if (insert.run(event.event_key!, event.timestamp_seconds, null, event.model, payload).changes)
+                    if (insert.run(event.event_key!, event.timestamp_seconds, null, event.model, payload).changes) {
                         revision.run(event.event_key!, event.timestamp_seconds, payload);
+                        insertedLegacy++;
+                    }
                 }
+                if (insertedLegacy > 0) {
+                    resetEventIndexBackfillState(db);
+                    db.prepare("DELETE FROM ledger_meta WHERE key='rates_reconciled_rev'").run();
+                }
+                writeLedgerMeta(db, 'imported_legacy_stamp', legacyStamp);
                 db.exec('COMMIT');
             }
             catch (error) {
                 safeRollback(db);
                 throw error;
             }
+        } else {
+            writeLedgerMeta(db, 'imported_legacy_stamp', legacyStamp);
         }
-        importedLegacyStamps.set(dbIdentity, legacyStamp);
+        if (insertedLegacy > 0) {
+            invalidateAggregateIndexCache(dbIdentity);
+        }
     }
 }
 
@@ -458,6 +535,46 @@ function findMatchingLegacyRows(
 
 const DEDUP_MAINTENANCE_KEY = 'dedup_legacy_aliases_v1';
 
+function prepareAliasWrite(db: DatabaseSync) {
+    const writeAlias = db.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)');
+    const writeSequence = db.prepare('INSERT OR REPLACE INTO event_alias_sequences VALUES(?,?)');
+    return (legacyKey: string, eventKey: string, createdSeq: number) => {
+        const result = writeAlias.run(legacyKey, eventKey);
+        writeSequence.run(legacyKey, createdSeq);
+        return result;
+    };
+}
+
+function ensureAliasSequenceSchema(db: DatabaseSync): void {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+        db.exec('CREATE TABLE IF NOT EXISTS event_alias_sequences(legacy_key TEXT PRIMARY KEY, created_seq INTEGER NOT NULL DEFAULT 0)');
+        const columns = db.prepare('PRAGMA table_info(event_aliases)').all();
+        if (columns.some(column => column.name === 'created_seq')) {
+            db.exec(`
+                INSERT OR IGNORE INTO event_alias_sequences SELECT legacy_key, COALESCE(created_seq,0) FROM event_aliases;
+                CREATE TABLE event_aliases_two_columns(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);
+                INSERT INTO event_aliases_two_columns SELECT legacy_key,event_key FROM event_aliases;
+                DROP TABLE event_aliases;
+                ALTER TABLE event_aliases_two_columns RENAME TO event_aliases;
+            `);
+        }
+        // Old writers can still replace or delete an alias. Clear its sidecar even with recursive_triggers disabled.
+        db.exec(`
+            CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);
+            CREATE TRIGGER IF NOT EXISTS alias_sequence_on_insert BEFORE INSERT ON event_aliases
+            BEGIN DELETE FROM event_alias_sequences WHERE legacy_key=NEW.legacy_key; END;
+            CREATE TRIGGER IF NOT EXISTS alias_sequence_on_delete AFTER DELETE ON event_aliases
+            BEGIN DELETE FROM event_alias_sequences WHERE legacy_key=OLD.legacy_key; END;
+            DELETE FROM event_aliases WHERE legacy_key=event_key;
+            COMMIT;
+        `);
+    } catch (error) {
+        safeRollback(db);
+        throw error;
+    }
+}
+
 function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
     const done = db.prepare('SELECT last_run FROM ledger_maintenance WHERE key=?').get(DEDUP_MAINTENANCE_KEY);
     if (done) return;
@@ -504,7 +621,7 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
         }
     }
 
-    const alias = db.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)');
+    const alias = prepareAliasWrite(db);
     const redirectAlias = db.prepare('UPDATE event_aliases SET event_key=? WHERE event_key=?');
     const deleteSelfAlias = db.prepare('DELETE FROM event_aliases WHERE legacy_key=?');
     const copyLock = db.prepare('INSERT OR IGNORE INTO rate_locks(event_key,unit_price,usd) SELECT ?,unit_price,usd FROM rate_locks WHERE event_key=?');
@@ -571,23 +688,27 @@ function reconcileDuplicateLegacyAliases(db: DatabaseSync): void {
                 const nextTs = merged.timestamp_seconds || winner.timestamp;
                 if (nextPayload !== winner.payload || nextTs !== winner.timestamp || maxObserved !== winner.observed_at) {
                     updateWinner.run(nextTs, merged.account_id ?? null, nextPayload, maxObserved, winner.event_key);
-                    insertRevision.run(winner.event_key, nextTs, nextPayload);
-                    revisionsInserted++;
                 }
+                const revInfo = insertRevision.run(winner.event_key, nextTs, nextPayload);
+                const aliasSeq = Number(revInfo.lastInsertRowid ?? 0);
+                revisionsInserted++;
                 lastWinner = { event_key: winner.event_key, timestamp: nextTs, payload: nextPayload };
                 for (let i = 1; i < bucket.length; i++) {
                     const loser = bucket[i]!;
                     copyLock.run(winner.event_key, loser.event_key);
-                    alias.run(loser.event_key, winner.event_key);
+                    alias(loser.event_key, winner.event_key, aliasSeq);
                     redirectAlias.run(winner.event_key, loser.event_key);
                 }
-                if (leg && leg !== winner.event_key) alias.run(leg, winner.event_key);
+                if (leg && leg !== winner.event_key) alias(leg, winner.event_key, aliasSeq);
                 deleteSelfAlias.run(winner.event_key);
                 reconciledGroups++;
             }
         }
         if (reconciledGroups > 0 && revisionsInserted === 0 && lastWinner) {
             insertRevision.run(lastWinner.event_key, lastWinner.timestamp, lastWinner.payload);
+        }
+        if (reconciledGroups > 0) {
+            resetEventIndexBackfillState(db);
         }
         db.prepare('INSERT OR REPLACE INTO ledger_maintenance VALUES(?,?)').run(DEDUP_MAINTENANCE_KEY, Date.now());
         db.exec('COMMIT');
@@ -638,6 +759,10 @@ function runRequest(payload: {
         return {};
     if (!existsSync(path) && operation === 'receipts')
         return {};
+    if (!existsSync(path) && operation === 'local-source-receipts')
+        return {};
+    if (!existsSync(path) && operation === 'ledger-state')
+        return { exists: false, instanceId: null, maxSeq: 0, rateRevision: 0, eventsCount: 0, localSourceReceipts: {} };
     if (!existsSync(path) && operation === 'version')
         return JSON.stringify([0, 0]);
     if (!existsSync(path) && operation === 'events')
@@ -646,15 +771,25 @@ function runRequest(payload: {
         return [...result.values()];
     if (!existsSync(path) && operation === 'purge-forked-clones')
         return { deleted: 0 };
-    const isReadOnlyOp = ['load', 'locks', 'receipts', 'version'].includes(operation);
-    if (existsSync(path))
-        regular(path);
-    if (!isReadOnlyOp) {
-        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-        if (!existsSync(path))
-            writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+    const backfillOnly = operation === 'backfill-index-step';
+    const noBackfill = { done: true, processed: 0, ready: false };
+    if (backfillOnly && !existsSync(path)) return noBackfill;
+    const isReadOnlyOp = ['load', 'locks', 'receipts', 'local-source-receipts', 'ledger-state', 'version'].includes(operation);
+    let db: DatabaseSync;
+    try {
+        if (existsSync(path)) regular(path);
+        if (!isReadOnlyOp && !backfillOnly) {
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+            if (!existsSync(path)) writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+        }
+        // SQLite URI mode=rw omits CREATE even if deletion races this open.
+        const openPath = backfillOnly ? `${pathToFileURL(path).href}?mode=rw` : path;
+        db = new DatabaseSync(openPath, { readOnly: isReadOnlyOp });
+    } catch (error) {
+        if (backfillOnly && ((error as NodeJS.ErrnoException).code === 'ENOENT'
+            || ((error as { errcode?: number }).errcode ?? 0) % 256 === 14)) return noBackfill;
+        throw error;
     }
-    const db = new DatabaseSync(path, { readOnly: isReadOnlyOp });
     try {
         db.exec('PRAGMA busy_timeout=3000;');
         const isEmptyUninitializedDb = (conn: DatabaseSync, uv: number) =>
@@ -686,8 +821,12 @@ function runRequest(payload: {
                 throw Error(bt('ledger.err.unsupported_version'));
             const hasReceipts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='sync_receipts'").get()?.ok);
             if (!hasReceipts) return {};
+            const hasIncompleteCol = (db.prepare('PRAGMA table_info(sync_receipts)').all() as Array<{ name: string }>).some(c => c.name === 'incomplete');
+            const selectSql = hasIncompleteCol
+                ? 'SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,incomplete FROM sync_receipts'
+                : 'SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,0 AS incomplete FROM sync_receipts';
             return Object.fromEntries(
-                db.prepare('SELECT source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at FROM sync_receipts').all().map(row => [
+                db.prepare(selectSql).all().map(row => [
                     String(row.source_id),
                     {
                         source_id: String(row.source_id),
@@ -697,9 +836,68 @@ function runRequest(payload: {
                         last_modified_sec: Number(row.last_modified_sec ?? 0),
                         step_count: Number(row.step_count ?? 0),
                         committed_at: Number(row.committed_at ?? 0),
+                        ...(Number(row.incomplete ?? 0) === 1 ? { incomplete: true } : {}),
                     } satisfies SyncReceipt,
                 ])
             );
+        }
+        if (operation === 'local-source-receipts') {
+            if (isEmptyUninitializedDb(db, version)) {
+                return {};
+            }
+            if (version !== 2)
+                throw Error(bt('ledger.err.unsupported_version'));
+            const hasLocalReceipts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='local_source_receipts'").get()?.ok);
+            if (!hasLocalReceipts) return {};
+            return Object.fromEntries(
+                db.prepare('SELECT source_id,mtime_ms,size,wal_mtime_ms,wal_size,projection_version,committed_at FROM local_source_receipts').all().map(row => [
+                    String(row.source_id),
+                    {
+                        source_id: String(row.source_id),
+                        mtime_ms: Number(row.mtime_ms ?? 0),
+                        size: Number(row.size ?? 0),
+                        wal_mtime_ms: Number(row.wal_mtime_ms ?? 0),
+                        wal_size: Number(row.wal_size ?? 0),
+                        projection_version: Number(row.projection_version ?? 0),
+                        committed_at: Number(row.committed_at ?? 0),
+                    } satisfies LocalSourceReceipt,
+                ])
+            );
+        }
+        if (operation === 'ledger-state') {
+            if (isEmptyUninitializedDb(db, version)) {
+                return { exists: false, instanceId: null, maxSeq: 0, rateRevision: 0, eventsCount: 0, localSourceReceipts: {} };
+            }
+            if (version !== 2)
+                throw Error(bt('ledger.err.unsupported_version'));
+            const hasMeta = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='ledger_meta'").get()?.ok);
+            const hasRevisions = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='event_revisions'").get()?.ok);
+            const hasRateChanges = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='rate_changes'").get()?.ok);
+            const hasEvents = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='events'").get()?.ok);
+            const hasLocalReceipts = Boolean(db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='local_source_receipts'").get()?.ok);
+            const instanceId = hasMeta
+                ? ((db.prepare("SELECT value FROM ledger_meta WHERE key='ledger_instance_id'").get() as { value?: unknown } | undefined)?.value as string | undefined) ?? null
+                : null;
+            const maxSeq = hasRevisions ? Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0) : 0;
+            const rateRevision = hasRateChanges ? Number(db.prepare('SELECT COALESCE(MAX(version),0) AS n FROM rate_changes').get()?.n ?? 0) : 0;
+            const eventsCount = hasEvents ? Number(db.prepare('SELECT COUNT(*) AS n FROM events').get()?.n ?? 0) : 0;
+            const localSourceReceipts = hasLocalReceipts
+                ? Object.fromEntries(
+                    db.prepare('SELECT source_id,mtime_ms,size,wal_mtime_ms,wal_size,projection_version,committed_at FROM local_source_receipts').all().map(row => [
+                        String(row.source_id),
+                        {
+                            source_id: String(row.source_id),
+                            mtime_ms: Number(row.mtime_ms ?? 0),
+                            size: Number(row.size ?? 0),
+                            wal_mtime_ms: Number(row.wal_mtime_ms ?? 0),
+                            wal_size: Number(row.wal_size ?? 0),
+                            projection_version: Number(row.projection_version ?? 0),
+                            committed_at: Number(row.committed_at ?? 0),
+                        } satisfies LocalSourceReceipt,
+                    ])
+                )
+                : {};
+            return { exists: true, instanceId, maxSeq, rateRevision, eventsCount, localSourceReceipts };
         }
         if (version !== 0 && version !== 2 || version === 0 && !isEmptyUninitializedDb(db, version))
             throw Error(bt('ledger.err.unsupported_structure'));
@@ -722,31 +920,65 @@ function runRequest(payload: {
                 return [String(row.event_key), { usd: Number(row.usd), price }];
             }));
         }
-        db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-        db.exec([
-            "CREATE TABLE IF NOT EXISTS events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS events_time ON events(timestamp);",
-            "CREATE INDEX IF NOT EXISTS events_account_time ON events(account_id,timestamp);",
-            "CREATE INDEX IF NOT EXISTS events_legacy_key ON events(json_extract(payload,'$.legacy_event_key'));",
-            "PRAGMA user_version=2;",
-        ].join('\n'));
-        db.exec([
-            "CREATE TABLE IF NOT EXISTS event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS revisions_key ON event_revisions(event_key,seq);",
-            "CREATE INDEX IF NOT EXISTS revisions_time ON event_revisions(timestamp,seq);",
-            "CREATE TABLE IF NOT EXISTS rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);",
-            "CREATE INDEX IF NOT EXISTS aliases_event_key ON event_aliases(event_key);",
-            "CREATE TABLE IF NOT EXISTS rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
-            "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
-        ].join('\n'));
-        db.exec('DELETE FROM event_aliases WHERE legacy_key = event_key;');
-        if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
-        db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
+        const dbIdentity = getDbIdentity(path);
+        const currentInstanceId = (() => {
+            try {
+                const row = db.prepare("SELECT value FROM ledger_meta WHERE key='ledger_instance_id'").get() as { value?: unknown } | undefined;
+                return typeof row?.value === 'string' && row.value.length > 0 ? row.value : '';
+            } catch {
+                return '';
+            }
+        })();
+        const schemaCacheKey = currentInstanceId ? `${dbIdentity}|${currentInstanceId}` : '';
+        const alreadyInitialized = Boolean(
+            version === 2 &&
+            schemaCacheKey &&
+            initializedDbIdentities.has(schemaCacheKey)
+        );
+        if (!alreadyInitialized) {
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
+            db.exec([
+                "CREATE TABLE IF NOT EXISTS events(event_key TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, account_id TEXT, model TEXT NOT NULL, payload TEXT NOT NULL);",
+                "CREATE INDEX IF NOT EXISTS events_time ON events(timestamp);",
+                "CREATE INDEX IF NOT EXISTS events_account_time ON events(account_id,timestamp);",
+                "CREATE INDEX IF NOT EXISTS events_legacy_key ON events(json_extract(payload,'$.legacy_event_key'));",
+                "PRAGMA user_version=2;",
+            ].join('\n'));
+            db.exec([
+                "CREATE TABLE IF NOT EXISTS event_revisions(seq INTEGER PRIMARY KEY AUTOINCREMENT,event_key TEXT NOT NULL,timestamp INTEGER NOT NULL,payload TEXT NOT NULL);",
+                "CREATE INDEX IF NOT EXISTS revisions_key ON event_revisions(event_key,seq);",
+                "CREATE INDEX IF NOT EXISTS revisions_time ON event_revisions(timestamp,seq);",
+                "CREATE TABLE IF NOT EXISTS rate_locks(event_key TEXT PRIMARY KEY,unit_price TEXT NOT NULL,usd REAL NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS event_aliases(legacy_key TEXT PRIMARY KEY,event_key TEXT NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS rate_changes(version INTEGER PRIMARY KEY,min_event_seq INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS snapshot_pins(snapshot_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,expires INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS ledger_maintenance(key TEXT PRIMARY KEY,last_run INTEGER NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS ledger_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);",
+                "CREATE TABLE IF NOT EXISTS sync_receipts(source_id TEXT PRIMARY KEY, environment_id TEXT NOT NULL DEFAULT 'local', cursor_offset INTEGER NOT NULL DEFAULT 0, step_offset INTEGER NOT NULL DEFAULT 0, last_modified_sec REAL NOT NULL DEFAULT 0, step_count INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0, incomplete INTEGER NOT NULL DEFAULT 0);",
+                "CREATE TABLE IF NOT EXISTS local_source_receipts(source_id TEXT PRIMARY KEY, mtime_ms REAL NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, wal_mtime_ms REAL NOT NULL DEFAULT 0, wal_size INTEGER NOT NULL DEFAULT 0, projection_version INTEGER NOT NULL DEFAULT 0, committed_at INTEGER NOT NULL DEFAULT 0);",
+            ].join('\n'));
+            ensureAliasSequenceSchema(db);
+            if (!(db.prepare('PRAGMA table_info(sync_receipts)').all() as Array<{ name: string }>).some(column => column.name === 'incomplete')) db.exec('ALTER TABLE sync_receipts ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 0');
+            if (!(db.prepare('PRAGMA table_info(events)').all() as Array<{ name: string }>).some(column => column.name === 'observed_at')) db.exec('ALTER TABLE events ADD COLUMN observed_at REAL NOT NULL DEFAULT 0');
+            db.exec('INSERT INTO event_revisions(event_key,timestamp,payload) SELECT event_key,timestamp,payload FROM events WHERE NOT EXISTS(SELECT 1 FROM event_revisions LIMIT 1);');
+            ensureEventIndexSchema(db);
+            db.prepare("INSERT OR IGNORE INTO ledger_meta(key,value) VALUES('ledger_instance_id', ?)").run(randomUUID());
+            const assignedInstance = String((db.prepare("SELECT value FROM ledger_meta WHERE key='ledger_instance_id'").get() as { value?: unknown } | undefined)?.value ?? '');
+            if (assignedInstance) {
+                initializedDbIdentities.add(`${dbIdentity}|${assignedInstance}`);
+            }
+        } else {
+            db.exec('PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;');
+        }
         if (operation === 'events')
             return ledgerEventPage(db, options);
+        if (operation === 'backfill-index-step') {
+            const currentRev = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+            return stepEventIndexBackfill(db, currentRev, {
+                batchSize: typeof options?.batchSize === 'number' ? options.batchSize : undefined,
+                timeBudgetMs: typeof options?.timeBudgetMs === 'number' ? options.timeBudgetMs : undefined,
+            });
+        }
         if (operation === 'renew') {
             const revision = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n);
             if (options.revision !== revision || !options.snapshotId)
@@ -757,10 +989,54 @@ function runRequest(payload: {
         const lastPrune = Number(db.prepare("SELECT last_run FROM ledger_maintenance WHERE key='revisions'").get()?.last_run ?? 0);
         if (operation === 'prune' || operation === 'save' && Date.now() - lastPrune > 60000) {
             db.prepare('DELETE FROM snapshot_pins WHERE expires<?').run(Date.now());
+            const currentRevBeforePrune = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+            const indexWasCurrentBeforePrune = isEventIndexCurrent(db, currentRevBeforePrune);
             const cutoff = Number(db.prepare('SELECT COALESCE(MIN(revision),(SELECT COALESCE(MAX(seq),0) FROM event_revisions)) AS revision FROM snapshot_pins').get()?.revision);
+            const lastDeadRowCompaction = Number(db.prepare("SELECT last_run FROM ledger_maintenance WHERE key='alias_dead_rows'").get()?.last_run ?? 0);
+            const shouldCompactAliasedDeadRows = operation === 'prune' || (Date.now() - lastDeadRowCompaction > 3600 * 1000);
             db.exec('BEGIN IMMEDIATE');
             try {
                 db.prepare('DELETE FROM event_revisions WHERE seq<? AND seq<>(SELECT MAX(n.seq) FROM event_revisions n WHERE n.event_key=event_revisions.event_key AND n.seq<=?)').run(cutoff, cutoff);
+                if (shouldCompactAliasedDeadRows) {
+                    // Preserve all historical locked rates on canonical keys before compacting superseded alias payload rows.
+                    db.exec(`INSERT OR IGNORE INTO rate_locks(event_key, unit_price, usd)
+                             SELECT a.event_key, l.unit_price, l.usd
+                             FROM event_aliases a
+                             JOIN events ce ON ce.event_key = a.event_key
+                             JOIN rate_locks l ON l.event_key = a.legacy_key
+                             WHERE a.legacy_key <> a.event_key`);
+                    // Remove historical revision payloads belonging strictly to aliases already superseded at or before the active pin cutoff.
+                    db.prepare(`DELETE FROM event_revisions
+                                WHERE seq < ?
+                                  AND EXISTS (
+                                      SELECT 1 FROM event_aliases a
+                                      JOIN events ce ON ce.event_key = a.event_key
+                                      LEFT JOIN event_alias_sequences seq ON seq.legacy_key = a.legacy_key
+                                      WHERE a.legacy_key = event_revisions.event_key
+                                        AND a.legacy_key <> a.event_key
+                                        AND COALESCE(seq.created_seq,0) <= ?
+                                  )`).run(cutoff, cutoff);
+                    // Remove superseded alias payload rows from events when no active pinned revision still references them.
+                    db.prepare(`DELETE FROM events
+                                WHERE EXISTS (
+                                    SELECT 1 FROM event_aliases a
+                                    JOIN events ce ON ce.event_key = a.event_key
+                                    LEFT JOIN event_alias_sequences seq ON seq.legacy_key = a.legacy_key
+                                    WHERE a.legacy_key = events.event_key
+                                      AND a.legacy_key <> a.event_key
+                                      AND COALESCE(seq.created_seq,0) <= ?
+                                )
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM event_revisions r
+                                    WHERE r.event_key = events.event_key
+                                      AND r.seq >= ?
+                                )`).run(cutoff, cutoff);
+                    db.prepare("INSERT OR REPLACE INTO ledger_maintenance VALUES('alias_dead_rows',?)").run(Date.now());
+                }
+                if (indexWasCurrentBeforePrune) {
+                    const currentRevAfterPrune = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                    markEventIndexSynced(db, currentRevAfterPrune);
+                }
                 db.prepare("INSERT OR REPLACE INTO ledger_maintenance VALUES('revisions',?)").run(Date.now());
                 db.exec('COMMIT');
             }
@@ -831,6 +1107,7 @@ function runRequest(payload: {
             );
             const selectAliasByEvent = db.prepare('SELECT legacy_key FROM event_aliases WHERE event_key = ?');
             const deleteEvent = db.prepare('DELETE FROM events WHERE event_key = ?');
+            const deleteEventIndex = db.prepare('DELETE FROM event_index WHERE event_key = ?');
             const deleteRevision = db.prepare('DELETE FROM event_revisions WHERE event_key = ?');
             const deleteRateLock = db.prepare('DELETE FROM rate_locks WHERE event_key = ?');
             const deleteAlias = db.prepare('DELETE FROM event_aliases WHERE event_key = ? OR legacy_key = ?');
@@ -838,6 +1115,8 @@ function runRequest(payload: {
             let deleted = 0;
             const eventKeysToDelete = new Set<string>();
             const allCleanupKeys = new Set<string>();
+            const revBeforePurge = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+            const indexWasCurrentBeforePurge = isEventIndexCurrent(db, revBeforePurge);
 
             db.exec('BEGIN IMMEDIATE');
             try {
@@ -855,10 +1134,12 @@ function runRequest(payload: {
                         eventKeysToDelete.add(eventKey);
                         allCleanupKeys.add(eventKey);
                         if (typeof row.legacy_event_key === 'string' && row.legacy_event_key.length > 0) {
+                            eventKeysToDelete.add(row.legacy_event_key);
                             allCleanupKeys.add(row.legacy_event_key);
                         }
                         for (const aliasRow of selectAliasByEvent.all(eventKey) as Array<{ legacy_key?: unknown }>) {
                             if (typeof aliasRow.legacy_key === 'string' && aliasRow.legacy_key.length > 0) {
+                                eventKeysToDelete.add(aliasRow.legacy_key);
                                 allCleanupKeys.add(aliasRow.legacy_key);
                             }
                         }
@@ -867,15 +1148,23 @@ function runRequest(payload: {
 
                 for (const eventKey of eventKeysToDelete) {
                     deleted += Number(deleteEvent.run(eventKey).changes ?? 0);
+                    deleteEventIndex.run(eventKey);
                     deleteRevision.run(eventKey);
                 }
                 for (const key of allCleanupKeys) {
+                    deleteEventIndex.run(key);
                     deleteRateLock.run(key);
                     deleteAlias.run(key, key);
                 }
 
                 if (deleted > 0) {
                     db.prepare('INSERT INTO rate_changes VALUES((SELECT COALESCE(MAX(version),0)+1 FROM rate_changes),?)').run(0);
+                }
+                if (indexWasCurrentBeforePurge) {
+                    const revAfterPurge = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                    markEventIndexSynced(db, revAfterPurge);
+                } else if (deleted > 0) {
+                    resetEventIndexBackfillState(db);
                 }
                 db.exec('COMMIT');
             } catch (error) {
@@ -888,19 +1177,18 @@ function runRequest(payload: {
                 if (process.platform !== 'win32') chmodSync(path, 0o600);
                 const ratesPath = join(dirname(path), 'usage-rate-locks.json');
                 if (existsSync(ratesPath)) {
-                    writeRateLocksJsonMirror(db, ratesPath);
-                    refreshImportedRatesStamp(path);
+                    syncRateLocksJsonMirrorIfBounded(db, path, ratesPath);
                 }
             }
             return { deleted };
         }
         if (operation === 'revalue') {
-            ensureImportedLegacyBaseline(db, path, legacyPath, legacyEvents);
+            ensureImportedLegacyBaseline(db, path, legacyPath, legacyEvents, options?.action === 'preview');
             reconcileDuplicateLegacyAliases(db);
             const revResult = revalueLedger(db, path, options);
             if (options?.action === 'apply' || options?.action === 'restore') {
                 invalidateAggregateIndexCache(getDbIdentity(path));
-                refreshImportedRatesStamp(path);
+                refreshImportedRatesStamp(path, db);
             }
             return revResult;
         }
@@ -958,7 +1246,7 @@ function runRequest(payload: {
             ensureImportedLegacyBaseline(db, path, legacyPath, legacyEvents);
             reconcileDuplicateLegacyAliases(db);
             return {
-                ...aggregateLedger(db, { ...options, cacheKey: getDbIdentity(path) }),
+                ...aggregateLedger(db, { ...options, cacheKey: getDbRuntimeIdentity(db, path) }),
                 ledger_review_records: legacyEvents.filter(event => !event.source_id || isSyntheticRecoveredDb(event.db_file)).length,
             };
         }
@@ -968,6 +1256,9 @@ function runRequest(payload: {
             throw Error(bt('ledger.err.invalid_usage_event'));
         const receiptList: SyncReceipt[] = Array.isArray(options?.receipts) ? options.receipts : [];
         if (!receiptList.every(validSyncReceipt))
+            throw Error(bt('ledger.err.invalid_usage_event'));
+        const localSourceReceiptList: LocalSourceReceipt[] = Array.isArray(options?.localSourceReceipts) ? options.localSourceReceipts : [];
+        if (!localSourceReceiptList.every(validLocalSourceReceipt))
             throw Error(bt('ledger.err.invalid_usage_event'));
         const billingPrices: Record<string, ApiPricingEntry> | undefined =
             options?.billingPrices && typeof options.billingPrices === 'object' ? options.billingPrices : undefined;
@@ -984,23 +1275,27 @@ function runRequest(payload: {
         const previous = db.prepare('SELECT payload,observed_at FROM events WHERE event_key=?');
         const byLegacyKey = db.prepare("SELECT event_key,payload,observed_at FROM events WHERE json_extract(payload,'$.legacy_event_key')=? AND event_key<>?");
         const copyLock = db.prepare('INSERT OR IGNORE INTO rate_locks(event_key,unit_price,usd) SELECT ?,unit_price,usd FROM rate_locks WHERE event_key=?');
-        const alias = db.prepare('INSERT OR REPLACE INTO event_aliases VALUES(?,?)');
+        const alias = prepareAliasWrite(db);
         const redirectAlias = db.prepare('UPDATE event_aliases SET event_key=? WHERE event_key=?');
         const deleteSelfAlias = db.prepare('DELETE FROM event_aliases WHERE legacy_key=?');
         const selectCanonicalByAlias = db.prepare('SELECT a.event_key, e.payload, e.observed_at FROM event_aliases a JOIN events e ON e.event_key=a.event_key WHERE a.legacy_key=? AND a.event_key<>?');
+        const selectExistingAlias = db.prepare('SELECT event_key FROM event_aliases WHERE legacy_key=?');
         const selectRateLock = db.prepare('SELECT unit_price,usd FROM rate_locks WHERE event_key=?');
         const saveRateLock = db.prepare('INSERT INTO rate_locks(event_key,unit_price,usd) VALUES(?,?,?) ON CONFLICT(event_key) DO UPDATE SET unit_price=excluded.unit_price,usd=excluded.usd');
         const firstSequence = db.prepare('SELECT MIN(seq) AS seq FROM event_revisions WHERE event_key=?');
         const upsertReceipt = db.prepare(
-            'INSERT INTO sync_receipts(source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET environment_id=excluded.environment_id,cursor_offset=excluded.cursor_offset,step_offset=excluded.step_offset,last_modified_sec=excluded.last_modified_sec,step_count=excluded.step_count,committed_at=excluded.committed_at'
+            'INSERT INTO sync_receipts(source_id,environment_id,cursor_offset,step_offset,last_modified_sec,step_count,committed_at,incomplete) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET environment_id=excluded.environment_id,cursor_offset=excluded.cursor_offset,step_offset=excluded.step_offset,last_modified_sec=excluded.last_modified_sec,step_count=excluded.step_count,committed_at=excluded.committed_at,incomplete=excluded.incomplete'
+        );
+        const upsertLocalSourceReceipt = db.prepare(
+            'INSERT INTO local_source_receipts(source_id,mtime_ms,size,wal_mtime_ms,wal_size,projection_version,committed_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_id) DO UPDATE SET mtime_ms=excluded.mtime_ms,size=excluded.size,wal_mtime_ms=excluded.wal_mtime_ms,wal_size=excluded.wal_size,projection_version=excluded.projection_version,committed_at=excluded.committed_at'
         );
 
         let locksWritten = 0;
         let copiedLocks = 0;
         let aliasesWritten = 0;
         let receiptsWritten = 0;
+        let localSourceReceiptsWritten = 0;
         let changedRateMinSeq = Number.POSITIVE_INFINITY;
-        const extraPriceKeys = billingPrices ? Object.keys(billingPrices) : [];
 
         const applyRateLockForEvent = (finalKey: string, finalEvent: LedgerEvent) => {
             if (!billingPrices || finalEvent.timestamp_seconds <= 0 || isSyntheticRecoveredDb(finalEvent.db_file)) return;
@@ -1028,13 +1323,18 @@ function runRequest(payload: {
             );
             const canReuseLocked = Boolean(locked && !zeroSentinel && !lockedMissingCw);
             if (canReuseLocked && locked) {
-                const nextUsd = calculateEstimatedUsd(
-                    finalEvent.input_tokens,
-                    finalEvent.output_tokens,
-                    finalEvent.cached_tokens,
-                    locked,
-                    cw
-                );
+                const preservedUsd = !finalEvent.source_id && rawLock?.usd !== undefined && rawLock?.usd !== null
+                    ? Number(rawLock.usd)
+                    : null;
+                const nextUsd = preservedUsd !== null && Number.isFinite(preservedUsd)
+                    ? preservedUsd
+                    : calculateEstimatedUsd(
+                        finalEvent.input_tokens,
+                        finalEvent.output_tokens,
+                        finalEvent.cached_tokens,
+                        locked,
+                        cw
+                    );
                 if (!rawLock || Number(rawLock.usd) !== nextUsd) {
                     saveRateLock.run(finalKey, lockPriceJson!, nextUsd);
                     locksWritten++;
@@ -1046,8 +1346,7 @@ function runRequest(payload: {
                 return;
             }
             const normalizedModel = resolveDatabaseModelFullName(finalEvent.model, null);
-            const matchedKey = matchPricingKeys(normalizedModel, extraPriceKeys);
-            const priceEntry = billingPrices[normalizedModel] ?? billingPrices[matchedKey];
+            const priceEntry = lookupPricingEntry(billingPrices, normalizedModel)?.entry;
             const resolvedPrice = resolvePricingForTimestamp(priceEntry, finalEvent.timestamp_seconds, normalizedModel);
             const effectivePrice = resolvedPrice
                 ? resolveContextTierPricing(resolvedPrice, finalEvent.input_tokens + finalEvent.cached_tokens + cw)
@@ -1075,18 +1374,86 @@ function runRequest(payload: {
             }
         };
 
-        const bindAliases = (targetKey: string, legacyKey: string | undefined, matches: LegacyCandidateRow[]) => {
+        const revBeforeSave = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+        const indexWasCurrentBeforeSave = isEventIndexCurrent(db, revBeforeSave);
+        const activeBackfillCursor = indexWasCurrentBeforeSave ? null : getActiveEventIndexBackfillCursor(db);
+        const shouldMaintainIndexForKey = (key: string): boolean =>
+            indexWasCurrentBeforeSave || (activeBackfillCursor !== null && key <= activeBackfillCursor);
+        const upsertEventIndex = (indexWasCurrentBeforeSave || activeBackfillCursor !== null)
+            ? db.prepare(UPSERT_EVENT_INDEX_SQL)
+            : null;
+        const deleteEventIndex = (indexWasCurrentBeforeSave || activeBackfillCursor !== null)
+            ? db.prepare('DELETE FROM event_index WHERE event_key=?')
+            : null;
+        const upsertEventIndexIfNeeded = (ev: LedgerEvent, seq: number) => {
+            if (upsertEventIndex && ev.event_key && shouldMaintainIndexForKey(ev.event_key)) {
+                runUpsertEventIndex(upsertEventIndex, ev, seq);
+            }
+        };
+        const deleteEventIndexIfNeeded = (key: string) => {
+            if (deleteEventIndex && key && shouldMaintainIndexForKey(key)) {
+                deleteEventIndex.run(key);
+            }
+        };
+
+        const bindAliases = (
+            targetKey: string,
+            targetEvent: LedgerEvent,
+            legacyKey: string | undefined,
+            matches: LegacyCandidateRow[],
+            existingRevisionSeq: number | null
+        ) => {
+            const newAliasKeys: string[] = [];
+            for (let i = matches.length - 1; i >= 0; i--) {
+                const match = matches[i]!;
+                if (match.event_key === targetKey) continue;
+                const existing = selectExistingAlias.get(match.event_key) as { event_key?: unknown } | undefined;
+                if (!existing) {
+                    newAliasKeys.push(match.event_key);
+                }
+            }
+            const needsLegacyAlias = Boolean(
+                legacyKey &&
+                legacyKey !== targetKey &&
+                !selectExistingAlias.get(legacyKey)
+            );
+            let aliasSeq = existingRevisionSeq;
+            let wroteTargetIndex = existingRevisionSeq !== null;
+            if ((newAliasKeys.length > 0 || needsLegacyAlias) && aliasSeq === null) {
+                const payload = JSON.stringify(targetEvent);
+                const revInfo = revision.run(targetKey, targetEvent.timestamp_seconds, payload);
+                aliasSeq = Number(revInfo.lastInsertRowid ?? 0);
+                upsertEventIndexIfNeeded({ ...targetEvent, event_key: targetKey }, aliasSeq);
+                wroteTargetIndex = true;
+            }
+            const effectiveSeq = aliasSeq ?? Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
             for (let i = matches.length - 1; i >= 0; i--) {
                 const match = matches[i]!;
                 if (match.event_key === targetKey) continue;
                 copiedLocks += Number(copyLock.run(targetKey, match.event_key).changes ?? 0);
-                aliasesWritten += Number(alias.run(match.event_key, targetKey).changes ?? 0);
+                const existing = selectExistingAlias.get(match.event_key) as { event_key?: unknown } | undefined;
+                if (!existing) {
+                    aliasesWritten += Number(alias(match.event_key, targetKey, effectiveSeq).changes ?? 0);
+                } else if (existing.event_key !== targetKey) {
+                    aliasesWritten += Number(redirectAlias.run(targetKey, String(existing.event_key)).changes ?? 0);
+                }
                 aliasesWritten += Number(redirectAlias.run(targetKey, match.event_key).changes ?? 0);
+                deleteEventIndexIfNeeded(match.event_key);
             }
             if (legacyKey && legacyKey !== targetKey) {
-                aliasesWritten += Number(alias.run(legacyKey, targetKey).changes ?? 0);
+                const existing = selectExistingAlias.get(legacyKey) as { event_key?: unknown } | undefined;
+                if (!existing) {
+                    aliasesWritten += Number(alias(legacyKey, targetKey, effectiveSeq).changes ?? 0);
+                } else if (existing.event_key !== targetKey) {
+                    aliasesWritten += Number(redirectAlias.run(targetKey, String(existing.event_key)).changes ?? 0);
+                }
+                deleteEventIndexIfNeeded(legacyKey);
             }
-            deleteSelfAlias.run(targetKey);
+            const removedSelfAlias = Number(deleteSelfAlias.run(targetKey).changes ?? 0) > 0;
+            if (removedSelfAlias && !wroteTargetIndex) {
+                const targetSeq = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions WHERE event_key=?').get(targetKey)?.n ?? 0);
+                upsertEventIndexIfNeeded({ ...targetEvent, event_key: targetKey }, targetSeq);
+            }
         };
         db.exec('BEGIN IMMEDIATE');
         try {
@@ -1107,16 +1474,31 @@ function runRequest(payload: {
                             const nextTs = mergedCanonical.timestamp_seconds || canonicalParsed.timestamp_seconds || 0;
                             mergedCanonical.timestamp_seconds = nextTs;
                             const nextCanonicalPayload = JSON.stringify(mergedCanonical);
+                            let canonicalRevSeq: number | null = null;
                             if (nextCanonicalPayload !== String(existingCanonical.payload) || nextObserved > Number(existingCanonical.observed_at ?? 0)) {
                                 if (upsert.run(existingCanonical.event_key, nextTs, mergedCanonical.account_id ?? null, mergedCanonical.model, nextCanonicalPayload, nextObserved).changes) {
-                                    revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
+                                    const revInfo = revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
+                                    canonicalRevSeq = Number(revInfo.lastInsertRowid ?? 0);
+                                    upsertEventIndexIfNeeded({ ...mergedCanonical, event_key: existingCanonical.event_key }, canonicalRevSeq);
                                 } else if (nextObserved > Number(existingCanonical.observed_at ?? 0)) {
                                     updateObserved.run(nextObserved, existingCanonical.event_key);
                                 }
                             }
                             if (event.legacy_event_key && event.legacy_event_key !== existingCanonical.event_key) {
-                                aliasesWritten += Number(alias.run(event.legacy_event_key, existingCanonical.event_key).changes ?? 0);
+                                const existingLegacy = selectExistingAlias.get(event.legacy_event_key) as { event_key?: unknown } | undefined;
+                                if (!existingLegacy) {
+                                    if (canonicalRevSeq === null) {
+                                        const revInfo = revision.run(existingCanonical.event_key, nextTs, nextCanonicalPayload);
+                                        canonicalRevSeq = Number(revInfo.lastInsertRowid ?? 0);
+                                        upsertEventIndexIfNeeded({ ...mergedCanonical, event_key: existingCanonical.event_key }, canonicalRevSeq);
+                                    }
+                                    aliasesWritten += Number(alias(event.legacy_event_key, existingCanonical.event_key, canonicalRevSeq).changes ?? 0);
+                                } else if (existingLegacy.event_key !== existingCanonical.event_key) {
+                                    aliasesWritten += Number(redirectAlias.run(existingCanonical.event_key, String(existingLegacy.event_key)).changes ?? 0);
+                                }
+                                deleteEventIndexIfNeeded(event.legacy_event_key);
                             }
+                            deleteEventIndexIfNeeded(event.event_key!);
                             deleteSelfAlias.run(existingCanonical.event_key);
                             applyRateLockForEvent(existingCanonical.event_key, mergedCanonical);
                             continue;
@@ -1158,7 +1540,7 @@ function runRequest(payload: {
                     if (isOlderObservation) {
                         if (!enrichesOlderObservation) {
                             // 当前事件观测更旧且无补全增量时，不覆写新观测的 payload，仅完成孤立旧别名归并
-                            bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
+                            bindAliases(event.event_key!, old, event.legacy_event_key, legacyMatches, null);
                             applyRateLockForEvent(event.event_key!, old);
                             continue;
                         }
@@ -1179,7 +1561,7 @@ function runRequest(payload: {
                             if (maxObserved > storedObservedAt) {
                                 updateObserved.run(maxObserved, event.event_key!);
                             }
-                            bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
+                            bindAliases(event.event_key!, old, event.legacy_event_key, legacyMatches, null);
                             applyRateLockForEvent(event.event_key!, old);
                             continue;
                         }
@@ -1199,10 +1581,13 @@ function runRequest(payload: {
                     }
                 }
                 const payload = JSON.stringify(event);
+                let insertedSeq: number | null = null;
                 if (upsert.run(event.event_key!, event.timestamp_seconds, event.account_id ?? null, event.model, payload, event.source_observed_at ?? 0).changes) {
-                    revision.run(event.event_key!, event.timestamp_seconds, payload);
+                    const revInfo = revision.run(event.event_key!, event.timestamp_seconds, payload);
+                    insertedSeq = Number(revInfo.lastInsertRowid ?? 0);
+                    upsertEventIndexIfNeeded(event, insertedSeq);
                 }
-                bindAliases(event.event_key!, event.legacy_event_key, legacyMatches);
+                bindAliases(event.event_key!, event, event.legacy_event_key, legacyMatches, insertedSeq);
                 applyRateLockForEvent(event.event_key!, event);
             }
             if (Number.isFinite(changedRateMinSeq)) {
@@ -1218,9 +1603,26 @@ function runRequest(payload: {
                     rec.step_offset,
                     rec.last_modified_sec,
                     rec.step_count,
-                    rec.committed_at
+                    rec.committed_at,
+                    rec.incomplete ? 1 : 0
                 );
                 receiptsWritten++;
+            }
+            for (const lrec of localSourceReceiptList) {
+                upsertLocalSourceReceipt.run(
+                    lrec.source_id,
+                    lrec.mtime_ms,
+                    lrec.size,
+                    lrec.wal_mtime_ms,
+                    lrec.wal_size,
+                    lrec.projection_version,
+                    lrec.committed_at
+                );
+                localSourceReceiptsWritten++;
+            }
+            if (indexWasCurrentBeforeSave) {
+                const revAfterSave = Number(db.prepare('SELECT COALESCE(MAX(seq),0) AS n FROM event_revisions').get()?.n ?? 0);
+                markEventIndexSynced(db, revAfterSave);
             }
             db.exec('COMMIT');
         }
@@ -1233,10 +1635,9 @@ function runRequest(payload: {
             invalidateAggregateIndexCache(getDbIdentity(path));
         }
         if (locksWritten > 0 || (copiedLocks > 0 && existsSync(ratesPath))) {
-            writeRateLocksJsonMirror(db, ratesPath);
-            refreshImportedRatesStamp(path);
+            syncRateLocksJsonMirrorIfBounded(db, path, ratesPath);
         }
-        return { saved: eventList.length, locksWritten, receiptsWritten };
+        return { saved: eventList.length, locksWritten, receiptsWritten, localSourceReceiptsWritten };
     }
     finally {
         db.close();

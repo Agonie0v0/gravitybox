@@ -322,9 +322,16 @@ class FakeShadowRoot {
       '#val-seg-tool',
       '#lbl-seg-msg',
       '#val-seg-msg',
+      '#row-ctx-step-cache',
+      '#lbl-ctx-step-cache',
+      '#val-ctx-step-cache',
+      '#divider-ctx-summary',
       '#row-ctx-peak',
       '#lbl-ctx-peak',
       '#val-ctx-peak',
+      '#row-ctx-compactions',
+      '#lbl-ctx-compactions',
+      '#val-ctx-compactions',
       '#row-ctx-model',
       '#lbl-ctx-model',
       '#val-ctx-model',
@@ -462,8 +469,12 @@ describe('HUD raw 数值精度与缺值展示', () => {
       assert.equal(text('#val-seg-sys'), '218K tok');
       assert.equal(text('#val-seg-tool'), '8.31K tok');
       assert.equal(text('#val-seg-msg'), '1.24K tok');
-      assert.equal(text('#val-ctx-peak'), languageMode === 'en'
-        ? '1.23M tok (2x compacted)' : '1.23M tok (已压缩 2 次)');
+      assert.equal(text('#lbl-ctx-step-cache'), languageMode === 'en' ? 'Step Cache Reuse' : '本步缓存复用');
+      assert.equal(text('#val-ctx-step-cache'), '96.3%');
+      assert.equal(text('#val-ctx-peak'), '1.23M tok');
+      assert.equal(text('#lbl-ctx-compactions'), languageMode === 'en' ? 'Context Compactions' : '上下文压缩');
+      assert.equal(text('#val-ctx-compactions'), languageMode === 'en' ? '2' : '2 次');
+      assert.equal(instance.shadow.querySelector('#row-ctx-compactions').hasAttribute('hidden'), false);
       assert.equal(text('#val-ctx-model'), metrics.context.modelDisplayName);
       assert.equal(instance.shadow.querySelector('#seg-msg').style.width, '0%');
       assert.equal(instance.shadow.querySelector('#pop-ctx-track').getAttribute('aria-valuenow'), '100');
@@ -475,7 +486,7 @@ describe('HUD raw 数值精度与缺值展示', () => {
       assert.match(instance.shadow.querySelector('#val-est-cost').getAttribute('aria-description'), /费率|pricing/);
       assert.match(instance.shadow.querySelector('#val-cache-saved').getAttribute('aria-description'), /缓存|cache/);
       const builtHtml = instance.buildHudHtml();
-      assert.equal((builtHtml.match(/class="hud-popover-row"/g) || []).length, 21);
+      assert.equal((builtHtml.match(/class="hud-popover-row"/g) || []).length, 23);
       assert.equal(builtHtml.includes('hud-popover-divider-dashed'), true);
       assert.equal(builtHtml.includes('hud-data-state'), false, 'HUD 展开卡片不应包含时间与计时请求数行');
       assert.equal(builtHtml.includes('hud-copy-stats'), false, 'HUD 展开卡片不应包含复制精确统计按钮');
@@ -627,7 +638,7 @@ describe('HUD raw 数值精度与缺值展示', () => {
       const { text } = render({
         session: { outputTps: 0, outputTpsFormatted: '计算中...' },
       }, lang);
-      assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中...');
+      assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中…');
       assert.equal(text('#val-ttft-latest'), '—');
       assert.equal(text('#val-tps-latest'), '—');
     }
@@ -641,7 +652,7 @@ describe('HUD raw 数值精度与缺值展示', () => {
             latestStepOutputTps: null,
           },
         }, lang);
-        assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中...');
+        assert.equal(text('#val-tps'), lang === 'en' ? 'Measuring…' : '计算中…');
         assert.equal(text('#val-ttft-latest'), '—');
         assert.equal(text('#val-tps-latest'), '—');
       }
@@ -848,7 +859,11 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
     assert.equal(instA.shadow.querySelector('#val-seg-sys').textContent, '218K tok');
     assert.equal(instA.shadow.querySelector('#lbl-seg-tool').textContent, '本步新增输入');
     assert.equal(instA.shadow.querySelector('#val-seg-tool').textContent, '8.31K tok');
-    assert.equal(instA.shadow.querySelector('#val-ctx-peak').textContent, '226K tok (已压缩 1 次)');
+    assert.equal(instA.shadow.querySelector('#lbl-ctx-step-cache').textContent, '本步缓存复用');
+    assert.equal(instA.shadow.querySelector('#val-ctx-step-cache').textContent, '96.3%');
+    assert.equal(instA.shadow.querySelector('#val-ctx-peak').textContent, '226K tok');
+    assert.equal(instA.shadow.querySelector('#lbl-ctx-compactions').textContent, '上下文压缩');
+    assert.equal(instA.shadow.querySelector('#val-ctx-compactions').textContent, '1 次');
     assert.equal(instA.shadow.querySelector('#val-ctx-model').textContent, 'Gemini 3.8 Flash');
 
     // 验证浅色主题显式声明时，即使系统 matchMedia 为 dark 也不得误判为深色（HR-10: 显式写入 data-theme="light"）
@@ -1694,7 +1709,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       instance.host = host;
       instance.shadow = shadow;
       const builtHtml = instance.buildHudHtml();
-      assert.equal((builtHtml.match(/class="hud-popover-row"/g) || []).length, 21);
+      assert.equal((builtHtml.match(/class="hud-popover-row"/g) || []).length, 23);
       shadow.innerHTML = builtHtml;
       instance.switchConversation('conv-smooth');
 
@@ -1775,7 +1790,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
 
       // 1. 首次从 计算中... / 骨架进入无真实读数状态 -> 同步直接写入、不启动 rAF、不挂载呼吸类
       instance.applyMetricsToDom(baseMetrics(0, 0, 0, 'generating', 0, 0, 0.1));
-      assert.equal(speedEl.textContent, ' · 计算中...');
+      assert.equal(speedEl.textContent, ' · 计算中…');
       assert.equal(speedEl.classList.contains('is-tps-measuring'), false);
       assert.equal(popLatestTtftEl.textContent, '—');
       assert.equal(popLatestTpsEl.textContent, '—', '固定占位行无样本时应展示 —');
@@ -2377,7 +2392,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       assert.equal(inst.shadow.querySelector('#hud-txt-context').textContent, '91%');
       assert.equal(
         inst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Hydrogen ' : '当前上下文 · Hydrogen '
+        lang === 'en' ? 'Context · Hydrogen ' : '当前上下文 · Hydrogen '
       );
       const popRole = inst.shadow.querySelector('#pop-ctx-role');
       assert.equal(popRole.hasAttribute('hidden'), false);
@@ -2519,7 +2534,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       const inst = renderWithLang(historyMetrics, lang);
       assert.equal(
         inst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Carbon ' : '当前上下文 · Carbon '
+        lang === 'en' ? 'Context · Carbon ' : '当前上下文 · Carbon '
       );
       const popRole = inst.shadow.querySelector('#pop-ctx-role');
       assert.equal(popRole.hasAttribute('hidden'), false);
@@ -2612,7 +2627,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       const pendingInst = renderWithLang(pendingOnlyMetrics, lang);
       assert.equal(
         pendingInst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Carbon ' : '当前上下文 · Carbon '
+        lang === 'en' ? 'Context · Carbon ' : '当前上下文 · Carbon '
       );
       const pendingRole = pendingInst.shadow.querySelector('#pop-ctx-role');
       assert.equal(pendingRole.hasAttribute('hidden'), false);
@@ -3070,7 +3085,7 @@ describe('HudInstance 与 AntigravityHudManager 生产模块生命周期、垂�
       });
       assert.equal(
         nonOrchInst.shadow.querySelector('#pop-ctx-prefix').textContent,
-        lang === 'en' ? 'Current Context · Hydrogen ' : '当前上下文 · Hydrogen '
+        lang === 'en' ? 'Context · Hydrogen ' : '当前上下文 · Hydrogen '
       );
       assert.equal(nonOrchInst.shadow.querySelector('#pop-ctx-role').hasAttribute('hidden'), true);
       assert.equal(
