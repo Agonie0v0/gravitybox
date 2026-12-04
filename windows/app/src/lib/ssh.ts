@@ -151,10 +151,9 @@ export function redactProxyUrl(raw: string | null | undefined): string {
   const rest = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
   const slashIdx = rest.search(/[/?#]/);
   const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-  const suffix = slashIdx >= 0 ? rest.slice(slashIdx) : '';
   const atIdx = authority.lastIndexOf('@');
-  if (atIdx < 0) return trimmed;
-  return `${schemePrefix}***@${authority.slice(atIdx + 1)}${suffix}`;
+  if (atIdx < 0) return `${schemePrefix}${authority}`;
+  return `${schemePrefix}***@${authority.slice(atIdx + 1)}`;
 }
 
 const REMOTE_FUSION_QUOTA_KEYS = [

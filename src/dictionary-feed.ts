@@ -9,7 +9,7 @@ import {
   setRemoteBundleFingerprints,
 } from './bundle.js';
 import { validateEntries } from './dictionary.js';
-import { atomicJson, readOptionalJson, sanitizeError } from './files.js';
+import { atomicJson, sanitizeError } from './files.js';
 import { bt } from './i18n.js';
 import { isOwnedByCurrentUser, safeOpenFlagsNoFollow } from './platform/index.js';
 import { resolveOutboundFetch } from './proxy.js';
@@ -647,6 +647,43 @@ export class DictionaryFeedManager {
     }).catch(() => {});
   }
 
+  private async readSafeCacheJson<T extends object>(filePath: string): Promise<T | null> {
+    try {
+      const raw = await readSafeCacheText(filePath, 256 * 1024);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      return parsed as T;
+    } catch {
+      return null;
+    }
+  }
+
+  private async safeUnlinkCachePath(rejectUnsafeFile: boolean): Promise<boolean> {
+    const dirExists = await this.assertSafeFeedDir(true);
+    if (!dirExists) return false;
+    let st;
+    try {
+      st = await lstat(this.cachePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || !isOwnedByCurrentUser(st)) {
+      if (rejectUnsafeFile) {
+        throw new Error('Unsafe remote-feed cache file (symlink or unexpected ownership)');
+      }
+      return false;
+    }
+    try {
+      await unlink(this.cachePath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+  }
+
   async hydrateOnStartup(configuredDefaultEnabled = false): Promise<{
     entries: Record<string, string> | null;
     bundles: Record<string, string>;
@@ -654,7 +691,7 @@ export class DictionaryFeedManager {
     const baseline = await this.readBuiltinBaseline();
     const feedDirSafe = await this.assertSafeFeedDir(true).then(() => true, () => false);
     const prefs = feedDirSafe
-      ? await readOptionalJson<{ enabled?: boolean }>(this.prefsPath, 'dictionary-preferences.json')
+      ? await this.readSafeCacheJson<{ enabled?: boolean }>(this.prefsPath)
       : null;
     if (prefs && typeof prefs.enabled === 'boolean') {
       this.autoSyncEnabled = prefs.enabled;
@@ -663,7 +700,7 @@ export class DictionaryFeedManager {
     }
 
     const savedState = feedDirSafe
-      ? await readOptionalJson<DictionarySyncStateDoc>(this.statePath, 'dictionary-sync-state.json')
+      ? await this.readSafeCacheJson<DictionarySyncStateDoc>(this.statePath)
       : null;
     if (savedState && typeof savedState === 'object') {
       if (typeof savedState.lastSyncAt === 'number' && Number.isFinite(savedState.lastSyncAt)) {
@@ -715,19 +752,10 @@ export class DictionaryFeedManager {
       clearRemoteBundleFingerprints();
       const hadActiveState = savedState?.active === true;
       let removedStaleCache = false;
-      const canTouchFeedDir = await this.assertSafeFeedDir(true).then(exists => exists, () => false);
-      if (canTouchFeedDir) {
-        try {
-          const cacheStat = await lstat(this.cachePath);
-          if (!cacheStat.isSymbolicLink() && cacheStat.isFile() && isOwnedByCurrentUser(cacheStat)) {
-            await unlink(this.cachePath);
-            removedStaleCache = true;
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-            // Best-effort cleanup of stale remote cache on startup
-          }
-        }
+      try {
+        removedStaleCache = await this.safeUnlinkCachePath(false);
+      } catch {
+        // Best-effort cleanup of stale remote cache on startup
       }
       this.active = false;
       this.lastSyncedBundles = Object.create(null);
@@ -1003,13 +1031,14 @@ export class DictionaryFeedManager {
               }
             }
             try {
-              await unlink(this.cachePath).catch(err => {
-                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-              });
+              await this.safeUnlinkCachePath(true);
             } catch (error) {
-              restorePreviousFingerprints();
               if (wasActive && existingCache?.entries) {
+                restorePreviousFingerprints();
                 await this.onApplied(existingCache.entries).catch(() => {});
+              } else {
+                this.active = false;
+                this.lastSyncedBundles = Object.create(null);
               }
               throw error;
             }
@@ -1049,7 +1078,7 @@ export class DictionaryFeedManager {
                 if (existingCache) {
                   await atomicJson(this.cachePath, existingCache).catch(() => {});
                 } else {
-                  await unlink(this.cachePath).catch(() => {});
+                  await this.safeUnlinkCachePath(false).catch(() => {});
                 }
                 throw error;
               }
@@ -1190,13 +1219,14 @@ export class DictionaryFeedManager {
       }
       if (feedDirExists) {
         try {
-          await unlink(this.cachePath).catch(err => {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-          });
+          await this.safeUnlinkCachePath(true);
         } catch (error) {
-          restorePreviousFingerprints();
           if (wasActive && prevCache?.entries) {
+            restorePreviousFingerprints();
             await this.onApplied(prevCache.entries).catch(() => {});
+          } else {
+            this.active = false;
+            this.lastSyncedBundles = Object.create(null);
           }
           throw error;
         }

@@ -195,6 +195,7 @@ function parseColorAlphaToken(token) {
   if (token === undefined || token === null) return 1;
   const trimmed = String(token).trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? clampUnit(pct / 100) : NaN;
@@ -206,6 +207,7 @@ function parseColorAlphaToken(token) {
 function parseRgbChannelToken(token) {
   const trimmed = String(token || '').trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? clampColorByte((pct / 100) * 255) : NaN;
@@ -217,6 +219,7 @@ function parseRgbChannelToken(token) {
 function parseUnitOrPercent(token, percentScale = 1) {
   const trimmed = String(token || '').trim();
   if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
   if (trimmed.endsWith('%')) {
     const pct = parseFloat(trimmed.slice(0, -1));
     return Number.isFinite(pct) ? (pct / 100) * percentScale : NaN;
@@ -225,9 +228,19 @@ function parseUnitOrPercent(token, percentScale = 1) {
   return Number.isFinite(num) ? num : NaN;
 }
 
+function parseHslPercentUnit(token) {
+  const trimmed = String(token || '').trim();
+  if (!trimmed) return NaN;
+  if (trimmed.toLowerCase() === 'none') return 0;
+  const rawNum = trimmed.endsWith('%') ? trimmed.slice(0, -1) : trimmed;
+  const pct = parseFloat(rawNum);
+  return Number.isFinite(pct) ? pct / 100 : NaN;
+}
+
 function parseHueDegrees(token) {
   const trimmed = String(token || '').trim().toLowerCase();
   if (!trimmed) return NaN;
+  if (trimmed === 'none') return 0;
   const match = trimmed.match(/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(deg|rad|grad|turn)?$/i);
   if (!match) return NaN;
   const val = Number(match[1]);
@@ -334,8 +347,8 @@ export function parseCssColor(raw) {
       : hslPart.split(/\s+/);
     if (channels.length !== 3 && !(channels.length === 4 && alphaToken === undefined)) return null;
     const hDeg = parseHueDegrees(channels[0]);
-    const sUnit = parseUnitOrPercent(channels[1], 1);
-    const lUnit = parseUnitOrPercent(channels[2], 1);
+    const sUnit = parseHslPercentUnit(channels[1]);
+    const lUnit = parseHslPercentUnit(channels[2]);
     const a = parseColorAlphaToken(channels.length === 4 ? channels[3] : alphaToken);
     if (![hDeg, sUnit, lUnit, a].every(Number.isFinite)) return null;
     const { r, g, b } = hslToRgbBytes(hDeg, sUnit, lUnit);
@@ -385,11 +398,7 @@ export function parseCssColor(raw) {
       bLab = parseUnitOrPercent(parts[2], 0.4);
     } else {
       const C = parseUnitOrPercent(parts[1], 0.4);
-      const hStr = parts[2].trim();
-      let hDeg = parseFloat(hStr);
-      if (hStr.endsWith('rad')) hDeg = (parseFloat(hStr) * 180) / Math.PI;
-      else if (hStr.endsWith('grad')) hDeg = parseFloat(hStr) * 0.9;
-      else if (hStr.endsWith('turn')) hDeg = parseFloat(hStr) * 360;
+      const hDeg = parseHueDegrees(parts[2]);
       const rad = (hDeg * Math.PI) / 180;
       aLab = C * Math.cos(rad);
       bLab = C * Math.sin(rad);
@@ -536,8 +545,8 @@ function createDefaultMetrics(conversationId = 'default', sessionRevision = 1) {
       capacityTokensCompact: '—',
       usedRatio: 0,
       usedRatioFormatted: '0%',
-      stepCacheRatio: 0,
-      stepCacheRatioFormatted: '0%',
+      stepCacheRatio: null,
+      stepCacheRatioFormatted: '',
       breakdown: {
         cachedContextTokens: 0,
         cachedContextFormatted: '0 tok',
@@ -1208,21 +1217,25 @@ export class HudInstance {
 
   readRootCssVar(name) {
     if (typeof document === 'undefined' || !document.documentElement) return '';
-    const root = document.documentElement;
+    const targets = [this.host, document.body, document.documentElement].filter(Boolean);
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      try {
-        const cs = window.getComputedStyle(root);
-        if (cs && typeof cs.getPropertyValue === 'function') {
-          const val = String(cs.getPropertyValue(name) || '').trim();
-          if (val) return val;
-        }
-      } catch {}
+      for (const el of targets) {
+        try {
+          const cs = window.getComputedStyle(el);
+          if (cs && typeof cs.getPropertyValue === 'function') {
+            const val = String(cs.getPropertyValue(name) || '').trim();
+            if (val) return val;
+          }
+        } catch {}
+      }
     }
-    if (root.style && typeof root.style.getPropertyValue === 'function') {
-      try {
-        const inlineVal = String(root.style.getPropertyValue(name) || '').trim();
-        if (inlineVal) return inlineVal;
-      } catch {}
+    for (const el of targets) {
+      if (el.style && typeof el.style.getPropertyValue === 'function') {
+        try {
+          const inlineVal = String(el.style.getPropertyValue(name) || '').trim();
+          if (inlineVal) return inlineVal;
+        } catch {}
+      }
     }
     return '';
   }
@@ -1257,34 +1270,33 @@ export class HudInstance {
     if (isDark ? !rawCard : !rawBg && !rawCard) return false;
 
     const probeCs = this.readThemeProbeStyles();
-    let cardRgba = probeCs ? parseCssColor(probeCs.backgroundColor) : null;
-    if (!cardRgba || cardRgba.a <= 0) {
-      if (!isDark) {
-        const bgFallback = rawBg ? parseCssColor(rawBg) : null;
-        const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
-        if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
-          cardRgba = {
-            r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
-            g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
-            b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
-            a: 1,
-          };
-        } else {
-          cardRgba = bgFallback || raisedFallback;
-        }
+    let cardRgba;
+    if (probeCs) {
+      cardRgba = parseCssColor(probeCs.backgroundColor);
+    } else if (!isDark) {
+      const bgFallback = rawBg ? parseCssColor(rawBg) : null;
+      const raisedFallback = rawCard ? parseCssColor(rawCard) : null;
+      if (bgFallback && raisedFallback && bgFallback.a >= 0.98 && raisedFallback.a >= 0.98) {
+        cardRgba = {
+          r: bgFallback.r * 0.9 + raisedFallback.r * 0.1,
+          g: bgFallback.g * 0.9 + raisedFallback.g * 0.1,
+          b: bgFallback.b * 0.9 + raisedFallback.b * 0.1,
+          a: 1,
+        };
       } else {
-        cardRgba = parseCssColor(rawCard);
+        cardRgba = bgFallback || raisedFallback;
       }
+    } else {
+      cardRgba = parseCssColor(rawCard);
     }
     if (!cardRgba || cardRgba.a < 0.98) {
       return false;
     }
 
     if (!isDark) {
-      let bgRgba = probeCs ? parseCssColor(probeCs.borderTopColor) : null;
-      if ((!bgRgba || bgRgba.a <= 0) && rawBg) {
-        bgRgba = parseCssColor(rawBg);
-      }
+      const bgRgba = probeCs
+        ? parseCssColor(probeCs.borderTopColor)
+        : (rawBg ? parseCssColor(rawBg) : null);
       if (bgRgba && bgRgba.a > 0) {
         if (bgRgba.a < 0.98 || perceivedLuminance(bgRgba) < 128) {
           return false;
@@ -1301,11 +1313,10 @@ export class HudInstance {
     }
 
     const rawFg = this.readRootCssVar('--foreground');
-    let fgRgba = probeCs ? parseCssColor(probeCs.color) : null;
-    if ((!fgRgba || fgRgba.a <= 0) && rawFg) {
-      fgRgba = parseCssColor(rawFg);
-    }
-    if (rawFg && (!fgRgba || fgRgba.a < 0.7)) {
+    const fgRgba = probeCs
+      ? parseCssColor(probeCs.color)
+      : (rawFg ? parseCssColor(rawFg) : null);
+    if ((rawFg || (fgRgba && fgRgba.a > 0)) && (!fgRgba || fgRgba.a < 0.7)) {
       this.lastNativeDarkOled = false;
       return false;
     }
@@ -1320,9 +1331,9 @@ export class HudInstance {
     }
 
     const rawSecFg = this.readRootCssVar('--secondary-foreground') || this.readRootCssVar('--muted-foreground');
-    if (rawSecFg) {
-      let secRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
-      if (!secRgba || secRgba.a <= 0) secRgba = parseCssColor(rawSecFg);
+    const probeSecRgba = probeCs ? parseCssColor(probeCs.borderBottomColor) : null;
+    if (rawSecFg || (probeSecRgba && probeSecRgba.a > 0)) {
+      const secRgba = probeCs ? probeSecRgba : parseCssColor(rawSecFg);
       if (!secRgba || secRgba.a <= 0) {
         this.lastNativeDarkOled = false;
         return false;
@@ -1332,18 +1343,40 @@ export class HudInstance {
         this.lastNativeDarkOled = false;
         return false;
       }
+    } else {
+      const fallbackSec = isDark
+        ? { r: 161, g: 161, b: 170, a: 1 }
+        : { r: 82, g: 82, b: 91, a: 1 };
+      if (computeContrastRatio(cardRgba, fallbackSec) < 4.0) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
     }
 
     const rawMutedFg = this.readRootCssVar('--muted-foreground');
-    if (rawMutedFg) {
-      let mutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
-      if (!mutedRgba || mutedRgba.a <= 0) mutedRgba = parseCssColor(rawMutedFg);
+    const probeMutedRgba = probeCs ? parseCssColor(probeCs.borderLeftColor) : null;
+    if (rawMutedFg || (probeMutedRgba && probeMutedRgba.a > 0)) {
+      const mutedRgba = probeCs ? probeMutedRgba : parseCssColor(rawMutedFg);
       if (!mutedRgba || mutedRgba.a <= 0) {
         this.lastNativeDarkOled = false;
         return false;
       }
       const resolvedMuted = alphaCompositeColor(mutedRgba, cardRgba);
       if (computeContrastRatio(cardRgba, resolvedMuted) < 2.5) {
+        this.lastNativeDarkOled = false;
+        return false;
+      }
+    } else {
+      const fallbackMutedBase = isDark
+        ? { r: 142, g: 142, b: 152, a: 1 }
+        : { r: 113, g: 113, b: 122, a: 1 };
+      const effectiveFallbackMuted = {
+        r: fallbackMutedBase.r * 0.8 + resolvedFg.r * 0.2,
+        g: fallbackMutedBase.g * 0.8 + resolvedFg.g * 0.2,
+        b: fallbackMutedBase.b * 0.8 + resolvedFg.b * 0.2,
+        a: 1,
+      };
+      if (computeContrastRatio(cardRgba, effectiveFallbackMuted) < 2.5) {
         this.lastNativeDarkOled = false;
         return false;
       }
@@ -1448,7 +1481,12 @@ export class HudInstance {
         } catch {}
       }
       if (!resolvedByComputed) {
-        const probeCs = this.readThemeProbeStyles();
+        const hasHostThemeTokens = Boolean(
+          this.readRootCssVar('--background') ||
+          this.readRootCssVar('--onyx-raised') ||
+          this.readRootCssVar('--card')
+        );
+        const probeCs = hasHostThemeTokens ? this.readThemeProbeStyles() : null;
         let probeBg = null;
         if (probeCs) {
           for (const candidate of [probeCs.borderTopColor, probeCs.borderColor, probeCs.backgroundColor]) {
@@ -3133,7 +3171,7 @@ export class HudInstance {
     setTxt('#lbl-seg-msg', this.t('lblSegMsg'));
     setTxt('#val-seg-msg', hasContextUsage ? formatTokenCount(b.latestOutputTokens ?? b.messageTokens, b.latestOutputFormatted || b.messageTokensCompact) : '—');
     setTxt('#lbl-ctx-step-cache', this.t('lblCtxStepCache'));
-    if (!hasContextUsage) {
+    if (!hasContextUsage || c.stepCacheRatio === null) {
       setTxt('#val-ctx-step-cache', '—');
     } else {
       const cachedStepTok = Number(b.cachedContextTokens ?? b.systemTokens);
@@ -3144,9 +3182,11 @@ export class HudInstance {
       }
       setTxt(
         '#val-ctx-step-cache',
-        stepCacheRatio !== null || (typeof c.stepCacheRatioFormatted === 'string' && c.stepCacheRatioFormatted.trim())
+        stepCacheRatio !== null
           ? formatPopoverPercent(stepCacheRatio, c.stepCacheRatioFormatted)
-          : '—'
+          : (typeof c.stepCacheRatioFormatted === 'string' && c.stepCacheRatioFormatted.trim()
+            ? c.stepCacheRatioFormatted.trim()
+            : '—')
       );
     }
 

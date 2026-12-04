@@ -1424,10 +1424,11 @@ export function aggregateLedger(db: DatabaseSync, options: AggregateOptions): To
             }
         }
         if (customRange?.isExactTimestamp && customRange.useHourly && customHourly) {
-            const firstHourSec = Math.floor(customRange.startSec / 3600) * 3600;
-            const lastHourSec = Math.floor(Math.max(customRange.startSec, customRange.endExclusiveSec - 1) / 3600) * 3600;
+            const firstBucketSec = Math.floor(customRange.startSec / 900) * 900;
+            const lastAllowedSec = Math.max(customRange.startSec, customRange.endExclusiveSec - 1);
             const maxSlots = 48;
-            for (let ts = firstHourSec, count = 0; ts <= lastHourSec && count < maxSlots; ts += 3600, count++) {
+            const maxSteps = maxSlots * 4 + 4;
+            for (let ts = firstBucketSec, step = 0; ts <= lastAllowedSec && customHourly.size < maxSlots && step < maxSteps; ts += 900, step++) {
                 const { localHour } = resolveLocalDateParts(ts);
                 if (localHour && !customHourly.has(localHour)) {
                     customHourly.set(localHour, { hour: localHour, input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 });
@@ -2393,7 +2394,7 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             conditions.push("ei.account_id='' AND ei.account_email=''");
         } else if (effectiveAccountId !== 'all') {
             conditions.push('(ei.account_id=? OR ei.account_email_lower=?)');
-            params.push(effectiveAccountId, options.targetEmail?.toLowerCase() || effectiveAccountId.toLowerCase());
+            params.push(effectiveAccountId, effectiveTargetEmail);
         }
         if (effectiveEnvId === 'local') {
             conditions.push("ei.env_kind='local'");
@@ -2493,12 +2494,18 @@ export function ledgerEventPage(db: DatabaseSync, options: {
             conditions.push('r.timestamp>=? AND r.timestamp<?');
             params.push(start.getTime() / 1000, end.getTime() / 1000);
         }
+        db.function('gb_norm_trim', { deterministic: true }, (v: unknown) =>
+            typeof v === 'string' ? v.trim() : ''
+        );
+        db.function('gb_norm_lower_trim', { deterministic: true }, (v: unknown) =>
+            typeof v === 'string' ? v.trim().toLowerCase() : ''
+        );
         if (effectiveAccountId === 'unattributed') {
-            conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_id'),'')),'') IS NULL");
-            conditions.push("NULLIF(TRIM(COALESCE(json_extract(r.payload,'$.account_email'),'')),'') IS NULL");
+            conditions.push("gb_norm_trim(json_extract(r.payload,'$.account_id'))=''");
+            conditions.push("gb_norm_trim(json_extract(r.payload,'$.account_email'))=''");
         } else if (effectiveAccountId !== 'all') {
-            conditions.push("(json_extract(r.payload,'$.account_id')=? OR lower(json_extract(r.payload,'$.account_email'))=?)");
-            params.push(effectiveAccountId, options.targetEmail?.toLowerCase() || effectiveAccountId.toLowerCase());
+            conditions.push("(gb_norm_trim(json_extract(r.payload,'$.account_id'))=? OR gb_norm_lower_trim(json_extract(r.payload,'$.account_email'))=?)");
+            params.push(effectiveAccountId, effectiveTargetEmail);
         }
         if (effectiveEnvId === 'local') {
             conditions.push("COALESCE(json_extract(r.payload,'$.environment_kind'),'local')='local'");

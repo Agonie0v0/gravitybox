@@ -117,6 +117,59 @@ test('隐私门禁扫描器：拦截真实私钥与密钥前缀，豁免显式�
   }
 });
 
+test('隐私门禁 Win-P2-8：拒绝 latest/attest/retest/secret 词边界绕过，并在 scanDirectoryForPrivacy 遇到非 ENOENT 错误时 fail-closed', async () => {
+  const ipBypassAttempts = [
+    `const latestHost = '${['10', '24', '8', '12'].join('.')}';`,
+    `const attestServer = '${['172', '16', '5', '9'].join('.')}';`,
+    `const retestNode = '${['192', '168', '50', '21'].join('.')}';`,
+    `const secretDb = '${['10', '24', '8', '13'].join('.')}';`,
+    `const democraticHost = '${['172', '16', '5', '10'].join('.')}';`,
+  ].join('\n');
+  const ipIssues = scanContentForPrivacy(ipBypassAttempts, 'src/leaked-ip-bypass.ts');
+  assert.equal(ipIssues.length, 5);
+  assert.deepEqual(
+    ipIssues.map(i => i.code),
+    [
+      'DISALLOWED_PRIVATE_IP',
+      'DISALLOWED_PRIVATE_IP',
+      'DISALLOWED_PRIVATE_IP',
+      'DISALLOWED_PRIVATE_IP',
+      'DISALLOWED_PRIVATE_IP',
+    ],
+  );
+
+  const secretBypassAttempts = [
+    `Authorization: ${'Bear' + 'er'} latestProdTokenValue123456789012`,
+    `Authorization: ${'Bear' + 'er'} attestationKeyValue1234567890123`,
+    `Authorization: ${'Bear' + 'er'} retestSessionValue12345678901234`,
+  ].join('\n');
+  const secretIssues = scanContentForPrivacy(secretBypassAttempts, 'src/leaked-bearer.ts');
+  assert.equal(secretIssues.length, 3);
+  assert.deepEqual(
+    secretIssues.map(i => i.code),
+    ['DISALLOWED_SECRET_LITERAL', 'DISALLOWED_SECRET_LITERAL', 'DISALLOWED_SECRET_LITERAL'],
+  );
+
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const { chmod } = await import('node:fs/promises');
+    const tempDir = await mkdtemp(join(tmpdir(), 'gb-privacy-unreadable-'));
+    const lockedFile = join(tempDir, 'Resources', 'locked.js');
+    try {
+      await mkdir(join(tempDir, 'Resources'), { recursive: true });
+      await writeFile(lockedFile, 'console.log(1);\n');
+      await chmod(lockedFile, 0o000);
+      const dirResult = await scanDirectoryForPrivacy(tempDir);
+      assert.ok(
+        dirResult.issues.some(i => i.code === 'UNREADABLE_PACKAGE_FILE' && i.file === 'Resources/locked.js'),
+        `不可读产物文件必须 fail-closed 报错: ${JSON.stringify(dirResult.issues)}`,
+      );
+    } finally {
+      await chmod(lockedFile, 0o600).catch(() => {});
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+});
+
 test('隐私门禁扫描器：支持指纹匹配拦截敏感标识、姓名与引号别名，并豁免词典中正常词条', () => {
   const secretToken = 'syntheticprivatehandle99';
   const secretFullName = 'synthetic private person';

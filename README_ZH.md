@@ -45,7 +45,7 @@
 
 > **100% 本地运行 · 不做 API 反代 · 不篡改 `app.asar` · 不劫持 OAuth · 零遥测**
 
-**GravityBox v1.3.1** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
+**GravityBox** 是一款专为 **Google Antigravity** 官方正式版打造的轻量级、零侵入伴侣工具箱。通过 **对话框 HUD**、**菜单栏 / 系统托盘浮窗**（`⌘1/2/3`）与 **五页桌面主控制台** 三端协同，在不修改官方应用包的前提下，为你提供实时遥测、零改包双语热汉化、配额监控、等效费用核算、安全切号与免 TUN 代理转发。
 
 ### 为什么选择零侵入方案
 
@@ -90,7 +90,7 @@
     </tr>
     <tr>
       <td><b>零改包汉化</b></td>
-      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.36.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
+      <td>运行时零重启切换简体中文与英文界面（内置 <code>2.23.0</code>–<code>2.38.0</code> 已验证词典，可选纯数据词典热同步），不改写 <code>app.asar</code>；对话正文、提示词、代码块、Diff 与终端均受保护，也可保持英文界面仅开启英文 HUD。</td>
     </tr>
     <tr>
       <td><b>双周期配额</b></td>
@@ -102,7 +102,7 @@
     </tr>
     <tr>
       <td><b>费用与速率</b></td>
-      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、双端日历自定义区间与请求明细导出（<code>#35</code>）。</td>
+      <td>只读 SQLite 账本核算等效 API 费用（可选同步公开定价表），支持区间加权输出速率（<code>tok/s</code>）、<b>「按模型｜按思考档」</b> 切换联动环图、官方 <b>5h / 本周配额周期</b> 筛选与 <b>100% 满额等效估算</b>、自然日历预设及 JSON/CSV 请求明细导出（<code>#35</code>）。</td>
     </tr>
     <tr>
       <td><b>免 TUN 代理</b></td>
@@ -174,7 +174,7 @@
 
 - **对话统计**：拆分模型与工具累计耗时（合并并行工具重叠时间），展示全局平均与最近一步 TTFT / TPS 及子智能体运行步数。
 - **Token 用量**：细分为未缓存输入、缓存读取、缓存写入与输出（支持时拆分 `思维链 / 回复`），按当时费率折算等效 API 费用（含未定价模型显示 `≥ $X`）与缓存节省。
-- **当前上下文**：单行标题融合当前模型名与角色徽章（`规划` / `执行`），展示双色进度条（缓存复用 vs. 新增输入）、本步输出、模型历史峰值及统一 **曾用模型上下文** 列表（在截断/回退场景下保留历史编排器角色）。
+- **当前上下文**：单行标题融合当前模型名与角色徽章（`规划` / `执行`），展示双色进度条（缓存复用 vs. 新增输入）、本步缓存复用、上下文压缩次数、本步输出、模型历史峰值及统一 **曾用模型上下文** 列表（在截断/回退场景下保留历史编排器角色）。
 
 </details>
 
@@ -370,7 +370,7 @@ gravitybox/
 ├── windows/      # 同仓隔离的 Windows x64 客户端（win-helper Rust Win32 助手 + Tauri 2 / React 桌面端）
 ├── runtime/      # CDP 注入脚本（DOM 增量翻译、保护守卫与双语 Telemetry HUD）
 ├── dict/         # 分层词典与本地覆盖配置
-├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.36.0）
+├── ui-strings/   # 各受支持正式版官方界面文案快照（2.23.0 – 2.38.0）
 ├── assets/       # 图标、i18n 语言包、模型目录、时序价格表与 Retina 实机截图
 ├── test/         # 单元/集成、无头 Chromium 回归、跨平台隔离及原生 Swift UI 测试套件
 └── tools/        # 发布完整性校验、隐私/文档检查、打包脚本、冒烟测试与安装器脚本
@@ -399,7 +399,7 @@ Antigravity 运行时会持续持有 `state.vscdb` 与认证文件锁。GravityB
 <details>
 <summary><b>Antigravity 2.0 升级后，零改包汉化为什么不用重打 <code>app.asar</code> 补丁？</b></summary>
 
-GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.36.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
+GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完成界面翻译，官方应用包与 `app.asar` 零修改。内置已验证词典覆盖 `2.23.0`–`2.38.0`，遇到新版会自动进入自适应兼容模式；开启 **设置 → 刷新与同步 → 自动同步汉化词典**（默认关闭）后，还可在不升级客户端的情况下热同步纯数据词典。
 
 </details>
 
@@ -437,7 +437,7 @@ GravityBox 仅通过本机回环（`127.0.0.1`）CDP 隔离世界在运行期完
 
 请阅读 [`CONTRIBUTING.md`](./CONTRIBUTING.md)、[`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md)、[`SECURITY.md`](./SECURITY.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)，欢迎在 [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues) 提交讨论。
 
-**致谢**：贡献者 `@Agonie0v0`、`@lvyandev` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
+**致谢**：贡献者 `@Agonie0v0`、`@lvyandev`、`@dysonkai`、`@Allenbayern`、`@willingning-coder`、`@YangFuting`、`@MongoRolls` 及 [`CHANGELOG.md`](./CHANGELOG.md) 中所有参与共建的开发者 · 感谢 [LINUX DO](https://linux.do/) 社区提供技术交流与开源分享平台。
 
 <p align="center">
   <sub>基于 <a href="./LICENSE">MIT License</a> 开源 · 第三方许可见 <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · 与 Google、Apple 或 Microsoft 官方无从属或背书关系。</sub>

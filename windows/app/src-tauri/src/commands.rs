@@ -258,12 +258,14 @@ pub async fn quit_antigravity_and_wait_cmd(
     backend: State<'_, Arc<BackendManager>>,
     timeout_ms: Option<u64>,
     confirm_background_exit: Option<bool>,
+    include_detached_daemons: Option<bool>,
 ) -> Result<GracefulCloseOutcome, String> {
     let res_dir = backend.resource_dir().map(|p| p.to_path_buf());
     let timeout = timeout_ms.unwrap_or(18_000).clamp(1_000, 35_000);
     let confirmed = confirm_background_exit.unwrap_or(false);
+    let include_detached = include_detached_daemons.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        quit_antigravity_detailed(res_dir.as_deref(), timeout, confirmed)
+        quit_antigravity_detailed(res_dir.as_deref(), timeout, confirmed, include_detached)
     })
     .await
     .map_err(|e| format!("等待 Antigravity 退出失败: {}", e))?
@@ -1048,6 +1050,13 @@ fn write_export_stream_chunk(session_id: &str, chunk: &str) -> Result<(), String
             }
             return Err("导出会话已被取消".to_string());
         }
+        if session.committing {
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出流正在提交，请勿继续写入分片".to_string());
+        }
         let next_stream_bytes = session.written_bytes.saturating_add(chunk_bytes as u64);
         if next_stream_bytes > MAX_EXPORT_STREAM_BYTES || next_total_bytes > MAX_TOTAL_EXPORT_BYTES {
             if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
@@ -1079,7 +1088,7 @@ fn write_export_stream_chunk(session_id: &str, chunk: &str) -> Result<(), String
             .map_err(|err| format!("文件写入失败: {}", err))
     })();
     if let Err(err) = write_res {
-        abort_export_stream_checked(session_id);
+        abort_export_stream_if_not_committing(session_id);
         return Err(err);
     }
     Ok(())
@@ -1106,6 +1115,13 @@ fn commit_export_stream_with_sync(
             }
             return Err("导出会话不存在或已关闭".to_string());
         };
+        if session.committing {
+            drop(map);
+            for item in stale_cleanups {
+                item.cleanup();
+            }
+            return Err("导出流正在提交，请勿重复提交".to_string());
+        }
         session.committing = true;
         (
             Arc::clone(&session.io),
@@ -1165,6 +1181,21 @@ fn abort_export_stream_checked(session_id: &str) {
         let Ok(mut map) = export_stream_registry().lock() else {
             return;
         };
+        collect_cancel_export_session(&mut map, session_id)
+    };
+    if let Some(item) = cleanup {
+        item.cleanup();
+    }
+}
+
+fn abort_export_stream_if_not_committing(session_id: &str) {
+    let cleanup = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
+        if map.get(session_id).is_some_and(|s| s.committing) {
+            return;
+        }
         collect_cancel_export_session(&mut map, session_id)
     };
     if let Some(item) = cleanup {
@@ -1532,6 +1563,68 @@ mod tests {
         let inside_uncreated = uncreated_state.join("nested").join("leak.csv");
         assert!(is_path_within_state_dir(&inside_uncreated, &uncreated_state));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_stream_rejects_duplicate_concurrent_commit_without_removing_active_temp() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-dup-commit-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("dup.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        write_export_stream_chunk(&sid, "\u{FEFF}a,b\r\n1,2\r\n").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id1 = sid.clone();
+        let first_commit = std::thread::spawn(move || {
+            commit_export_stream_with_sync(&id1, |_| {
+                started_tx.send(()).unwrap();
+                continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let second_res = commit_export_stream_checked(&sid);
+        assert!(second_res.is_err(), "duplicate concurrent commit must be rejected");
+        continue_tx.send(()).unwrap();
+
+        first_commit.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_stream_rejects_write_during_concurrent_commit_without_cancelling() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-write-during-commit-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("concurrent-write.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        write_export_stream_chunk(&sid, "\u{FEFF}a,b\r\n1,2\r\n").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id1 = sid.clone();
+        let commit_handle = std::thread::spawn(move || {
+            commit_export_stream_with_sync(&id1, |_| {
+                started_tx.send(()).unwrap();
+                continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let write_err = write_export_stream_chunk(&sid, "3,4\r\n").unwrap_err();
+        assert!(write_err.contains("正在提交"), "unexpected write error: {write_err}");
+        continue_tx.send(()).unwrap();
+
+        commit_handle.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -257,6 +257,12 @@ describeContractGroup("发行完整性 · release-1.1.1-contracts", { concurrenc
     const ciWinYml = contentsByFile.get('ci-windows.yml') ?? '';
     assert.match(ciWinYml, /paths-ignore:/);
     assert.match(ciWinYml, /native\/\*\*/);
+    const ciWinPushSection = ciWinYml.split(/\r?\n\s*pull_request:/)[0] ?? '';
+    assert.equal(
+      /paths-ignore:/.test(ciWinPushSection),
+      false,
+      'ci-windows.yml 的 on.push 不得配置 paths-ignore，避免 main 合入跳过 Windows CI 阻塞 verifyDualPlatformCiSuccess',
+    );
 
     const pkgWinYml = contentsByFile.get('package-windows.yml') ?? '';
     assert.match(pkgWinYml, /node tools\/smoke-test-win-package\.mjs/);
@@ -398,6 +404,16 @@ describeContractGroup("发行完整性 · release-1.1.1-contracts", { concurrenc
       }
     }
     assert.ok(usesCount >= 3);
+    assert.match(
+      tapDraft,
+      /rel\.draft !== false \|\| rel\.prerelease !== false/,
+      'sync-homebrew-tap.yml.example 必须同步拒绝 draft/prerelease 校验',
+    );
+    assert.match(
+      tapDraft,
+      /dmgAsset\.digest/,
+      'sync-homebrew-tap.yml.example 必须同步包含 DMG 摘要与 sidecar 交叉校验逻辑',
+    );
   });
 });
 

@@ -5,7 +5,7 @@ final class AddAccountSheet: NSObject {
     static let sheetWidth: CGFloat = 460
     static let initialHeight: CGFloat = 370
 
-    unowned let app: Assistant
+    private weak var app: Assistant?
     let accountCount: Int
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: AddAccountSheet.sheetWidth, height: AddAccountSheet.initialHeight),
@@ -22,6 +22,7 @@ final class AddAccountSheet: NSObject {
     private var feedback: NSStackView!
     private var languageObserver: NSObjectProtocol?
     private var privacyMaskObserver: NSObjectProtocol?
+    private var isClosed = false
     private var rawCurrentEmail = ""
     private var headerTitleLabel: NSTextField!
     private var saveCurrentTitleLabel: NSTextField!
@@ -213,43 +214,57 @@ final class AddAccountSheet: NSObject {
         window.contentView = surface
         Design.applyControls(surface)
         resizeSheetToFit()
-        languageObserver = NotificationCenter.default.addObserver(
-            forName: L10n.didChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                self?.syncLocalizedChrome()
-            } else {
-                DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
+        registerObservers()
+    }
+
+    private func registerObservers() {
+        if languageObserver == nil {
+            languageObserver = NotificationCenter.default.addObserver(
+                forName: L10n.didChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                if Thread.isMainThread {
+                    self?.syncLocalizedChrome()
+                } else {
+                    DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
+                }
             }
         }
-        privacyMaskObserver = NotificationCenter.default.addObserver(
-            forName: Assistant.privacyMaskDidChangeNotification,
-            object: app,
-            queue: nil
-        ) { [weak self] _ in
-            let update = {
-                guard let self else { return }
-                if let emailLbl = self.saveEmailCopyTitle, !self.rawCurrentEmail.isEmpty {
-                    emailLbl.stringValue = AccountIdentity.displayEmail(self.rawCurrentEmail, masked: self.app.privacyMaskAccounts)
-                    enableTextCopy(emailLbl, value: self.rawCurrentEmail, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
+        if privacyMaskObserver == nil, let app {
+            privacyMaskObserver = NotificationCenter.default.addObserver(
+                forName: Assistant.privacyMaskDidChangeNotification,
+                object: app,
+                queue: nil
+            ) { [weak self] _ in
+                let update = {
+                    guard let self, !self.isClosed, let app = self.app else { return }
+                    if let emailLbl = self.saveEmailCopyTitle, !self.rawCurrentEmail.isEmpty {
+                        emailLbl.stringValue = AccountIdentity.displayEmail(self.rawCurrentEmail, masked: app.privacyMaskAccounts)
+                        enableTextCopy(emailLbl, value: self.rawCurrentEmail, title: L10n.t("common.copy_full_email", fallback: "复制完整邮箱"))
+                    }
+                    if let rawErr = self.rawFailureMessage {
+                        self.status.stringValue = AccountIdentity.maskEmailsInText(rawErr, knownEmails: [], masked: app.privacyMaskAccounts)
+                    }
                 }
-                if let rawErr = self.rawFailureMessage {
-                    self.status.stringValue = AccountIdentity.maskEmailsInText(rawErr, knownEmails: [], masked: self.app.privacyMaskAccounts)
-                }
+                if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
             }
-            if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+        }
+    }
+
+    private func unregisterObservers() {
+        if let languageObserver {
+            NotificationCenter.default.removeObserver(languageObserver)
+            self.languageObserver = nil
+        }
+        if let privacyMaskObserver {
+            NotificationCenter.default.removeObserver(privacyMaskObserver)
+            self.privacyMaskObserver = nil
         }
     }
 
     deinit {
-        if let languageObserver {
-            NotificationCenter.default.removeObserver(languageObserver)
-        }
-        if let privacyMaskObserver {
-            NotificationCenter.default.removeObserver(privacyMaskObserver)
-        }
+        unregisterObservers()
     }
 
     private static func syncWrappingLabelWidths(in view: NSView) {
@@ -282,6 +297,7 @@ final class AddAccountSheet: NSObject {
     }
 
     private func syncLocalizedChrome() {
+        guard !isClosed, app != nil else { return }
         let title = L10n.t("add_account.title", fallback: "管理账号")
         window.title = title
         headerTitleLabel.stringValue = title
@@ -308,12 +324,20 @@ final class AddAccountSheet: NSObject {
     }
 
     func show(in parent: NSWindow, onDismiss: @escaping () -> Void) {
+        guard let app else { return }
+        isClosed = false
+        registerObservers()
         self.onDismiss = onDismiss
         resizeSheetToFit()
         app.presentRetainedSheet(controller: self, sheet: window, in: parent) { [weak self] _ in
-            self?.onDismiss?()
-            let deferred = self?.postDismissAction
-            self?.postDismissAction = nil
+            guard let self else { return }
+            self.isClosed = true
+            self.unregisterObservers()
+            let cb = self.onDismiss
+            self.onDismiss = nil
+            cb?()
+            let deferred = self.postDismissAction
+            self.postDismissAction = nil
             deferred?()
         }
         // F06: Sheet 成为 key 后再锁定一次初始焦点，避免 AppKit 按视图顺序落到次级按钮。
@@ -350,13 +374,14 @@ final class AddAccountSheet: NSObject {
     }
 
     @objc func saveCurrent() {
+        guard !isClosed, let app else { return }
         rawFailureMessage = nil
         status.stringValue = L10n.t("add_account.status.reading_current")
         status.textColor = Design.secondary
         busy(true)
         cancelButton.isEnabled = false
         app.bridge.send(["command": "account_save_current"]) { [weak self] response in
-            guard let self else { return }
+            guard let self, !self.isClosed else { return }
             switch response {
             case .success:
                 self.saved()
@@ -396,6 +421,7 @@ final class AddAccountSheet: NSObject {
     }
 
     func performJsonImport(urls: [URL]) {
+        guard !isClosed, let app else { return }
         let paths = urls.map(\.path).filter { !$0.isEmpty }
         guard !paths.isEmpty else { return }
         rawFailureMessage = nil
@@ -404,7 +430,7 @@ final class AddAccountSheet: NSObject {
         busy(true)
         cancelButton.isEnabled = false
         app.bridge.send(["command": "account_import_json", "paths": paths]) { [weak self] response in
-            guard let self else { return }
+            guard let self, !self.isClosed else { return }
             switch response {
             case .success(let value):
                 let imported = intVal(value, "imported", fallback: 0)
@@ -435,7 +461,7 @@ final class AddAccountSheet: NSObject {
                         fallback: "（已跳过 \(skipped.count) 项无效记录）"
                     )
                 }
-                self.app.showMessage(summary)
+                self.app?.showMessage(summary)
                 self.saved()
                 if expiredCount > 0 {
                     let noticeTitle = L10n.t("add_account.import.expired_notice_title", fallback: "部分导入账号的短期凭据已过期")
@@ -448,7 +474,7 @@ final class AddAccountSheet: NSObject {
                         self.dismiss()
                         hook(noticeTitle, noticeBody)
                         return
-                    } else if let hostWindow = self.app.window {
+                    } else if let hostWindow = self.app?.window {
                         let presentNotice = {
                             let alert = NSAlert()
                             alert.alertStyle = .informational
@@ -526,6 +552,7 @@ final class AddAccountSheet: NSObject {
     }
 
     private func executeExportAccounts(to url: URL) {
+        guard !isClosed, let app else { return }
         rawFailureMessage = nil
         status.stringValue = L10n.t("add_account.status.exporting_json", fallback: "正在导出账号…")
         status.textColor = Design.secondary
@@ -536,11 +563,11 @@ final class AddAccountSheet: NSObject {
             "path": url.path,
             "confirmed": true
         ]) { [weak self] response in
-            guard let self else { return }
+            guard let self, !self.isClosed else { return }
             switch response {
             case .success(let value):
                 let count = intVal(value, "count", fallback: self.accountCount)
-                self.app.showMessage(L10n.t("accounts.export.success", ["count": count, "name": url.lastPathComponent], fallback: "已导出 \(count) 个账号至 \(url.lastPathComponent)"))
+                self.app?.showMessage(L10n.t("accounts.export.success", ["count": count, "name": url.lastPathComponent], fallback: "已导出 \(count) 个账号至 \(url.lastPathComponent)"))
                 self.dismiss()
             case .failure(let error):
                 self.fail(L10n.t("accounts.export.failed", ["error": error.localizedDescription], fallback: "导出账号失败：\(error.localizedDescription)"))
@@ -554,6 +581,8 @@ final class AddAccountSheet: NSObject {
     }
 
     func dismiss() {
+        isClosed = true
+        unregisterObservers()
         window.sheetParent?.endSheet(window)
     }
 }

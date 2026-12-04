@@ -83,7 +83,7 @@ export const PRICING_METADATA = {
   version: CATALOG_PRICING_VERSION || '2026-11-13',
   updatedAt: CATALOG_PRICING_UPDATED_AT || '',
   sourceUrl: 'https://cloud.google.com/vertex-ai/pricing',
-  effectiveDate: '2026-11-01',
+  effectiveDate: '2026-12-01',
   currency: 'USD',
   conditions: 'List prices for standard context tier, input caching enabled, per million tokens',
 };

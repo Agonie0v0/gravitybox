@@ -18,7 +18,7 @@
         "url": "index.html#main",
         "width": 1000,
         "height": 700,
-        "minWidth": 860,
+        "minWidth": 880,
         "minHeight": 580,
         "resizable": true,
         "center": true,

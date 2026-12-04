@@ -156,7 +156,9 @@ export class UsageCacheCoordinator {
   }
 
   invalidate(): void {
+    this.forceEpoch += 1;
     this.cache.clear();
+    this.inFlight.clear();
   }
 
   finishRequest(token: UsageFetchToken, promise: Promise<UsageSummaryReply | null>): boolean {

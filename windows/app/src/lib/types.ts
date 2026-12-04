@@ -229,11 +229,14 @@ export interface ModelUsageRaw {
   thinkingEffort?: string | null;
   thinking_effort?: string | null;
   promptTokens?: number;
+  inputTokens?: number;
   input_tokens?: number;
   candidatesTokens?: number;
   output_tokens?: number;
   cachedTokens?: number;
   cached_tokens?: number;
+  cacheReadTokens?: number;
+  cache_read_tokens?: number;
   cacheWriteTokens?: number;
   cache_write_tokens?: number;
   totalTokens?: number;
@@ -244,10 +247,12 @@ export interface ModelUsageRaw {
   estimated_usd?: number;
   priced?: boolean;
   partiallyPriced?: boolean;
+  partially_priced?: boolean;
   unpricedTokens?: number;
   unpriced_tokens?: number;
   pricingKey?: string;
   pricingStatus?: string;
+  pricing_status?: string;
   pricingProvenance?: Record<string, unknown> | null;
   avgOutputTps?: number | null;
   avg_output_tps?: number | null;

@@ -176,6 +176,10 @@ pub struct ProxyProcessInfo {
     pub no_proxy: Option<String>,
     pub node_use_env_proxy: Option<String>,
     pub cli_proxy_server: Option<String>,
+    /// `true` when a `--proxy-server` flag was present but its value was rejected (ambiguous
+    /// rule list, control chars, oversize, ...). Distinguishes "no CLI rule" from "CLI rule
+    /// exists but cannot be trusted" so the consumer can fail closed to `unknown`.
+    pub cli_proxy_server_rejected: bool,
 }
 
 #[derive(Serialize, Debug)]
@@ -207,6 +211,7 @@ pub struct GracefulCloseOptions {
     pub timeout_ms: u64,
     pub confirm_background_exit: bool,
     pub grace_ms: u64,
+    pub include_detached_daemons: bool,
 }
 
 impl Default for GracefulCloseOptions {
@@ -215,6 +220,7 @@ impl Default for GracefulCloseOptions {
             timeout_ms: 8000,
             confirm_background_exit: false,
             grace_ms: 2500,
+            include_detached_daemons: false,
         }
     }
 }
@@ -473,6 +479,23 @@ pub fn scan_env_utf16_for_csrf(words: &[u16]) -> EnvCsrfScan {
     }
 }
 
+/// Split `scheme://rest` only when the text before the FIRST `://` is a syntactically valid
+/// RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`). A `://` that only appears
+/// inside a query/path of a scheme-less authority (e.g. `user:tok@h:1/?next=http://x`) must NOT
+/// be treated as the outer scheme separator, otherwise the userinfo would leak into the prefix.
+fn split_proxy_url_scheme(s: &str) -> (&str, &str) {
+    if let Some(idx) = s.find("://") {
+        let scheme = &s[..idx];
+        let mut chars = scheme.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if valid {
+            return (&s[..idx + 3], &s[idx + 3..]);
+        }
+    }
+    ("", s)
+}
+
 /// Strip `user:pass@` authority credentials from a proxy URL before storing or serializing.
 pub fn redact_proxy_url_credentials(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -483,16 +506,11 @@ pub fn redact_proxy_url_credentials(raw: &str) -> Option<String> {
         return None;
     }
 
-    let (scheme_prefix, rest) = if let Some(idx) = trimmed.find("://") {
-        (&trimmed[..idx + 3], &trimmed[idx + 3..])
-    } else {
-        ("", trimmed)
-    };
+    let (scheme_prefix, rest) = split_proxy_url_scheme(trimmed);
     let auth_end = rest
         .find(|c| matches!(c, '/' | '?' | '#'))
         .unwrap_or(rest.len());
     let authority = &rest[..auth_end];
-    let suffix = &rest[auth_end..];
     let host_port = match authority.rfind('@') {
         Some(at_idx) => &authority[at_idx + 1..],
         None => authority,
@@ -500,7 +518,14 @@ pub fn redact_proxy_url_credentials(raw: &str) -> Option<String> {
     if host_port.is_empty() {
         return None;
     }
-    Some(format!("{scheme_prefix}{host_port}{suffix}"))
+    Some(format!("{scheme_prefix}{host_port}"))
+}
+
+fn is_chromium_proxy_rule_scheme(proto: &str) -> bool {
+    matches!(
+        proto.trim().to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks" | "socks4" | "socks5" | "ftp"
+    )
 }
 
 fn redact_proxy_entry_or_rules(raw: &str) -> Option<String> {
@@ -511,20 +536,42 @@ fn redact_proxy_entry_or_rules(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if trimmed.contains('=') {
+    let non_empty_segments: Vec<&str> = trimmed
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    // P1-8: Distinguish a Chromium per-protocol rule list (`http=...;https=...`) from a single URL
+    // whose query string may contain `;https=...`. Only treat as a rule list when EVERY non-empty
+    // segment begins with a known Chromium proxy scheme followed by `=`.
+    let is_protocol_rule_list = !non_empty_segments.is_empty()
+        && non_empty_segments.iter().all(|seg| {
+            seg.split_once('=')
+                .map(|(proto, target)| {
+                    is_chromium_proxy_rule_scheme(proto) && !target.trim().is_empty()
+                })
+                .unwrap_or(false)
+        });
+    if is_protocol_rule_list {
         let mut parts = Vec::new();
-        for segment in trimmed.split(';') {
-            let seg = segment.trim();
-            if seg.is_empty() {
-                continue;
-            }
+        let total_segments = non_empty_segments.len();
+        for (idx, seg) in non_empty_segments.iter().enumerate() {
             if let Some((proto, target)) = seg.split_once('=') {
                 let p = proto.trim();
-                if let Some(clean_target) = redact_proxy_url_credentials(target) {
-                    parts.push(format!("{p}={clean_target}"));
+                let target_trimmed = target.trim();
+                let (_, target_rest) = split_proxy_url_scheme(target_trimmed);
+                // Pure trailing `/` on an endpoint (e.g. `http=http://127.0.0.1:7890/;https=...`) is benign.
+                // Any non-empty path, query, or fragment followed by more semicolon segments is ambiguous
+                // (e.g. `/p;https=secret` or `?a=1;https=secret`): fail closed (`None`) so downstream
+                // never leaks query/path secrets and never misclassifies a truncated rule list as `Matched`.
+                let has_ambiguous_suffix = target_rest
+                    .trim_end_matches('/')
+                    .contains(|c| matches!(c, '/' | '?' | '#'));
+                if has_ambiguous_suffix && idx + 1 < total_segments {
+                    return None;
                 }
-            } else if let Some(clean_seg) = redact_proxy_url_credentials(seg) {
-                parts.push(clean_seg);
+                let clean_target = redact_proxy_url_credentials(target_trimmed)?;
+                parts.push(format!("{p}={clean_target}"));
             }
         }
         if parts.is_empty() {
@@ -537,10 +584,26 @@ fn redact_proxy_entry_or_rules(raw: &str) -> Option<String> {
     }
 }
 
+/// Result of scanning a command line for `--proxy-server`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CliProxyServerScan {
+    /// First successfully redacted `--proxy-server` value.
+    pub value: Option<String>,
+    /// At least one `--proxy-server` occurrence carried a value that was rejected (fail closed).
+    pub rejected: bool,
+}
+
 /// Extract and redact `--proxy-server` value from a process command line (if present).
 pub fn extract_cli_proxy_server(cmd_line: &str) -> Option<String> {
+    scan_cli_proxy_server(cmd_line).value
+}
+
+/// Scan a process command line for `--proxy-server`, reporting both the redacted value and
+/// whether any present value had to be rejected as ambiguous/unsafe.
+pub fn scan_cli_proxy_server(cmd_line: &str) -> CliProxyServerScan {
+    let mut result = CliProxyServerScan::default();
     if cmd_line.is_empty() {
-        return None;
+        return result;
     }
     let lower = cmd_line.to_ascii_lowercase();
     let flag = "--proxy-server";
@@ -577,11 +640,20 @@ pub fn extract_cli_proxy_server(cmd_line: &str) -> Option<String> {
                 .unwrap_or(val_start.len());
             &val_start[..end]
         };
-        if let Some(redacted) = redact_proxy_entry_or_rules(raw_val) {
-            return Some(redacted);
+        match redact_proxy_entry_or_rules(raw_val) {
+            Some(redacted) => {
+                if result.value.is_none() {
+                    result.value = Some(redacted);
+                }
+            }
+            None => {
+                if !raw_val.trim().is_empty() {
+                    result.rejected = true;
+                }
+            }
         }
     }
-    None
+    result
 }
 
 /// Scan a UTF-16LE Windows environment block (`KEY=VAL\0KEY2=VAL2\0\0`) for proxy settings only.
@@ -690,7 +762,7 @@ where
         return None;
     }
 
-    let mut words: Vec<u16> = Vec::with_capacity((max_bytes / 2).min(16_384));
+    let mut words: Vec<u16> = Vec::with_capacity(max_bytes / 2);
     let mut chunk = vec![0u8; ENV_CHUNK_BYTES];
     let mut offset: usize = 0;
     let mut prev_was_zero = false;
@@ -1282,7 +1354,7 @@ pub fn proxy_inspect(prefixes: &[String]) -> Result<ProxyInspectResponse, Helper
             continue;
         };
 
-        let cli_proxy_server = extract_cli_proxy_server(&cmd_line);
+        let cli_scan = scan_cli_proxy_server(&cmd_line);
         let env_scan = peb_params.and_then(|(params_addr, head)| {
             if head.environment == 0 {
                 return None;
@@ -1312,7 +1384,8 @@ pub fn proxy_inspect(prefixes: &[String]) -> Result<ProxyInspectResponse, Helper
             all_proxy: scan.all_proxy,
             no_proxy: scan.no_proxy,
             node_use_env_proxy: scan.node_use_env_proxy,
-            cli_proxy_server,
+            cli_proxy_server: cli_scan.value,
+            cli_proxy_server_rejected: cli_scan.rejected,
         });
     }
 
@@ -1465,8 +1538,8 @@ pub(crate) fn validate_close_prefix(prefix: &str) -> Result<String, HelperError>
     Ok(normalized)
 }
 
-fn is_terminable_antigravity_role(role: &str) -> bool {
-    role == "ui"
+fn is_terminable_antigravity_role(role: &str, include_detached_daemons: bool) -> bool {
+    role == "ui" || (include_detached_daemons && role == "detached_daemon")
 }
 
 fn should_include_process_for_close(
@@ -1476,23 +1549,29 @@ fn should_include_process_for_close(
     has_vm_read: bool,
     parent_map: &HashMap<u32, u32>,
     exe_name_map: &HashMap<u32, String>,
+    include_detached_daemons: bool,
 ) -> bool {
     let exe_lower = path_file_name_lower(exe_path);
     if exe_lower == "chrome_crashpad_handler.exe" {
         return false;
     }
-    if !has_vm_read && !exe_lower.starts_with("antigravity") {
+    if !has_vm_read
+        && !exe_lower.starts_with("antigravity")
+        && !(include_detached_daemons && exe_lower.starts_with("language_server"))
+    {
         // Without VM_READ we cannot verify whether a non-Antigravity executable (e.g., sidecar/node)
-        // belongs to the UI process tree or is a detached daemon; conservatively exclude it.
+        // belongs to the UI process tree or is a detached daemon; conservatively exclude it unless
+        // it is an explicitly confirmed language_server daemon.
         return false;
     }
     let role = classify_app_process_role(pid, exe_path, cmd_line, parent_map, exe_name_map);
-    is_terminable_antigravity_role(&role)
+    is_terminable_antigravity_role(&role, include_detached_daemons)
 }
 
 fn find_matching_processes(
     prefixes: &[String],
     self_sid: *mut c_void,
+    include_detached_daemons: bool,
 ) -> Result<Vec<MatchedProcess>, HelperError> {
     let self_pid = std::process::id();
     let entries = snapshot_processes()?;
@@ -1555,6 +1634,7 @@ fn find_matching_processes(
             has_vm_read,
             &parent_map,
             &exe_name_map,
+            include_detached_daemons,
         ) {
             continue;
         }
@@ -1697,6 +1777,7 @@ fn terminate_matching_pid(
     expected_creation_time: Option<u64>,
     prefixes: &[String],
     self_sid: *mut c_void,
+    include_detached_daemons: bool,
 ) {
     let self_pid = std::process::id();
     if pid == 0 || pid == self_pid {
@@ -1754,6 +1835,7 @@ fn terminate_matching_pid(
         has_vm_read,
         &parent_map,
         &exe_name_map,
+        include_detached_daemons,
     ) {
         return;
     }
@@ -1765,11 +1847,12 @@ fn terminate_matching_pid(
 fn wait_without_force_kill(
     prefixes: &[String],
     self_sid: *mut c_void,
+    include_detached_daemons: bool,
     deadline: Instant,
     non_visible_reason: &str,
 ) -> Result<GracefulCloseResponse, HelperError> {
     loop {
-        let matched = find_matching_processes(prefixes, self_sid)?;
+        let matched = find_matching_processes(prefixes, self_sid, include_detached_daemons)?;
         if matched.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -1829,7 +1912,8 @@ pub fn app_graceful_close(
         .sid_ptr()
         .ok_or_else(|| HelperError::new("WIN32_ERROR", "failed to resolve current user SID"))?;
 
-    let initial = find_matching_processes(&validated_prefixes, self_sid)?;
+    let include_detached = opts.include_detached_daemons && opts.confirm_background_exit;
+    let initial = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
     if initial.is_empty() {
         return Ok(GracefulCloseResponse {
             ok: true,
@@ -1862,7 +1946,7 @@ pub fn app_graceful_close(
     };
 
     loop {
-        let matched = find_matching_processes(&validated_prefixes, self_sid)?;
+        let matched = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
         if matched.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -1951,7 +2035,7 @@ pub fn app_graceful_close(
     }
 
     // Stage 2: 0 visible top-level windows confirmed for 1200ms -> send WM_CLOSE to hidden/tray windows.
-    let stage2_matched = find_matching_processes(&validated_prefixes, self_sid)?;
+    let stage2_matched = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
     if stage2_matched.is_empty() {
         return Ok(GracefulCloseResponse {
             ok: true,
@@ -1967,7 +2051,13 @@ pub fn app_graceful_close(
         } else {
             "background_resident"
         };
-        return wait_without_force_kill(&validated_prefixes, self_sid, stage1_deadline, non_visible);
+        return wait_without_force_kill(
+            &validated_prefixes,
+            self_sid,
+            include_detached,
+            stage1_deadline,
+            non_visible,
+        );
     }
     if post_wm_close_all(stage2_windows.hidden_close_targets()).is_err() {
         return Ok(GracefulCloseResponse {
@@ -1986,7 +2076,7 @@ pub fn app_graceful_close(
     };
 
     loop {
-        let matched = find_matching_processes(&validated_prefixes, self_sid)?;
+        let matched = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
         if matched.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -2006,6 +2096,7 @@ pub fn app_graceful_close(
             return wait_without_force_kill(
                 &validated_prefixes,
                 self_sid,
+                include_detached,
                 stage1_deadline,
                 non_visible,
             );
@@ -2023,7 +2114,7 @@ pub fn app_graceful_close(
     // Default mode hard guard: NEVER call TerminateProcess without explicit user confirmation.
     // Report remaining windowless/tray processes as `background_resident` so the caller/UI can prompt.
     if !opts.confirm_background_exit {
-        let matched = find_matching_processes(&validated_prefixes, self_sid)?;
+        let matched = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
         if matched.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -2047,7 +2138,7 @@ pub fn app_graceful_close(
     }
 
     // Stage 3a: Re-confirm 0 visible top-level windows, then terminate root processes first.
-    let stage3_matched = find_matching_processes(&validated_prefixes, self_sid)?;
+    let stage3_matched = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
     if stage3_matched.is_empty() {
         return Ok(GracefulCloseResponse {
             ok: true,
@@ -2072,12 +2163,12 @@ pub fn app_graceful_close(
         .collect();
     for root_pid in select_root_pids(&stage3_matched) {
         let ct = stage3_ct.get(&root_pid).copied().flatten();
-        terminate_matching_pid(root_pid, ct, &validated_prefixes, self_sid);
+        terminate_matching_pid(root_pid, ct, &validated_prefixes, self_sid, include_detached);
     }
 
     let root_wait_deadline = Instant::now() + STAGE3_ROOT_WAIT_DURATION;
     loop {
-        let remaining = find_matching_processes(&validated_prefixes, self_sid)?;
+        let remaining = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
         if remaining.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -2106,7 +2197,7 @@ pub fn app_graceful_close(
     }
 
     // Stage 3b: Re-confirm 0 visible top-level windows, then terminate any remaining windowless processes.
-    let remaining = find_matching_processes(&validated_prefixes, self_sid)?;
+    let remaining = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
     if remaining.is_empty() {
         return Ok(GracefulCloseResponse {
             ok: true,
@@ -2126,12 +2217,18 @@ pub fn app_graceful_close(
     }
 
     for proc_item in &remaining {
-        terminate_matching_pid(proc_item.pid, proc_item.creation_time, &validated_prefixes, self_sid);
+        terminate_matching_pid(
+            proc_item.pid,
+            proc_item.creation_time,
+            &validated_prefixes,
+            self_sid,
+            include_detached,
+        );
     }
 
     let rem_wait_deadline = Instant::now() + STAGE3_REMAINING_WAIT_DURATION;
     loop {
-        let still = find_matching_processes(&validated_prefixes, self_sid)?;
+        let still = find_matching_processes(&validated_prefixes, self_sid, include_detached)?;
         if still.is_empty() {
             return Ok(GracefulCloseResponse {
                 ok: true,
@@ -2361,6 +2458,7 @@ mod tests {
                 timeout_ms: 200,
                 confirm_background_exit: false,
                 grace_ms: 100,
+                include_detached_daemons: false,
             },
         )
         .expect("app_graceful_close");
@@ -2437,7 +2535,7 @@ mod tests {
     #[test]
     fn app_graceful_close_default_mode_reports_background_resident_and_never_kills() {
         let mut harness = TempDummyHarness::new("default");
-        let pid = harness.spawn_dummy("dummy_bg.exe", "30");
+        let pid = harness.spawn_dummy("Antigravity_bg.exe", "30");
 
         let res = app_graceful_close(
             &[harness.dir_str()],
@@ -2445,6 +2543,7 @@ mod tests {
                 timeout_ms: 5000,
                 confirm_background_exit: false,
                 grace_ms: 200,
+                include_detached_daemons: false,
             },
         )
         .expect("app_graceful_close default");
@@ -2462,8 +2561,8 @@ mod tests {
     #[test]
     fn app_graceful_close_confirm_background_exit_cleans_up_windowless_processes() {
         let mut harness = TempDummyHarness::new("confirm-bg");
-        let _pid1 = harness.spawn_dummy("dummy_main.exe", "30");
-        let _pid2 = harness.spawn_dummy("dummy_sidecar.exe", "30");
+        let _pid1 = harness.spawn_dummy("Antigravity_main.exe", "30");
+        let _pid2 = harness.spawn_dummy("Antigravity_sidecar.exe", "30");
 
         let res = app_graceful_close(
             &[harness.dir_str()],
@@ -2471,6 +2570,7 @@ mod tests {
                 timeout_ms: 5000,
                 confirm_background_exit: true,
                 grace_ms: 250,
+                include_detached_daemons: false,
             },
         )
         .expect("app_graceful_close confirm_background_exit");
@@ -2489,7 +2589,7 @@ mod tests {
     #[test]
     fn app_graceful_close_reports_clean_exit_when_process_exits_naturally() {
         let mut harness = TempDummyHarness::new("clean");
-        let _pid = harness.spawn_dummy("dummy_short.exe", "2");
+        let _pid = harness.spawn_dummy("Antigravity_short.exe", "2");
 
         let res = app_graceful_close(
             &[harness.dir_str()],
@@ -2497,6 +2597,7 @@ mod tests {
                 timeout_ms: 5000,
                 confirm_background_exit: true,
                 grace_ms: 800,
+                include_detached_daemons: false,
             },
         )
         .expect("app_graceful_close clean exit");
@@ -2531,6 +2632,7 @@ mod tests {
             timeout_ms: u64::MAX,
             confirm_background_exit: false,
             grace_ms: u64::MAX,
+            include_detached_daemons: false,
         });
         assert_eq!(t_max, Duration::from_millis(MAX_CLOSE_TIMEOUT_MS));
         assert_eq!(g_max, Duration::from_millis(MAX_CLOSE_GRACE_MS));
@@ -2542,6 +2644,7 @@ mod tests {
             timeout_ms: 1000,
             confirm_background_exit: true,
             grace_ms: 250,
+            include_detached_daemons: false,
         });
         assert_eq!(t_short, Duration::from_millis(1000));
         assert_eq!(g_short, Duration::from_millis(250));
@@ -2551,6 +2654,7 @@ mod tests {
             timeout_ms: 18_000,
             confirm_background_exit: false,
             grace_ms: 2500,
+            include_detached_daemons: false,
         });
         assert_eq!(t_normal, Duration::from_millis(18_000));
         assert_eq!(s_normal, ZERO_VISIBLE_STABLE_DURATION);
@@ -2564,19 +2668,21 @@ mod tests {
                 timeout_ms: u64::MAX,
                 confirm_background_exit: false,
                 grace_ms: u64::MAX,
+                include_detached_daemons: false,
             },
         )
         .expect("u64::MAX timeout must not panic");
         assert!(res_max.ok && res_max.closed);
 
         let mut harness = TempDummyHarness::new("short-timeout");
-        let _pid = harness.spawn_dummy("dummy_short_bound.exe", "30");
+        let _pid = harness.spawn_dummy("Antigravity_short_bound.exe", "30");
         let res_short = app_graceful_close(
             &[harness.dir_str()],
             GracefulCloseOptions {
                 timeout_ms: 1000,
                 confirm_background_exit: true,
                 grace_ms: 150,
+                include_detached_daemons: false,
             },
         )
         .expect("1000ms timeout must reach stage 2/3");
@@ -2630,7 +2736,7 @@ mod tests {
         let block = "SECRET_TOKEN=topsecret\0https_proxy=http://alice:s3cr3t@127.0.0.1:10808/\0HTTP_PROXY=http://127.0.0.1:7890\0ALL_PROXY=socks5://bob:pw@127.0.0.1:10808\0NO_PROXY=127.0.0.1,localhost,::1\0NODE_USE_ENV_PROXY=1\0\0";
         let words: Vec<u16> = block.encode_utf16().collect();
         let scan = scan_env_utf16_for_proxy(&words);
-        assert_eq!(scan.https_proxy.as_deref(), Some("http://127.0.0.1:10808/"));
+        assert_eq!(scan.https_proxy.as_deref(), Some("http://127.0.0.1:10808"));
         assert_eq!(scan.http_proxy.as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(scan.all_proxy.as_deref(), Some("socks5://127.0.0.1:10808"));
         assert_eq!(scan.no_proxy.as_deref(), Some("127.0.0.1,localhost,::1"));
@@ -2649,6 +2755,7 @@ mod tests {
             cli_proxy_server: extract_cli_proxy_server(
                 r#""C:\Antigravity.exe" --remote-debugging-port=0 --proxy-server=http://alice:s3cr3t@127.0.0.1:7890"#,
             ),
+            cli_proxy_server_rejected: false,
         })
         .unwrap();
         assert!(!serialized.contains("s3cr3t"));
@@ -2670,6 +2777,98 @@ mod tests {
             extract_cli_proxy_server("Antigravity.exe --remote-debugging-port=0"),
             None
         );
+    }
+
+    #[test]
+    fn redact_proxy_url_ignores_nested_scheme_inside_query_of_bare_authority() {
+        // Scheme-less authority with userinfo whose query embeds another URL.
+        for raw in [
+            "synthuser:SYNTH_SECRET@127.0.0.1:7890/?next=http://example.invalid/",
+            "synthuser:SYNTH_SECRET@127.0.0.1:7890?next=https://example.invalid",
+            "synthuser:SYNTH_SECRET@127.0.0.1:7890#frag://x",
+        ] {
+            let out = redact_proxy_url_credentials(raw).unwrap();
+            assert_eq!(out, "127.0.0.1:7890", "{raw}");
+        }
+        // Valid schemes keep working.
+        assert_eq!(
+            redact_proxy_url_credentials("socks5h://u:SYNTH_SECRET@127.0.0.1:1080/?n=http://x")
+                .as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        // Rule-list target with nested `://` in its query is still ambiguous -> rejected.
+        let scan = scan_cli_proxy_server(
+            r#"Antigravity.exe --proxy-server="http=synthuser:SYNTH_SECRET@127.0.0.1:7890/?n=http://x;https=http://127.0.0.1:7891""#,
+        );
+        assert_eq!(scan.value, None);
+        assert!(scan.rejected);
+        // Serialized helper payload carries no identity markers.
+        let cmd = "Antigravity.exe --proxy-server=synthuser:SYNTH_SECRET@127.0.0.1:7890/?next=http://example.invalid/";
+        let scan = scan_cli_proxy_server(cmd);
+        assert_eq!(scan.value.as_deref(), Some("127.0.0.1:7890"));
+        let serialized = serde_json::to_string(&ProxyProcessInfo {
+            pid: 1,
+            ppid: 0,
+            kind: "main".to_string(),
+            exe_path: r"C:\Antigravity\Antigravity.exe".to_string(),
+            env_readable: true,
+            https_proxy: redact_proxy_url_credentials(
+                "synthuser:SYNTH_SECRET@127.0.0.1:7890/?next=http://example.invalid/",
+            ),
+            http_proxy: None,
+            all_proxy: None,
+            no_proxy: None,
+            node_use_env_proxy: None,
+            cli_proxy_server: scan.value,
+            cli_proxy_server_rejected: scan.rejected,
+        })
+        .unwrap();
+        assert!(!serialized.contains("SYNTH_SECRET"));
+        assert!(!serialized.contains("synthuser"));
+    }
+
+    #[test]
+    fn scan_cli_proxy_server_flags_ambiguous_rules_as_rejected() {
+        // No flag at all: not rejected.
+        assert_eq!(
+            scan_cli_proxy_server("Antigravity.exe --remote-debugging-port=0"),
+            CliProxyServerScan::default()
+        );
+        // Trailing `/` rule list stays a two-rule list and is not rejected.
+        let trailing = scan_cli_proxy_server(
+            r#"Antigravity.exe --proxy-server="http=http://127.0.0.1:7890/;https=http://127.0.0.1:7891/""#,
+        );
+        assert!(!trailing.rejected);
+        assert_eq!(
+            trailing.value.as_deref(),
+            Some("http=http://127.0.0.1:7890;https=http://127.0.0.1:7891")
+        );
+        // Path / query ambiguity: value withheld AND rejected flagged.
+        for cmd in [
+            r#"Antigravity.exe --proxy-server="http=http://127.0.0.1:7890/p;https=http://u:secret@127.0.0.1:7891""#,
+            r#"Antigravity.exe --proxy-server="http=http://127.0.0.1:7890?a=1;https=http://u:secret@127.0.0.1:7891""#,
+        ] {
+            let scan = scan_cli_proxy_server(cmd);
+            assert_eq!(scan.value, None, "{cmd}");
+            assert!(scan.rejected, "{cmd}");
+        }
+        let serialized = serde_json::to_string(&ProxyProcessInfo {
+            pid: 1,
+            ppid: 0,
+            kind: "main".to_string(),
+            exe_path: r"C:\Antigravity\Antigravity.exe".to_string(),
+            env_readable: true,
+            https_proxy: None,
+            http_proxy: None,
+            all_proxy: None,
+            no_proxy: None,
+            node_use_env_proxy: None,
+            cli_proxy_server: None,
+            cli_proxy_server_rejected: true,
+        })
+        .unwrap();
+        assert!(serialized.contains(r#""cliProxyServerRejected":true"#));
+        assert!(!serialized.contains("secret"));
     }
 
     #[test]
@@ -2771,7 +2970,8 @@ mod tests {
             "",
             false,
             &parents,
-            &names
+            &names,
+            false
         ));
         assert!(should_include_process_for_close(
             11,
@@ -2779,7 +2979,8 @@ mod tests {
             "--type=renderer",
             true,
             &parents,
-            &names
+            &names,
+            false
         ));
         // Attached language_server under Antigravity.exe tree with readable VM is UI-owned.
         assert!(should_include_process_for_close(
@@ -2788,16 +2989,18 @@ mod tests {
             "",
             true,
             &parents,
-            &names
+            &names,
+            false
         ));
-        // Detached language_server & detached sidecar must NEVER be included in close candidates.
+        // Detached language_server & detached sidecar must NEVER be included by default.
         assert!(!should_include_process_for_close(
             20,
             r"C:\Antigravity\resources\language_server_windows_x64.exe",
             "",
             true,
             &parents,
-            &names
+            &names,
+            false
         ));
         assert!(!should_include_process_for_close(
             21,
@@ -2805,16 +3008,56 @@ mod tests {
             "node.exe sidecar_sdk/index.js",
             true,
             &parents,
-            &names
+            &names,
+            false
         ));
-        // Without VM_READ, non-antigravity executables cannot be verified and must be excluded.
+        // Only when explicitly requested via include_detached_daemons are detached daemons included,
+        // while crashpad & other processes remain excluded.
+        assert!(should_include_process_for_close(
+            20,
+            r"C:\Antigravity\resources\language_server_windows_x64.exe",
+            "",
+            true,
+            &parents,
+            &names,
+            true
+        ));
+        assert!(should_include_process_for_close(
+            21,
+            r"C:\Antigravity\resources\node.exe",
+            "node.exe sidecar_sdk/index.js",
+            true,
+            &parents,
+            &names,
+            true
+        ));
+        assert!(should_include_process_for_close(
+            20,
+            r"C:\Antigravity\resources\language_server_windows_x64.exe",
+            "",
+            false,
+            &parents,
+            &names,
+            true
+        ));
+        // Without VM_READ, unverifiable non-antigravity executables must remain excluded.
         assert!(!should_include_process_for_close(
             22,
             r"C:\Antigravity\resources\node.exe",
             "",
             false,
             &parents,
-            &names
+            &names,
+            false
+        ));
+        assert!(!should_include_process_for_close(
+            22,
+            r"C:\Antigravity\resources\node.exe",
+            "",
+            false,
+            &parents,
+            &names,
+            true
         ));
         // Crashpad is always excluded.
         assert!(!should_include_process_for_close(
@@ -2823,7 +3066,69 @@ mod tests {
             "",
             true,
             &parents,
-            &names
+            &names,
+            false
         ));
+        assert!(!should_include_process_for_close(
+            30,
+            r"C:\Antigravity\chrome_crashpad_handler.exe",
+            "",
+            true,
+            &parents,
+            &names,
+            true
+        ));
+        assert!(is_terminable_antigravity_role("ui", false));
+        assert!(!is_terminable_antigravity_role("detached_daemon", false));
+        assert!(is_terminable_antigravity_role("detached_daemon", true));
+        assert!(!is_terminable_antigravity_role("crashpad", true));
+        assert!(!is_terminable_antigravity_role("other", true));
+    }
+
+    #[test]
+    fn redact_proxy_entry_or_rules_rejects_rule_list_with_invalid_segment() {
+        assert_eq!(
+            redact_proxy_entry_or_rules("http=http://127.0.0.1:7890;https=http://user:SYNTH_SECRET@"),
+            None
+        );
+        assert_eq!(
+            redact_proxy_entry_or_rules("http=http://;https=http://127.0.0.1:7891"),
+            None
+        );
+        let scan = scan_cli_proxy_server(
+            r#"Antigravity.exe --proxy-server="http=http://127.0.0.1:7890;https=http://user:SYNTH_SECRET@""#,
+        );
+        assert_eq!(scan.value, None);
+        assert!(scan.rejected);
+    }
+
+    #[test]
+    fn read_remote_env_utf16_reads_over_32kib_without_reallocation() {
+        let mut env_str = format!("PAD={}\0", "A".repeat(18_000));
+        env_str.push_str("ANTIGRAVITY_SERVER_CSRF_TOKEN=tok_over_32k\0\0");
+        let env_words: Vec<u16> = env_str.encode_utf16().collect();
+        let env_bytes = env_words.len() * size_of::<u16>();
+        assert!(env_bytes > 32 * 1024);
+
+        let self_handle = OwnedHandle::new(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                0,
+                std::process::id(),
+            )
+        })
+        .expect("OpenProcess self VM_READ");
+
+        let scan = read_remote_env_utf16_with(
+            self_handle.as_raw(),
+            env_words.as_ptr() as u64,
+            Some(env_bytes),
+            |words| {
+                assert!(words.len() > 16_384);
+                scan_env_utf16_for_csrf(words)
+            },
+        )
+        .expect("read_remote_env_utf16_with over 32 KiB");
+        assert_eq!(scan.csrf_token.as_deref(), Some("tok_over_32k"));
     }
 }

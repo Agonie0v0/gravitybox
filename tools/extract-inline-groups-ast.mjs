@@ -28,13 +28,15 @@ function getElementCallParts(node) {
     const isFrag = tagArg && ((ts.isPropertyAccessExpression(tagArg) && tagArg.name.text === 'Fragment')
       || (ts.isIdentifier(tagArg) && tagArg.text === 'Fragment'));
     const tag = tagArg && ts.isStringLiteral(tagArg) ? tagArg.text.toLowerCase() : '';
-    return { kind: isFrag ? 'fragment' : 'element', tag, childrenNodes: node.arguments.slice(2) };
+    const isCustom = !isFrag && !tag && tagArg && (ts.isIdentifier(tagArg) || ts.isPropertyAccessExpression(tagArg));
+    return { kind: isFrag ? 'fragment' : tag ? 'element' : isCustom ? 'custom' : 'other', tag, childrenNodes: node.arguments.slice(2) };
   }
   if (JSX_RUNTIME_CALLEES.has(callee)) {
     const tagArg = node.arguments[0];
     const isFrag = tagArg && ((ts.isPropertyAccessExpression(tagArg) && tagArg.name.text === 'Fragment')
       || (ts.isIdentifier(tagArg) && tagArg.text === 'Fragment'));
     const tag = tagArg && ts.isStringLiteral(tagArg) ? tagArg.text.toLowerCase() : '';
+    const isCustom = !isFrag && !tag && tagArg && (ts.isIdentifier(tagArg) || ts.isPropertyAccessExpression(tagArg));
     const propsArg = node.arguments[1];
     let childrenNodes = [];
     if (propsArg && ts.isObjectLiteralExpression(propsArg)) {
@@ -50,9 +52,30 @@ function getElementCallParts(node) {
         }
       }
     }
-    return { kind: isFrag ? 'fragment' : 'element', tag, childrenNodes };
+    return { kind: isFrag ? 'fragment' : tag ? 'element' : isCustom ? 'custom' : 'other', tag, childrenNodes };
   }
   return null;
+}
+
+function isInsideInlineContainerOrFrag(node) {
+  let cur = node.parent;
+  while (cur) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isConditionalExpression(cur) ||
+      ts.isArrayLiteralExpression(cur) ||
+      (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken)
+    ) {
+      cur = cur.parent;
+      continue;
+    }
+    const parts = getElementCallParts(cur);
+    if (parts && (parts.kind === 'fragment' || (parts.kind === 'element' && CONTAINER_TAGS.has(parts.tag)))) {
+      return parts.childrenNodes.some(ch => ch === node || (ch.pos <= node.pos && ch.end >= node.end));
+    }
+    return false;
+  }
+  return false;
 }
 
 function containsBlockTag(node) {
@@ -98,10 +121,14 @@ function expandChild(node) {
     if (parts.kind === 'fragment') {
       return expandChildrenSequence(parts.childrenNodes);
     }
-    if (BLOCK_TAGS.has(parts.tag)) return [[{ type: 'block' }]];
-    if (INLINE_TAGS.has(parts.tag)) {
+    if (parts.kind === 'element' && BLOCK_TAGS.has(parts.tag)) return [[{ type: 'block' }]];
+    if (parts.kind === 'element' && INLINE_TAGS.has(parts.tag)) {
       if (parts.childrenNodes.some(containsBlockTag)) return [[{ type: 'block' }]];
-      return [[{ type: 'inline', tag: parts.tag, txt: collectStaticInlineText(parts.childrenNodes) }]];
+      return [[{ type: 'inline', tag: parts.tag, custom: false, txt: collectStaticInlineText(parts.childrenNodes) }]];
+    }
+    if (parts.kind === 'custom') {
+      if (parts.childrenNodes.some(containsBlockTag)) return [[{ type: 'block' }]];
+      return [[{ type: 'inline', tag: 'custom', custom: true, txt: collectStaticInlineText(parts.childrenNodes) }]];
     }
     return [[{ type: 'other' }]];
   }
@@ -134,16 +161,18 @@ export function extractInlineGroupsAst(source) {
   const found = new Map();
   const walk = node => {
     const parts = getElementCallParts(node);
-    if (parts && parts.kind === 'element' && CONTAINER_TAGS.has(parts.tag) && parts.childrenNodes.length >= 2) {
+    const isRootFrag = parts && parts.kind === 'fragment' && !isInsideInlineContainerOrFrag(node);
+    if (parts && (isRootFrag || (parts.kind === 'element' && CONTAINER_TAGS.has(parts.tag))) && parts.childrenNodes.length >= 2) {
       for (const seq of expandChildrenSequence(parts.childrenNodes)) {
         if (seq.some(x => x.type === 'block' || x.type === 'other' || x.type === 'expr')) continue;
         const hasText = seq.some(x => x.type === 'text' && /[A-Za-z]{2,}/.test(x.val));
         const inlines = seq.filter(x => x.type === 'inline');
         if (!hasText || !inlines.length) continue;
-        if (inlines.every(x => x.tag === 'svg')) {
+        if (inlines.every(x => x.tag === 'svg' || x.custom)) {
           const firstInline = seq.findIndex(x => x.type === 'inline');
+          const lastInline = seq.length - 1 - [...seq].reverse().findIndex(x => x.type === 'inline');
           const hasBefore = seq.slice(0, firstInline).some(x => x.type === 'text' && normalizeText(x.val));
-          const hasAfter = seq.slice(firstInline + 1).some(x => x.type === 'text' && normalizeText(x.val));
+          const hasAfter = seq.slice(lastInline + 1).some(x => x.type === 'text' && normalizeText(x.val));
           if (!(hasBefore && hasAfter)) continue;
         }
         let idx = 0;
@@ -159,11 +188,12 @@ export function extractInlineGroupsAst(source) {
         const norm = normalizeText(tpl);
         if (norm.length < 4 || norm.length > 400 || !/[A-Za-z]{2,}/.test(norm)) continue;
         if (/(?:https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})/.test(norm)) continue;
+        if (isRootFrag && /^[a-z]/.test(norm)) continue;
         const existing = found.get(norm);
         if (existing) {
           existing.count += 1;
         } else {
-          found.set(norm, { text: norm, tag: parts.tag, count: 1, inlineTags });
+          found.set(norm, { text: norm, tag: isRootFrag ? 'fragment' : parts.tag, count: 1, inlineTags });
         }
       }
     }

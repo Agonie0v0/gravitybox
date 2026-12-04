@@ -26,6 +26,7 @@ export class UsageLedger {
     private backfillRetryDelayMs = 120;
     private backfillFailureCount = 0;
     private closed = false;
+    private closedAndDrained = false;
     private pendingTerminate: Promise<void> | null = null;
     private workerQueue: Promise<unknown> = Promise.resolve();
     private inflight: {
@@ -180,6 +181,9 @@ export class UsageLedger {
     }
 
     private request<T>(operation: string, events?: LedgerEvent[], options?: unknown): Promise<T> {
+        if (this.closed) {
+            return Promise.reject(new Error('UsageLedger is closed'));
+        }
         if (operation !== 'backfill-index-step') {
             if (this.backfillPending && !this.backfillQueued && this.backfillDeferredSinceMs === null) {
                 this.backfillDeferredSinceMs = Date.now();
@@ -255,6 +259,9 @@ export class UsageLedger {
     }
 
     private performRequest<T>(operation: string, events?: LedgerEvent[], options?: unknown): Promise<T> {
+        if (this.closedAndDrained) {
+            return Promise.reject(new Error('UsageLedger is closed'));
+        }
         return new Promise((resolve, reject) => {
             let worker: Worker;
             try {
@@ -403,6 +410,9 @@ export class UsageLedger {
             ]);
         } finally {
             if (queueTimer) clearTimeout(queueTimer);
+        }
+        if (markClosed) {
+            this.closedAndDrained = true;
         }
         this.destroyWorker();
         if (this.pendingTerminate) {

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowDownCircle,
   BarChart2,
@@ -59,15 +59,22 @@ export function MainWindow() {
     confirmDialog,
   } = useApp();
 
+  const [starWriteFailed, setStarWriteFailed] = useState(false);
   const hasAvailableUpdate = updateCheck.status === 'available' && Boolean(updateCheck.latestVersion);
   const latestTag = updateCheck.latestVersion
     ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
     : '';
-  const showModalStar = hasAvailableUpdate && shouldShowUpdateModalStar(updateCheck.latestVersion, starPromptDismissed);
+  const showModalStar =
+    hasAvailableUpdate &&
+    !starWriteFailed &&
+    shouldShowUpdateModalStar(updateCheck.latestVersion, starPromptDismissed);
 
   useEffect(() => {
     if (updateModalOpen && showModalStar && updateCheck.latestVersion) {
-      recordUpdateModalStarShown(updateCheck.latestVersion);
+      const persisted = recordUpdateModalStarShown(updateCheck.latestVersion);
+      if (!persisted) {
+        setStarWriteFailed(true);
+      }
     }
   }, [updateModalOpen, showModalStar, updateCheck.latestVersion]);
 

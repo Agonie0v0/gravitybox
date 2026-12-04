@@ -63,6 +63,22 @@ import Cocoa
         rejects("failed swap must fail") { try UpdateInstaller.run(receiptURL:moveFail.2,exchange:{_,_ in throw synthetic},validate:validate,openApp:{_,r,_ in if r == nil { relaunchCountOnSwapFail += 1 }},awaitReady:{_,_ in true},stopApp:{_ in}) }
         check(try UpdatePackageIntegrity.appHash(moveFail.0) == moveFail.3,"swap error kept old app")
         check(relaunchCountOnSwapFail == 1,"8-02: failed pre-exchange/swap with intact old app must relaunch old app")
+        check(!fm.fileExists(atPath: moveFail.1.path), "Mac-P1-1: pre-exchange failure with intact old app must remove unexchanged .GravityBox-backup copy before relaunch")
+
+        let tamperedBeforeSwap = try fixture("target-modified-before-swap")
+        try Data("externally modified target".utf8).write(to: UpdateInstaller.executable(tamperedBeforeSwap.0))
+        var relaunchCountOnTampered = 0
+        rejects("externally modified target must abort before swap") {
+            try UpdateInstaller.run(
+                receiptURL: tamperedBeforeSwap.2,
+                validate: validate,
+                openApp: { _, r, _ in if r == nil { relaunchCountOnTampered += 1 } },
+                awaitReady: { _, _ in true },
+                stopApp: { _ in }
+            )
+        }
+        check(relaunchCountOnTampered == 0, "Mac-P1-1: externally modified target must not relaunch")
+        check(fm.fileExists(atPath: tamperedBeforeSwap.1.path), "Mac-P1-1: pre-swap abort on externally modified target must preserve backup recovery copy")
 
         for mode in ["launch-fails","backend-not-ready"] {
             let f = try fixture(mode)

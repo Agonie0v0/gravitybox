@@ -329,10 +329,20 @@ export function UsageLogModal({
     releaseSnapshot,
   ]);
 
-  const activeRequestPeriod: UsagePeriodKey = usingCustomRange && customRange ? 'custom' : period;
+  const activeCustomRange = usingCustomRange && customRange ? customRange : null;
+  const activeRequestPeriod: UsagePeriodKey = activeCustomRange ? 'custom' : period;
+  const buildActiveRangeParams = () => ({
+    period: activeRequestPeriod,
+    startDate: activeCustomRange?.startDate,
+    endDate: activeCustomRange?.endDate,
+    startSec: activeCustomRange?.startSec,
+    endExclusiveSec: activeCustomRange?.endExclusiveSec,
+  });
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
-  const hasActiveFilters = Boolean(query.trim()) || environmentId !== 'all' || accountId !== 'all';
+  const hasSearchQuery = Boolean(query.trim());
+  const hasScopeFilter = environmentId !== 'all' || accountId !== 'all';
+  const hasActiveFilters = hasSearchQuery || hasScopeFilter;
 
   const handleQueryChange = (val: string) => {
     setQuery(val);
@@ -340,11 +350,7 @@ export function UsageLogModal({
     debounceRef.current = window.setTimeout(() => {
       setOffset(0);
       void fetchRows({
-        period: activeRequestPeriod,
-        startDate: customRange?.startDate,
-        endDate: customRange?.endDate,
-        startSec: customRange?.startSec,
-        endExclusiveSec: customRange?.endExclusiveSec,
+        ...buildActiveRangeParams(),
         environmentId,
         accountId,
         query: val,
@@ -354,14 +360,31 @@ export function UsageLogModal({
   };
 
   const handlePeriodChange = (next: FixedUsagePeriodKey) => {
+    releaseSnapshot();
     if (usingCustomRange) {
-      releaseSnapshot();
       setUsingCustomRange(false);
-      setCustomRange(null);
     }
     setPeriod(next);
     setOffset(0);
     void fetchRows({ period: next, environmentId, accountId, query, offset: 0 });
+  };
+
+  const handleReturnToCustomRange = () => {
+    if (!customRange || usingCustomRange) return;
+    releaseSnapshot();
+    setUsingCustomRange(true);
+    setOffset(0);
+    void fetchRows({
+      period: 'custom',
+      startDate: customRange.startDate,
+      endDate: customRange.endDate,
+      startSec: customRange.startSec,
+      endExclusiveSec: customRange.endExclusiveSec,
+      environmentId,
+      accountId,
+      query,
+      offset: 0,
+    });
   };
 
   const handleEnvironmentChange = (nextEnv: string) => {
@@ -369,9 +392,7 @@ export function UsageLogModal({
     setEnvironmentId(nextEnv);
     setOffset(0);
     void fetchRows({
-      period: activeRequestPeriod,
-      startDate: customRange?.startDate,
-      endDate: customRange?.endDate,
+      ...buildActiveRangeParams(),
       environmentId: nextEnv,
       accountId,
       query,
@@ -386,12 +407,27 @@ export function UsageLogModal({
     setAccountId(safeAcc);
     setOffset(0);
     void fetchRows({
-      period: activeRequestPeriod,
-      startDate: customRange?.startDate,
-      endDate: customRange?.endDate,
+      ...buildActiveRangeParams(),
       environmentId,
       accountId: safeAcc,
       query,
+      offset: 0,
+      force: false,
+    });
+  };
+
+  const handleClearSearchOnly = () => {
+    if (debounceRef.current) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setQuery('');
+    setOffset(0);
+    void fetchRows({
+      ...buildActiveRangeParams(),
+      environmentId,
+      accountId,
+      query: '',
       offset: 0,
       force: false,
     });
@@ -410,9 +446,7 @@ export function UsageLogModal({
     setAccountId('all');
     setOffset(0);
     void fetchRows({
-      period: activeRequestPeriod,
-      startDate: customRange?.startDate,
-      endDate: customRange?.endDate,
+      ...buildActiveRangeParams(),
       environmentId: 'all',
       accountId: 'all',
       query: '',
@@ -441,9 +475,7 @@ export function UsageLogModal({
     const nextOffset = (n - 1) * PAGE_SIZE;
     setOffset(nextOffset);
     void fetchRows({
-      period: activeRequestPeriod,
-      startDate: customRange?.startDate,
-      endDate: customRange?.endDate,
+      ...buildActiveRangeParams(),
       environmentId,
       accountId,
       query,
@@ -455,9 +487,9 @@ export function UsageLogModal({
     setExportMenuOpen(false);
     if (exporting) return;
     const chosenPeriod = activeRequestPeriod;
-    const periodSlug =
-      chosenPeriod === 'custom' && customRange?.startDate && customRange?.endDate
-        ? `custom-${customRange.startDate}-to-${customRange.endDate}`
+      const periodSlug =
+      chosenPeriod === 'custom' && activeCustomRange?.startDate && activeCustomRange?.endDate
+        ? `custom-${activeCustomRange.startDate}-to-${activeCustomRange.endDate}`
         : chosenPeriod;
     if (exportAbortRef.current) return;
     const ac = new AbortController();
@@ -473,7 +505,7 @@ export function UsageLogModal({
         format,
         targetPath,
         period: chosenPeriod,
-        customRange,
+        customRange: activeCustomRange,
         environmentId,
         accountId,
         query,
@@ -539,9 +571,7 @@ export function UsageLogModal({
                 releaseSnapshot();
                 setOffset(0);
                 void fetchRows({
-                  period: activeRequestPeriod,
-                  startDate: customRange?.startDate,
-                  endDate: customRange?.endDate,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,
@@ -674,6 +704,17 @@ export function UsageLogModal({
                 {t(`usage.period.${p}`)}
               </button>
             ))}
+            {customRange && (
+              <button
+                type="button"
+                data-testid="win-usage-log-custom-period"
+                className={`gb-segmented-btn ${usingCustomRange ? 'active' : ''}`}
+                disabled={exporting}
+                onClick={handleReturnToCustomRange}
+              >
+                {t('usage.period.custom')}
+              </button>
+            )}
           </div>
         </div>
 
@@ -700,14 +741,28 @@ export function UsageLogModal({
             <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
               <div>{hasActiveFilters ? t('usage_log.status.no_match') : t('usage_log.empty.none')}</div>
               {hasActiveFilters && (
-                <button
-                  type="button"
-                  className="gb-btn gb-btn-sm"
-                  style={{ marginTop: 10 }}
-                  onClick={handleClearAllFilters}
-                >
-                  {t('usage_log.clear_filters')}
-                </button>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
+                  {hasSearchQuery && (
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      data-testid="win-usage-log-clear-search"
+                      onClick={handleClearSearchOnly}
+                    >
+                      {t('usage_log.clear_search')}
+                    </button>
+                  )}
+                  {hasScopeFilter && (
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      data-testid="win-usage-log-clear-all"
+                      onClick={handleClearAllFilters}
+                    >
+                      {t('usage_log.clear_all_filters')}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ) : (
@@ -910,9 +965,7 @@ export function UsageLogModal({
                 const next = Math.max(0, offset - PAGE_SIZE);
                 setOffset(next);
                 void fetchRows({
-                  period: activeRequestPeriod,
-                  startDate: customRange?.startDate,
-                  endDate: customRange?.endDate,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,
@@ -930,9 +983,7 @@ export function UsageLogModal({
                 const next = offset + PAGE_SIZE;
                 setOffset(next);
                 void fetchRows({
-                  period: activeRequestPeriod,
-                  startDate: customRange?.startDate,
-                  endDate: customRange?.endDate,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,

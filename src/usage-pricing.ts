@@ -189,12 +189,14 @@ export async function loadPricingSyncState(
       'remote-pricing-cache.json'
     );
     if (data?.syncedAt) {
+      const sourceUrl = typeof data.sourceUrl === 'string' ? data.sourceUrl.trim() : '';
+      const trustedCacheSource = !sourceUrl || isOfficialPricingFeedUrl(sourceUrl) || isLoopbackPricingUrl(sourceUrl);
       state.lastRemoteSyncAt = Date.parse(data.syncedAt) || 0;
       state.lastSyncSuccess = true;
-      state.lastSyncedSourceUrl = data.sourceUrl ?? '';
-      state.lastSyncedVersion = data.feedVersion ?? '';
-      state.lastSyncedUpdatedAt = data.feedUpdatedAt ?? data.updatedAt ?? '';
-      state.lastSyncedSha256 = typeof data.sha256 === 'string' ? data.sha256 : '';
+      state.lastSyncedSourceUrl = trustedCacheSource ? sourceUrl : '';
+      state.lastSyncedVersion = trustedCacheSource ? (data.feedVersion ?? '') : '';
+      state.lastSyncedUpdatedAt = trustedCacheSource ? (data.feedUpdatedAt ?? data.updatedAt ?? '') : '';
+      state.lastSyncedSha256 = trustedCacheSource && typeof data.sha256 === 'string' ? data.sha256 : '';
     }
   }
   const checkData = await readOptionalJson<{
@@ -211,6 +213,8 @@ export async function loadPricingSyncState(
     'pricing-sync-state.json'
   );
   if (checkData && typeof checkData === 'object') {
+    const checkSourceUrl = typeof checkData.lastSyncedSourceUrl === 'string' ? checkData.lastSyncedSourceUrl.trim() : '';
+    const trustedCheckSource = !checkSourceUrl || isOfficialPricingFeedUrl(checkSourceUrl) || isLoopbackPricingUrl(checkSourceUrl);
     if (typeof checkData.lastCheckAt === 'number' && Number.isFinite(checkData.lastCheckAt)) {
       state.lastCheckAt = checkData.lastCheckAt;
     }
@@ -220,20 +224,22 @@ export async function loadPricingSyncState(
     if (typeof checkData.lastSyncError === 'string' || checkData.lastSyncError === null) {
       state.lastSyncError = checkData.lastSyncError;
     }
-    if (!state.lastSyncedVersion && typeof checkData.lastSyncedVersion === 'string') {
-      state.lastSyncedVersion = checkData.lastSyncedVersion;
-    }
-    if (!state.lastSyncedUpdatedAt && typeof checkData.lastSyncedUpdatedAt === 'string') {
-      state.lastSyncedUpdatedAt = checkData.lastSyncedUpdatedAt;
-    }
-    if (!state.lastSyncedSourceUrl && typeof checkData.lastSyncedSourceUrl === 'string') {
-      state.lastSyncedSourceUrl = checkData.lastSyncedSourceUrl;
-    }
-    if (typeof checkData.lastSyncedEtag === 'string') {
-      state.lastSyncedEtag = checkData.lastSyncedEtag;
-    }
-    if (!state.lastSyncedSha256 && typeof checkData.lastSyncedSha256 === 'string') {
-      state.lastSyncedSha256 = checkData.lastSyncedSha256;
+    if (trustedCheckSource) {
+      if (!state.lastSyncedVersion && typeof checkData.lastSyncedVersion === 'string') {
+        state.lastSyncedVersion = checkData.lastSyncedVersion;
+      }
+      if (!state.lastSyncedUpdatedAt && typeof checkData.lastSyncedUpdatedAt === 'string') {
+        state.lastSyncedUpdatedAt = checkData.lastSyncedUpdatedAt;
+      }
+      if (!state.lastSyncedSourceUrl && checkSourceUrl) {
+        state.lastSyncedSourceUrl = checkSourceUrl;
+      }
+      if (typeof checkData.lastSyncedEtag === 'string') {
+        state.lastSyncedEtag = checkData.lastSyncedEtag;
+      }
+      if (!state.lastSyncedSha256 && typeof checkData.lastSyncedSha256 === 'string') {
+        state.lastSyncedSha256 = checkData.lastSyncedSha256;
+      }
     }
   }
   if (!state.nextAutoSyncAt) {
@@ -262,10 +268,24 @@ const MAX_PRICING_FEED_BYTES = 2 * 1024 * 1024;
 const MAX_PRICING_FEED_REDIRECTS = 3;
 
 function isLoopbackHost(hostname: string): boolean {
-  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+  const lower = hostname.toLowerCase();
+  return lower === '127.0.0.1' || lower === 'localhost' || lower === '[::1]';
 }
 
-export function assertAllowedPricingFeedUrl(rawUrl: unknown): string {
+function isLoopbackPricingUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) return false;
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function assertAllowedPricingFeedUrl(
+  rawUrl: unknown,
+  options?: { allowLoopback?: boolean }
+): string {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) throw new Error(bt('pricing.err.url_invalid'));
   let parsed: URL;
   try {
@@ -274,8 +294,9 @@ export function assertAllowedPricingFeedUrl(rawUrl: unknown): string {
     throw new Error(bt('pricing.err.url_format_invalid'));
   }
   if (parsed.username || parsed.password) throw new Error(bt('pricing.err.url_credentials_forbidden'));
-  if (parsed.protocol === 'https:') return parsed.href;
-  if (parsed.protocol === 'http:' && isLoopbackHost(parsed.hostname)) {
+  if (isOfficialPricingFeedUrl(parsed.href)) return parsed.href;
+  const allowLoopback = options?.allowLoopback !== false;
+  if (allowLoopback && (parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLoopbackHost(parsed.hostname)) {
     return parsed.href;
   }
   throw new Error(bt('pricing.err.https_trusted_only'));
@@ -294,13 +315,13 @@ function isOfficialPricingFeedUrl(rawUrl: string): boolean {
     const host = parsed.hostname.toLowerCase();
     const pathname = parsed.pathname;
     if (host === 'raw.githubusercontent.com') {
-      return pathname.startsWith('/Enzoo404/gravitybox/');
+      return pathname.startsWith('/Enzoo404/gravitybox/main/');
     }
     if (host === 'cdn.jsdelivr.net') {
-      return pathname.startsWith('/gh/Enzoo404/gravitybox@');
+      return pathname.startsWith('/gh/Enzoo404/gravitybox@main/');
     }
     if (host === 'api.github.com') {
-      return pathname.startsWith('/repos/Enzoo404/gravitybox/');
+      return pathname.startsWith('/repos/Enzoo404/gravitybox/contents/');
     }
     return false;
   } catch {
@@ -311,11 +332,12 @@ function isOfficialPricingFeedUrl(rawUrl: string): boolean {
 async function fetchBoundedPricingFeed(
   initialUrl: string,
   signal: AbortSignal,
-  options?: { etag?: string | null; force?: boolean; restrictToOfficialRedirect?: boolean }
+  options?: { etag?: string | null; force?: boolean; restrictToOfficialRedirect?: boolean; allowLoopback?: boolean }
 ): Promise<FetchedFeedResult> {
-  let currentUrl = assertAllowedPricingFeedUrl(initialUrl);
+  const allowLoopback = options?.allowLoopback !== false;
+  let currentUrl = assertAllowedPricingFeedUrl(initialUrl, { allowLoopback });
   const initialIsHttps = new URL(currentUrl).protocol === 'https:';
-  const restrictOfficial = options?.restrictToOfficialRedirect ?? isOfficialPricingFeedUrl(currentUrl);
+  const restrictOfficial = options?.restrictToOfficialRedirect ?? (!allowLoopback || isOfficialPricingFeedUrl(currentUrl));
   let res: Response | null = null;
   for (let hop = 0; hop <= MAX_PRICING_FEED_REDIRECTS; hop += 1) {
     const parsedCurrent = new URL(currentUrl);
@@ -343,7 +365,7 @@ async function fetchBoundedPricingFeed(
     if (res.status >= 300 && res.status < 400 && res.status !== 304) {
       const loc = res.headers?.get?.('location');
       if (!loc) throw new Error(`HTTP ${res.status}`);
-      const nextUrl = assertAllowedPricingFeedUrl(new URL(loc, currentUrl).href);
+      const nextUrl = assertAllowedPricingFeedUrl(new URL(loc, currentUrl).href, { allowLoopback });
       const parsedNext = new URL(nextUrl);
       if (initialIsHttps && parsedNext.protocol !== 'https:') {
         throw new Error(bt('pricing.err.https_trusted_only'));
@@ -361,7 +383,7 @@ async function fetchBoundedPricingFeed(
     throw new Error(bt('pricing.err.too_many_redirects'));
   }
   if (res.url) {
-    const verifiedFinal = assertAllowedPricingFeedUrl(res.url);
+    const verifiedFinal = assertAllowedPricingFeedUrl(res.url, { allowLoopback });
     if (initialIsHttps && new URL(verifiedFinal).protocol !== 'https:') {
       throw new Error(bt('pricing.err.https_trusted_only'));
     }
@@ -479,8 +501,10 @@ export async function executeRemotePricingSync(options: {
   state: PricingSyncMutableState;
   now: number;
   force?: boolean;
+  allowLoopback?: boolean;
 }): Promise<{ synced: boolean; unchanged?: boolean; error?: string; count?: number; sourceUrl?: string; version?: string; updatedAt?: string }> {
   const { candidateUrls, remotePricingCachePath, pricingSyncStatePath, state, now, force } = options;
+  const allowLoopback = options.allowLoopback ?? true;
   const cacheValid = await isRemotePricingCacheValid(remotePricingCachePath);
   let lastError: any = null;
   let deferredCdnUnchanged:
@@ -488,10 +512,14 @@ export async function executeRemotePricingSync(options: {
     | null = null;
   for (let idx = 0; idx < candidateUrls.length; idx++) {
     const targetUrl = candidateUrls[idx]!;
+    const canAdvanceBaseline = isOfficialPricingFeedUrl(targetUrl) || (allowLoopback && isLoopbackPricingUrl(targetUrl));
     const shouldProbeNextOnUnchanged = idx + 1 < candidateUrls.length && isCdnMirrorUrl(targetUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6000);
     try {
+      if (!canAdvanceBaseline) {
+        throw new Error(bt('pricing.err.https_trusted_only'));
+      }
       const canUseEtag = Boolean(
         cacheValid &&
         !force &&
@@ -501,6 +529,7 @@ export async function executeRemotePricingSync(options: {
       const fetched = await fetchBoundedPricingFeed(targetUrl, controller.signal, {
         etag: canUseEtag ? state.lastSyncedEtag : null,
         force,
+        allowLoopback,
       });
       if (fetched.notModified) {
         const finalizeNotModified = async () => {
@@ -620,8 +649,10 @@ export async function executeRemotePricingSync(options: {
         state.lastCheckSuccess = true;
         state.lastSyncError = null;
         state.lastSyncedSourceUrl = targetUrl;
-        state.lastSyncedVersion = feedVersion;
-        state.lastSyncedUpdatedAt = feedUpdatedAt;
+        if (canAdvanceBaseline) {
+          state.lastSyncedVersion = feedVersion;
+          state.lastSyncedUpdatedAt = feedUpdatedAt;
+        }
         state.lastSyncedEtag = fetched.etag ?? '';
         state.lastSyncedSha256 = sha256;
         await persistPricingSyncStatus(pricingSyncStatePath, state);

@@ -174,6 +174,13 @@ export {
   getGoogleClientSecret,
 };
 
+class AutoRefreshCancelledError extends Error {
+  constructor() {
+    super('auto refresh cancelled');
+    this.name = 'AutoRefreshCancelledError';
+  }
+}
+
 export class AccountsManager {
   private target: ApplicationTarget;
   private accountsDir: string;
@@ -182,7 +189,7 @@ export class AccountsManager {
   private tombstonesPath: string;
   private reconciled = false;
   private dirReadyPromise: Promise<void> | null = null;
-  private inFlightRefreshes = new Map<string, Promise<Account>>();
+  private inFlightRefreshes = new Map<string, { promise: Promise<Account>; hasExternalCancellation: boolean; signal?: AbortSignal; shouldContinue?: () => boolean }>();
   private mutex = new ReentrantMutex();
   private liveProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
   private identityProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
@@ -502,7 +509,7 @@ export class AccountsManager {
 
   private async peekAccountEntry(id: string): Promise<{ account: Account; digest: string; revision: string } | null> {
     await this.init();
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
     const filePath = join(this.accountsDir, `${id}.json`);
     try {
       const st = await lstat(filePath);
@@ -540,7 +547,7 @@ export class AccountsManager {
     account: Account,
     options?: { expectedRefreshToken?: string; expectedFileDigest?: string; isRefreshUpdate?: boolean }
   ): Promise<void> {
-    if (!/^[a-zA-Z0-9_-]+$/.test(account.id)) throw new CodedAccountError('invalid_id', bt('accounts.err.invalid_id'));
+    if (typeof account?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(account.id)) throw new CodedAccountError('invalid_id', bt('accounts.err.invalid_id'));
     await this.init();
 
     return this.withWriteLock(async () => {
@@ -1447,7 +1454,7 @@ export class AccountsManager {
   }
 
   async deleteAccount(id: string): Promise<boolean> {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
     await this.init();
     return this.withWriteLock(async () => {
       const index = await this.loadIndex();
@@ -2368,37 +2375,65 @@ export class AccountsManager {
   async refreshQuota(
     id?: string,
     fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; shouldContinue?: () => boolean }
   ): Promise<Account> {
+    const checkContinue = () => {
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        throw new AutoRefreshCancelledError();
+      }
+    };
     options?.signal?.throwIfAborted();
+    checkContinue();
     const index = await this.loadIndex();
+    options?.signal?.throwIfAborted();
+    checkContinue();
     const targetId = id || index.current_account_id;
     if (!targetId) {
       throw new Error(bt('accounts.err.no_target_id'));
     }
 
-    const inFlight = this.inFlightRefreshes.get(targetId);
-    if (inFlight) {
-      const sig = options?.signal;
-      if (!sig) return await inFlight;
-      return await new Promise<Account>((resolve, reject) => {
-        const onAbort = () => reject(sig.reason instanceof Error ? sig.reason : new DOMException('Aborted', 'AbortError'));
-        if (sig.aborted) {
-          onAbort();
-          return;
-        }
-        sig.addEventListener('abort', onAbort, { once: true });
-        inFlight.then(
-          val => {
-            sig.removeEventListener('abort', onAbort);
-            resolve(val);
-          },
-          err => {
-            sig.removeEventListener('abort', onAbort);
-            reject(err);
+    let inFlight = this.inFlightRefreshes.get(targetId);
+    while (inFlight) {
+      const currentInFlight = inFlight;
+      checkContinue();
+      try {
+        const sig = options?.signal;
+        if (!sig) return await currentInFlight.promise;
+        return await new Promise<Account>((resolve, reject) => {
+          const onAbort = () => reject(sig.reason instanceof Error ? sig.reason : new DOMException('Aborted', 'AbortError'));
+          if (sig.aborted) {
+            onAbort();
+            return;
           }
-        );
-      });
+          sig.addEventListener('abort', onAbort, { once: true });
+          currentInFlight.promise.then(
+            val => {
+              sig.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            err => {
+              sig.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        checkContinue();
+        const isCancelledError =
+          error instanceof AutoRefreshCancelledError
+          || (error instanceof Error && error.name === 'AbortError')
+          || Boolean(currentInFlight.signal?.aborted)
+          || Boolean(currentInFlight.shouldContinue && !currentInFlight.shouldContinue());
+        if (currentInFlight.hasExternalCancellation && isCancelledError) {
+          if (this.inFlightRefreshes.get(targetId) === currentInFlight) {
+            this.inFlightRefreshes.delete(targetId);
+          }
+          inFlight = this.inFlightRefreshes.get(targetId);
+          continue;
+        }
+        throw error;
+      }
     }
 
     const refreshTracker: { expectedRefresh?: string } = {};
@@ -2415,15 +2450,29 @@ export class AccountsManager {
     const job = (async () => {
       try {
         options?.signal?.throwIfAborted();
+        checkContinue();
         const initialAccount = await this.getAccount(targetId);
         refreshTracker.expectedRefresh = initialAccount?.token?.refresh_token;
         options?.signal?.throwIfAborted();
-        const account = await this.refreshQuotaFromProvider(targetId, fetchImpl, options?.signal, refreshTracker);
+        checkContinue();
+        const account = await this.refreshQuotaFromProvider(
+          targetId,
+          fetchImpl,
+          options?.signal,
+          refreshTracker,
+          options?.shouldContinue,
+        );
         options?.signal?.throwIfAborted();
         return account;
       } catch (error) {
         // 取消是用户意图，不是网络故障：不得把取消写成 quota_refresh_error，也不得落盘任何中间 token/配额。
-        if (options?.signal?.aborted) throw error;
+        if (options?.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new DOMException('Aborted', 'AbortError');
+        }
+        if (error instanceof AutoRefreshCancelledError) throw error;
+        if (options?.shouldContinue && !options.shouldContinue()) throw error;
         const errCode = accountErrorCode(error);
         if (errCode === 'credentials_updated' || errCode === 'deleted_stop_refresh' || errCode === 'removed_stop_refresh') {
           throw error;
@@ -2486,11 +2535,19 @@ export class AccountsManager {
       }
     })();
 
-    this.inFlightRefreshes.set(targetId, job);
+    const inFlightEntry = {
+      promise: job,
+      hasExternalCancellation: Boolean(options?.shouldContinue || options?.signal),
+      signal: options?.signal,
+      shouldContinue: options?.shouldContinue,
+    };
+    this.inFlightRefreshes.set(targetId, inFlightEntry);
     try {
       return await job;
     } finally {
-      this.inFlightRefreshes.delete(targetId);
+      if (this.inFlightRefreshes.get(targetId) === inFlightEntry) {
+        this.inFlightRefreshes.delete(targetId);
+      }
     }
   }
 
@@ -2498,10 +2555,19 @@ export class AccountsManager {
     id: string | undefined,
     fetchImpl: typeof globalThis.fetch,
     signal?: AbortSignal,
-    refreshTracker?: { expectedRefresh?: string }
+    refreshTracker?: { expectedRefresh?: string },
+    shouldContinue?: () => boolean
   ): Promise<Account> {
+    const checkContinue = () => {
+      if (shouldContinue && !shouldContinue()) {
+        throw new AutoRefreshCancelledError();
+      }
+    };
     signal?.throwIfAborted();
+    checkContinue();
     const index = await this.loadIndex();
+    signal?.throwIfAborted();
+    checkContinue();
     const targetId = id || index.current_account_id;
     if (!targetId) throw new Error(bt('accounts.err.no_target_id'));
     const account = await this.getAccount(targetId);
@@ -2512,8 +2578,10 @@ export class AccountsManager {
 
     // 纯本地官方进程路径：仅读取当前运行中 Antigravity language_server（严格校验邮箱匹配，不回退云端私有接口）。
     signal?.throwIfAborted();
+    checkContinue();
     const lsStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true });
     signal?.throwIfAborted();
+    checkContinue();
     const liveSummaryFailed = lsStatus?.quota?.refresh_state?.endpointsAttempted?.includes('live:RetrieveUserQuotaSummary') === true
       && lsStatus.quota.refresh_state?.endpointsSucceeded?.includes('live:RetrieveUserQuotaSummary') !== true
       && (lsStatus.quota.quota_groups?.length ?? 0) === 0;
@@ -2586,6 +2654,7 @@ export class AccountsManager {
         }
       } catch {}
       signal?.throwIfAborted();
+      checkContinue();
       await this.saveRefreshedAccount(account, expectedRefresh, signal);
       if (refreshTracker) refreshTracker.expectedRefresh = account.token.refresh_token;
       return account;
@@ -2594,7 +2663,11 @@ export class AccountsManager {
     if (!account.token?.refresh_token) {
       throw new CodedAccountError('missing_refresh_token', bt('account_cloud.err.missing_refresh_token'));
     }
+    signal?.throwIfAborted();
+    checkContinue();
     const desktopEmail = await this.detectCurrentAntigravityEmail({ liveEmailHint: lsStatus?.email ?? null }).catch(() => null);
+    signal?.throwIfAborted();
+    checkContinue();
     if (desktopEmail && account.email && desktopEmail.trim().toLowerCase() === account.email.trim().toLowerCase()) {
       throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client_active_live'));
     }
@@ -2606,10 +2679,18 @@ export class AccountsManager {
    */
   async refreshAllQuotas(
     fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-    options?: { signal?: AbortSignal; onAccountUpdated?: (account: Account, done: number, total: number) => void }
+    options?: {
+      signal?: AbortSignal;
+      shouldContinue?: () => boolean;
+      onAccountUpdated?: (account: Account, done: number, total: number) => void;
+    }
   ): Promise<{ accounts: Account[]; failures: { id: string; message: string }[]; skippedStandby: number }> {
+    const canContinue = () => !options?.shouldContinue || options.shouldContinue();
     options?.signal?.throwIfAborted();
+    if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
     const index = await this.loadIndex();
+    options?.signal?.throwIfAborted();
+    if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
     const activeId = index.current_account_id;
     const enabledAccounts = index.accounts.filter(acc => !acc.disabled).sort((a, b) => {
       const aActive = a.id === activeId ? 1 : 0;
@@ -2618,8 +2699,10 @@ export class AccountsManager {
     });
     let liveEmailLower: string | null = null;
     if (enabledAccounts.length > 0) {
+      if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
       const liveStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true }).catch(() => null);
       options?.signal?.throwIfAborted();
+      if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
       liveEmailLower = liveStatus?.email?.trim().toLowerCase() ?? null;
     }
     const resultsByIndex: Array<Account | undefined> = new Array(enabledAccounts.length);
@@ -2631,9 +2714,11 @@ export class AccountsManager {
     await Promise.all(Array.from({ length: concurrency }, async () => {
       while (cursor < enabledAccounts.length) {
         options?.signal?.throwIfAborted();
+        if (!canContinue()) break;
         const slot = cursor++;
         const accMeta = enabledAccounts[slot]!;
         const saved = await this.getAccount(accMeta.id);
+        if (!canContinue()) break;
         if (saved) {
           const matchesLive = Boolean(liveEmailLower && saved.email?.trim().toLowerCase() === liveEmailLower);
           const isActiveByFallback = !liveEmailLower && accMeta.id === activeId;
@@ -2653,13 +2738,18 @@ export class AccountsManager {
             continue;
           }
         }
+        if (!canContinue()) break;
         try {
-          const updated = await this.refreshQuota(accMeta.id, fetchImpl, { signal: options?.signal });
+          const updated = await this.refreshQuota(accMeta.id, fetchImpl, {
+            signal: options?.signal,
+            ...(options?.shouldContinue ? { shouldContinue: options.shouldContinue } : {}),
+          });
           resultsByIndex[slot] = updated;
           completed += 1;
           options?.onAccountUpdated?.(updated, completed, enabledAccounts.length);
         } catch (error) {
           if (options?.signal?.aborted) throw error;
+          if (error instanceof AutoRefreshCancelledError || !canContinue()) break;
           completed += 1;
           failures.push({ id: accMeta.id, message: error instanceof Error ? error.message : bt('accounts.err.refresh_failed') });
         }
@@ -2681,7 +2771,7 @@ export class AccountsManager {
     if (options && options.liveEmailHint !== undefined) {
       if (options.liveEmailHint) return options.liveEmailHint;
     } else {
-      const ls = await this.probeLiveLanguageServer().catch(() => null);
+      const ls = await this.probeLiveLanguageServer(globalThis.fetch, { identityOnly: true }).catch(() => null);
       if (ls?.email) return ls.email;
     }
     const isDefaultStateDir = pathsEqual(this.stateDir, defaultGravityBoxStateDir());

@@ -59,6 +59,8 @@ struct AppConfiguration: Codable {
     var privacyMaskAccounts = false
     var starPromptDismissed = false
     var starPromptShownVersions: [String] = []
+    /// 内存态保守静默标志：若配置中的 Star 字段类型损坏或磁盘写入失败，则本会话隐藏 Star 入口防重复打扰。
+    var starPromptStateUnavailable = false
 
     static let maxStarPromptVersions = 3
 
@@ -107,13 +109,32 @@ struct AppConfiguration: Codable {
         antigravityProxyManualUrl = ((try? container.decodeIfPresent(String.self, forKey: .antigravityProxyManualUrl)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         privacyMaskAccounts = (try? container.decode(Bool.self, forKey: .privacyMaskAccounts)) ?? false
-        starPromptDismissed = (try? container.decode(Bool.self, forKey: .starPromptDismissed)) ?? false
-        let rawStarVersions = (try? container.decode([String].self, forKey: .starPromptShownVersions)) ?? []
+        if container.contains(.starPromptDismissed) {
+            if let decoded = try? container.decode(Bool.self, forKey: .starPromptDismissed) {
+                starPromptDismissed = decoded
+            } else {
+                starPromptDismissed = false
+                starPromptStateUnavailable = true
+            }
+        } else {
+            starPromptDismissed = false
+        }
+        let rawStarVersions: [String]
+        if container.contains(.starPromptShownVersions) {
+            if let decoded = try? container.decode([String].self, forKey: .starPromptShownVersions) {
+                rawStarVersions = decoded
+            } else {
+                rawStarVersions = []
+                starPromptStateUnavailable = true
+            }
+        } else {
+            rawStarVersions = []
+        }
         var normalizedStarVersions: [String] = []
         for item in rawStarVersions {
-            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty && !normalizedStarVersions.contains(trimmed) {
-                normalizedStarVersions.append(trimmed)
+            let normalized = Self.normalizeStarVersionKey(item)
+            if !normalized.isEmpty && !normalizedStarVersions.contains(normalized) {
+                normalizedStarVersions.append(normalized)
             }
             if normalizedStarVersions.count >= Self.maxStarPromptVersions { break }
         }
@@ -129,7 +150,7 @@ struct AppConfiguration: Codable {
     }
 
     func shouldShowUpdateSheetStar(forVersion rawVersion: String) -> Bool {
-        if starPromptDismissed { return false }
+        if starPromptDismissed || starPromptStateUnavailable { return false }
         let key = Self.normalizeStarVersionKey(rawVersion)
         guard !key.isEmpty else { return false }
         if starPromptShownVersions.contains(key) { return true }

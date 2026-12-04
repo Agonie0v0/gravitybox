@@ -564,6 +564,9 @@ pub(crate) struct InspectedProxyProcess {
     pub http_proxy: Option<String>,
     pub all_proxy: Option<String>,
     pub cli_proxy_server: Option<String>,
+    /// Helper saw a `--proxy-server` flag but rejected its value as ambiguous/unsafe.
+    /// Distinct from `cli_proxy_server == None` (no CLI rule): must fail closed to `unknown`.
+    pub cli_proxy_server_rejected: bool,
 }
 
 pub(crate) fn sanitize_no_proxy_list(raw_override: &str) -> String {
@@ -899,26 +902,36 @@ fn proxy_plan_to_env_pairs(plan: &LaunchProxyPlan) -> Vec<(&'static str, String)
     ]
 }
 
+/// Split `scheme://rest` only when the text before the FIRST `://` is a valid RFC 3986 scheme;
+/// a `://` nested in the query/path of a scheme-less authority must not expose its userinfo.
+fn split_proxy_url_scheme(s: &str) -> (&str, &str) {
+    if let Some(idx) = s.find("://") {
+        let scheme = &s[..idx];
+        let mut chars = scheme.chars();
+        let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if valid {
+            return (&s[..idx + 3], &s[idx + 3..]);
+        }
+    }
+    ("", s)
+}
+
 pub(crate) fn redact_proxy_url_for_compare(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    let (scheme_prefix, rest) = if let Some(idx) = trimmed.find("://") {
-        (&trimmed[..idx + 3], &trimmed[idx + 3..])
-    } else {
-        ("", trimmed)
-    };
+    let (scheme_prefix, rest) = split_proxy_url_scheme(trimmed);
     let auth_end = rest
         .find(|c| matches!(c, '/' | '?' | '#'))
         .unwrap_or(rest.len());
     let authority = &rest[..auth_end];
-    let suffix = &rest[auth_end..];
     let host_port = match authority.rfind('@') {
         Some(at_idx) => &authority[at_idx + 1..],
         None => authority,
     };
-    format!("{scheme_prefix}{host_port}{suffix}")
+    format!("{scheme_prefix}{host_port}")
 }
 
 fn normalize_proxy_for_compare(raw: &str) -> String {
@@ -970,6 +983,12 @@ fn evaluate_process_proxy(
     expected_http: &str,
     expected_https: &str,
 ) -> ProcessProxyCheck {
+    // P1-8: a `--proxy-server` flag exists but the helper rejected its value as ambiguous
+    // (e.g. path/query `;https=` collision). The effective Chromium rule is unknowable, so
+    // never let a matching env var upgrade this to `Matched`; fail closed to `unknown`.
+    if proc_info.cli_proxy_server_rejected {
+        return ProcessProxyCheck::Unreadable;
+    }
     if !proc_info.env_readable {
         // Even if PEB env cannot be read, if an explicit --proxy-server CLI rule contradicts
         // the expected endpoints we can surface mismatch; otherwise fail safe to Unreadable.
@@ -1272,6 +1291,10 @@ pub fn inspect_running_antigravity_proxy(
                                 http_proxy: read_opt("httpProxy"),
                                 all_proxy: read_opt("allProxy"),
                                 cli_proxy_server: read_opt("cliProxyServer"),
+                                cli_proxy_server_rejected: item
+                                    .get("cliProxyServerRejected")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
                             })
                         })
                         .collect()
@@ -1334,6 +1357,7 @@ fn build_graceful_close_args(
     timeout_ms: u64,
     grace_ms: u64,
     confirm_background_exit: bool,
+    include_detached_daemons: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "app-graceful-close".to_string(),
@@ -1346,6 +1370,9 @@ fn build_graceful_close_args(
     ];
     if confirm_background_exit {
         args.push("--confirm-background-exit".to_string());
+        if include_detached_daemons {
+            args.push("--include-detached-daemons".to_string());
+        }
     }
     args
 }
@@ -1390,13 +1417,19 @@ pub fn quit_antigravity_detailed(
     resource_dir: Option<&Path>,
     timeout_ms: u64,
     confirm_background_exit: bool,
+    include_detached_daemons: bool,
 ) -> Result<GracefulCloseOutcome, String> {
     let install_dir = resolve_antigravity_dir();
     let prefix = install_dir.to_string_lossy().to_string();
     let helper = resolve_win_helper_exe(resource_dir)
         .ok_or_else(|| "未找到 gravitybox-win-helper.exe，无法安全关闭 Antigravity".to_string())?;
-    let owned_args =
-        build_graceful_close_args(&prefix, timeout_ms, SAFE_CLOSE_GRACE_MS, confirm_background_exit);
+    let owned_args = build_graceful_close_args(
+        &prefix,
+        timeout_ms,
+        SAFE_CLOSE_GRACE_MS,
+        confirm_background_exit,
+        include_detached_daemons,
+    );
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
     let val = run_win_helper_with_timeout(
         &helper,
@@ -1454,8 +1487,12 @@ pub fn safe_relaunch_antigravity(
 
     let needs_close = check_probe_state_before_relaunch(probe_antigravity_running(resource_dir))?;
     if needs_close {
-        let outcome =
-            quit_antigravity_detailed(resource_dir, SAFE_CLOSE_TIMEOUT_MS, confirm_background_exit)?;
+        let outcome = quit_antigravity_detailed(
+            resource_dir,
+            SAFE_CLOSE_TIMEOUT_MS,
+            confirm_background_exit,
+            false,
+        )?;
         if !outcome.closed {
             if outcome.reason == "background_resident" && !confirm_background_exit {
                 return Ok(SafeRelaunchResult {
@@ -1523,6 +1560,7 @@ mod tests {
             SAFE_CLOSE_TIMEOUT_MS,
             SAFE_CLOSE_GRACE_MS,
             false,
+            false,
         );
         assert_eq!(
             default_args,
@@ -1538,14 +1576,35 @@ mod tests {
         );
         assert!(!default_args.iter().any(|a| a.contains("confirm-background-exit") || a.contains("terminate-background")));
 
+        let ignored_detached_without_confirm = build_graceful_close_args(
+            r"C:\Program Files\Antigravity",
+            SAFE_CLOSE_TIMEOUT_MS,
+            SAFE_CLOSE_GRACE_MS,
+            false,
+            true,
+        );
+        assert!(!ignored_detached_without_confirm.contains(&"--include-detached-daemons".to_string()));
+
         let confirmed_args = build_graceful_close_args(
             r"C:\Program Files\Antigravity",
             SAFE_CLOSE_TIMEOUT_MS,
             SAFE_CLOSE_GRACE_MS,
             true,
+            false,
         );
         assert!(confirmed_args.contains(&"--confirm-background-exit".to_string()));
+        assert!(!confirmed_args.contains(&"--include-detached-daemons".to_string()));
         assert!(!confirmed_args.contains(&"--terminate-background".to_string()));
+
+        let detached_args = build_graceful_close_args(
+            r"C:\Program Files\Antigravity",
+            SAFE_CLOSE_TIMEOUT_MS,
+            SAFE_CLOSE_GRACE_MS,
+            true,
+            true,
+        );
+        assert!(detached_args.contains(&"--confirm-background-exit".to_string()));
+        assert!(detached_args.contains(&"--include-detached-daemons".to_string()));
 
         let visible_msg = format_close_failure_message("visible_window_open", SAFE_CLOSE_TIMEOUT_MS);
         assert!(visible_msg.contains("可见窗口") && visible_msg.contains("保存"));
@@ -1729,6 +1788,7 @@ mod tests {
                     http_proxy: Some("http://127.0.0.1:7890".to_string()),
                     all_proxy: None,
                     cli_proxy_server: Some("http://127.0.0.1:7890".to_string()),
+                    cli_proxy_server_rejected: false,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1737,6 +1797,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
             ],
         );
@@ -1754,6 +1815,7 @@ mod tests {
                 http_proxy: None,
                 all_proxy: None,
                 cli_proxy_server: None,
+                cli_proxy_server_rejected: false,
             }],
         );
         assert_eq!(missing.running_state, "missing");
@@ -1770,6 +1832,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1778,6 +1841,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
             ],
         );
@@ -1796,6 +1860,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1804,6 +1869,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
             ],
         );
@@ -1821,6 +1887,7 @@ mod tests {
                 http_proxy: None,
                 all_proxy: None,
                 cli_proxy_server: None,
+                cli_proxy_server_rejected: false,
             }],
         );
         assert_eq!(unknown.running_state, "unknown");
@@ -1836,6 +1903,7 @@ mod tests {
                 http_proxy: Some("http://127.0.0.1:7890".to_string()),
                 all_proxy: None,
                 cli_proxy_server: None,
+                cli_proxy_server_rejected: false,
             }],
         );
         assert_eq!(split_mismatch.running_state, "mismatch");
@@ -1852,6 +1920,7 @@ mod tests {
                     http_proxy: Some("http://127.0.0.1:7890".to_string()),
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1860,6 +1929,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
             ],
         );
@@ -1877,6 +1947,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
                 InspectedProxyProcess {
                     kind: "language_server".to_string(),
@@ -1885,6 +1956,7 @@ mod tests {
                     http_proxy: None,
                     all_proxy: None,
                     cli_proxy_server: None,
+                    cli_proxy_server_rejected: false,
                 },
             ],
         );
@@ -1902,9 +1974,52 @@ mod tests {
                 http_proxy: Some("http://127.0.0.1:7890".to_string()),
                 all_proxy: None,
                 cli_proxy_server: Some("http://127.0.0.1:8888".to_string()),
+                cli_proxy_server_rejected: false,
             }],
         );
         assert_eq!(cli_mismatch.running_state, "mismatch");
         assert_eq!(cli_mismatch.actual_url.as_deref(), Some("http://127.0.0.1:8888"));
+
+        // 11. P1-8: helper rejected an ambiguous CLI rule -> unknown even when env matches,
+        //     while a genuinely absent CLI rule with matching env still resolves to matched.
+        let rejected_proc = |env_readable: bool, rejected: bool| InspectedProxyProcess {
+            kind: "main".to_string(),
+            env_readable,
+            https_proxy: Some("http://127.0.0.1:7890".to_string()),
+            http_proxy: Some("http://127.0.0.1:7890".to_string()),
+            all_proxy: None,
+            cli_proxy_server: None,
+            cli_proxy_server_rejected: rejected,
+        };
+        for env_readable in [true, false] {
+            let r = classify_running_proxy_processes(
+                "http://127.0.0.1:7890",
+                "http://127.0.0.1:7890",
+                &[rejected_proc(env_readable, true)],
+            );
+            assert_eq!(r.running_state, "unknown", "env_readable={env_readable}");
+            assert_eq!(r.actual_url, None);
+        }
+        let absent = classify_running_proxy_processes(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            &[rejected_proc(true, false)],
+        );
+        assert_eq!(absent.running_state, "matched");
+    }
+
+    #[test]
+    fn redact_proxy_url_for_compare_ignores_nested_scheme_in_bare_authority_query() {
+        for raw in [
+            "synthuser:SYNTH_SECRET@127.0.0.1:7890/?next=http://example.invalid/",
+            "synthuser:SYNTH_SECRET@127.0.0.1:7890?next=https://example.invalid",
+        ] {
+            let out = redact_proxy_url_for_compare(raw);
+            assert_eq!(out, "127.0.0.1:7890", "{raw}");
+        }
+        assert_eq!(
+            redact_proxy_url_for_compare("http://u:SYNTH_SECRET@127.0.0.1:7890/?n=http://x"),
+            "http://127.0.0.1:7890"
+        );
     }
 }

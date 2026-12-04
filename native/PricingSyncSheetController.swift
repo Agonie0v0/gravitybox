@@ -156,7 +156,7 @@ private final class RetiredToggleButton: NSButton {
 }
 
 final class PricingSyncSheetController: NSObject, NSWindowDelegate {
-    private unowned let app: Assistant
+    private weak var app: Assistant?
     let sheet = SheetWindow(contentRect: NSRect(x: 0, y: 0, width: 648, height: 512), styleMask: [.titled], backing: .buffered, defer: false)
     private let statusIconBox = NSBox()
     private let statusIconView = NSImageView()
@@ -180,6 +180,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     private var retiredWidthConstraint: NSLayoutConstraint?
     private var lastPayload: [String: Any]?
     private var languageObserver: NSObjectProtocol?
+    private var isClosed = false
 
     private static let checkTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -304,7 +305,11 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         surface.addSubview(content)
         pin(content, to: surface)
         Design.applyControls(surface)
+        registerObservers()
+    }
 
+    private func registerObservers() {
+        guard languageObserver == nil else { return }
         languageObserver = NotificationCenter.default.addObserver(
             forName: L10n.didChangeNotification,
             object: nil,
@@ -320,13 +325,19 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
         }
     }
 
-    deinit {
+    private func unregisterObservers() {
         if let languageObserver {
             NotificationCenter.default.removeObserver(languageObserver)
+            self.languageObserver = nil
         }
     }
 
+    deinit {
+        unregisterObservers()
+    }
+
     private func syncLocalizedChrome() {
+        guard !isClosed, app != nil else { return }
         let localizedTitle = L10n.t("pricing_sheet.title")
         sheet.title = localizedTitle
         titleLabel.stringValue = localizedTitle
@@ -1259,9 +1270,9 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     func reloadFromBackend() {
-        guard !checking else { return }
+        guard !isClosed, !checking, let app else { return }
         app.bridge.send(["command": "api_pricing_get"]) { [weak self] result in
-            guard let self, self.sheet.isVisible else { return }
+            guard let self, !self.isClosed, self.sheet.isVisible else { return }
             if case .success(var payload) = result {
                 let status = payload["status"] as? [String: Any]
                 let statusSynced = status?["lastSyncSuccess"] as? Bool
@@ -1274,7 +1285,7 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func recheck() {
-        guard !checking else { return }
+        guard !isClosed, !checking, let app else { return }
         checking = true
         recheckBtn.setBusy(true, available: true)
         let appRef = app
@@ -1286,22 +1297,31 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
             }
             guard let self else { return }
             self.checking = false
-            self.recheckBtn.setBusy(false, available: self.app.reachable)
+            self.recheckBtn.setBusy(false, available: self.app?.reachable ?? false)
+            guard !self.isClosed else { return }
             if case .success(let payload) = result {
                 self.apply(payload: payload)
             } else if case .failure(let err) = result {
-                self.app.showMessage(L10n.t("pricing_sheet.check_failed", ["error": err.localizedDescription]), error: true)
+                self.app?.showMessage(L10n.t("pricing_sheet.check_failed", ["error": err.localizedDescription]), error: true)
             }
         }
     }
 
     func show(in parent: NSWindow, payload: [String: Any], onDismiss: (() -> Void)? = nil) {
+        guard let app else { return }
+        isClosed = false
+        registerObservers()
         self.onDismiss = onDismiss
         retiredExpanded = false
         apply(payload: payload)
         if sheet.sheetParent == nil {
             app.presentRetainedSheet(controller: self, sheet: sheet, in: parent) { [weak self] _ in
-                self?.onDismiss?()
+                guard let self else { return }
+                self.isClosed = true
+                self.unregisterObservers()
+                let cb = self.onDismiss
+                self.onDismiss = nil
+                cb?()
             }
         }
         sheet.makeFirstResponder(nil)
@@ -1313,6 +1333,8 @@ final class PricingSyncSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func closeSheet() {
+        isClosed = true
+        unregisterObservers()
         sheet.sheetParent?.endSheet(sheet)
     }
 }

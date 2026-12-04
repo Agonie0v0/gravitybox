@@ -1510,7 +1510,7 @@ export const HUD_STYLES_CSS = `
 }
 
 :host([data-theme="light"]) .hud-theme-probe {
-  background-color: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, #FFFFFF))) 90%, var(--onyx-raised, var(--card, #FFFFFF)));
+  background-color: color-mix(in srgb, var(--background, var(--onyx-raised, var(--card, transparent))) 90%, var(--onyx-raised, var(--card, var(--background, transparent))));
 }
 `;
 

@@ -172,6 +172,7 @@ Section "$(SEC_CoreTitle)" SecCore
   CreateDirectory "$INSTDIR\.gb-upgrade-stage"
   SetOutPath "$INSTDIR\.gb-upgrade-stage"
   File /r "${STAGE_DIR}\*"
+  SetOutPath "$INSTDIR"
   ${If} ${Errors}
     RMDir /r "$INSTDIR\.gb-upgrade-stage"
     Abort
@@ -192,7 +193,8 @@ Section "$(SEC_CoreTitle)" SecCore
 
   ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
   ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
-    ; Existing installation is intact; any leftover .gb-upgrade-backup is redundant and safe to replace.
+  ${AndIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-backup\recovery-required.txt"
+    ; Existing installation is intact and no failed rollback marker is pending; any leftover backup is safe to replace.
     ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
       RMDir /r "$INSTDIR\.gb-upgrade-backup"
       ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
@@ -208,6 +210,7 @@ Section "$(SEC_CoreTitle)" SecCore
     ${If} ${Errors}
       RMDir /r "$INSTDIR\.gb-upgrade-stage"
       RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
       Abort
     ${EndIf}
     StrCpy $R1 "1"
@@ -248,6 +251,8 @@ Section "$(SEC_CoreTitle)" SecCore
     ${OrIf} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\*.*"
       ; 10-01: Current target is incomplete while a previous .gb-upgrade-backup exists.
       ; Preserve the old backup untouched until the new payload is fully committed.
+      ; P0-1: If an earlier upgrade aborted between moving `resources` and `${APP_EXE}`,
+      ; rescue any missing component from `$INSTDIR` into `.gb-upgrade-backup` instead of deleting it.
       StrCpy $R3 "1"
       ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\core\dist\main.js"
         StrCpy $R1 "1"
@@ -256,10 +261,55 @@ Section "$(SEC_CoreTitle)" SecCore
         StrCpy $R2 "1"
       ${EndIf}
       ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        ${If} $R1 == "0"
+        ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+          ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\*.*"
+            RMDir /r "$INSTDIR\.gb-upgrade-backup\resources"
+          ${EndIf}
+          ClearErrors
+          Rename "$INSTDIR\resources" "$INSTDIR\.gb-upgrade-backup\resources"
+          ${If} ${Errors}
+            RMDir /r "$INSTDIR\.gb-upgrade-stage"
+            MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+            Abort
+          ${EndIf}
+          StrCpy $R1 "1"
+        ${Else}
+          RMDir /r "$INSTDIR\resources"
+        ${EndIf}
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        ${If} $R2 == "0"
+          ClearErrors
+          Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+          ${If} ${Errors}
+            RMDir /r "$INSTDIR\.gb-upgrade-stage"
+            MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+            Abort
+          ${EndIf}
+          StrCpy $R2 "1"
+        ${Else}
+          Delete "$INSTDIR\${APP_EXE}"
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      ; Current directory is incomplete (or has recovery-required.txt) with no usable old backup payload:
+      ; safely remove leftover partial files so the staged upgrade can rename cleanly into place.
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
         RMDir /r "$INSTDIR\resources"
+        ${If} ${FileExists} "$INSTDIR\resources\*.*"
+          RMDir /r "$INSTDIR\.gb-upgrade-stage"
+          MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+          Abort
+        ${EndIf}
       ${EndIf}
       ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
         Delete "$INSTDIR\${APP_EXE}"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          RMDir /r "$INSTDIR\.gb-upgrade-stage"
+          MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+          Abort
+        ${EndIf}
       ${EndIf}
     ${EndIf}
   ${EndIf}
@@ -271,21 +321,8 @@ Section "$(SEC_CoreTitle)" SecCore
     ${If} $R1 == "1"
     ${OrIf} $R2 == "1"
     ${OrIf} $R3 == "1"
+      ; Rollback branch 2: restore resources first; only restore APP_EXE after resources succeed (avoid mixed state).
       StrCpy $R4 "0"
-      ${If} $R2 == "1"
-        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-          Delete "$INSTDIR\${APP_EXE}"
-        ${EndIf}
-        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-          StrCpy $R4 "1"
-        ${Else}
-          ClearErrors
-          Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
-          ${If} ${Errors}
-            StrCpy $R4 "1"
-          ${EndIf}
-        ${EndIf}
-      ${EndIf}
       ${If} $R1 == "1"
         ${If} ${FileExists} "$INSTDIR\resources\*.*"
           RMDir /r "$INSTDIR\resources"
@@ -300,37 +337,8 @@ Section "$(SEC_CoreTitle)" SecCore
           ${EndIf}
         ${EndIf}
       ${EndIf}
-      RMDir /r "$INSTDIR\.gb-upgrade-stage"
       ${If} $R4 == "0"
-      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
-      ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
-        RMDir /r "$INSTDIR\.gb-upgrade-backup"
-        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRolledBack)" /SD IDOK
-        Abort "$(ERR_UpgradeRolledBack)"
-      ${Else}
-        !insertmacro WriteBackupRecoveryMarker
-        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRollbackFailed)" /SD IDOK
-        Abort "$(ERR_UpgradeRollbackFailed)"
-      ${EndIf}
-    ${Else}
-      RMDir /r "$INSTDIR\.gb-upgrade-stage"
-      Abort
-    ${EndIf}
-  ${EndIf}
-
-  ClearErrors
-  Rename "$INSTDIR\.gb-upgrade-stage\${APP_EXE}" "$INSTDIR\${APP_EXE}"
-  ${If} ${Errors}
-    ; Rollback branch 3: clean newly staged resources and verify directory is gone before rolling back.
-    RMDir /r "$INSTDIR\resources"
-    ${If} $R1 == "1"
-    ${OrIf} $R2 == "1"
-    ${OrIf} $R3 == "1"
-      StrCpy $R4 "0"
-      ${If} ${FileExists} "$INSTDIR\resources\*.*"
-        StrCpy $R4 "1"
-      ${EndIf}
-      ${If} $R2 == "1"
+      ${AndIf} $R2 == "1"
         ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
           Delete "$INSTDIR\${APP_EXE}"
         ${EndIf}
@@ -344,12 +352,56 @@ Section "$(SEC_CoreTitle)" SecCore
           ${EndIf}
         ${EndIf}
       ${EndIf}
-      ${If} $R1 == "1"
-        ${If} ${FileExists} "$INSTDIR\resources\*.*"
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      ${If} $R4 == "0"
+      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+      ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+        RMDir /r "$INSTDIR\.gb-upgrade-backup"
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRolledBack)" /SD IDOK
+        Abort "$(ERR_UpgradeRolledBack)"
+      ${Else}
+        !insertmacro WriteBackupRecoveryMarker
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRollbackFailed)" /SD IDOK
+        Abort "$(ERR_UpgradeRollbackFailed)"
+      ${EndIf}
+    ${Else}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  Rename "$INSTDIR\.gb-upgrade-stage\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+  ${If} ${Errors}
+    ; Rollback branch 3: clean newly staged resources and verify directory is gone before rolling back.
+    RMDir /r "$INSTDIR\resources"
+    ${If} $R1 == "1"
+    ${OrIf} $R2 == "1"
+    ${OrIf} $R3 == "1"
+      ; Rollback branch 3: restore resources first; keep APP_EXE in backup if resources cannot be cleaned/restored.
+      StrCpy $R4 "0"
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        StrCpy $R4 "1"
+      ${EndIf}
+      ${If} $R4 == "0"
+      ${AndIf} $R1 == "1"
+        ClearErrors
+        Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+        ${If} ${Errors}
+          StrCpy $R4 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R4 == "0"
+      ${AndIf} $R2 == "1"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          Delete "$INSTDIR\${APP_EXE}"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
           StrCpy $R4 "1"
         ${Else}
           ClearErrors
-          Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+          Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
           ${If} ${Errors}
             StrCpy $R4 "1"
           ${EndIf}
@@ -369,6 +421,7 @@ Section "$(SEC_CoreTitle)" SecCore
       ${EndIf}
     ${Else}
       RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
       Abort
     ${EndIf}
   ${EndIf}
@@ -382,7 +435,6 @@ Section "$(SEC_CoreTitle)" SecCore
     Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
     Rename "$INSTDIR\.gb-upgrade-stage\THIRD_PARTY_NOTICES.md" "$INSTDIR\THIRD_PARTY_NOTICES.md"
   ${EndIf}
-  SetOutPath "$INSTDIR"
   RMDir /r "$INSTDIR\.gb-upgrade-stage"
   RMDir /r "$INSTDIR\.gb-upgrade-backup"
 

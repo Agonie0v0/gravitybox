@@ -39,7 +39,7 @@ function rpc(directory, payload, timeoutMs = 8000) {
   return sendBackendRpc(directory, payload, { timeoutMs });
 }
 
-async function startBackend(directory, appPath) {
+async function startBackend(directory, appPath, envOverrides = {}) {
   const child = spawn(
     process.execPath,
     [
@@ -53,7 +53,7 @@ async function startBackend(directory, appPath) {
     ],
     {
       stdio: ['ignore', 'ignore', 'pipe'],
-      env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' },
+      env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false', ...envOverrides },
     }
   );
   let stderr = '';
@@ -534,7 +534,9 @@ test('live-ide-models.json 脱敏持久化、appVersion 失效判定与 main.js 
   await new Promise((resolve) => feedServer.listen(0, '127.0.0.1', resolve));
   const port = feedServer.address().port;
 
-  const backend = await startBackend(dir, appDir);
+  const backend = await startBackend(dir, appDir, {
+    GRAVITYBOX_PRICING_FEED_URL: `http://127.0.0.1:${port}/feed.json`,
+  });
   try {
     const expectedExtra = ['claude-opus-4-6', 'claude-sonnet-4-6'].filter((k) => !ACTIVE_MODEL_KEYS.includes(k)).length;
     // 2a) appVersion=2.32.1 时命中 live-ide-models.json（PRO + gemini-4-carbon tier_locked + gemini-5-nova unpricedLive）
@@ -551,7 +553,7 @@ test('live-ide-models.json 脱敏持久化、appVersion 失效判定与 main.js 
 
     // 2b) 模拟 Antigravity 升级至 2.33.0：旧版 2.32.1 快照必须立即失效并回退到当前保存账号 ULTRA + FREE 池
     await writePlist('2.33.0');
-    const resUpgraded = await rpc(dir, { command: 'pricing_sync_check', feedUrl: `http://127.0.0.1:${port}/feed.json` });
+    const resUpgraded = await rpc(dir, { command: 'pricing_sync_check' });
     assert.equal(resUpgraded.ok, true);
     assert.equal(resUpgraded.synced, true);
     assert.deepEqual(resUpgraded.unpricedLiveModels, []);
@@ -1128,14 +1130,23 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
   await new Promise((resolve) => feedServer.listen(0, '127.0.0.1', resolve));
   const port = feedServer.address().port;
 
-  const backend = await startBackend(dir, appDir);
+  const backend = await startBackend(dir, appDir, {
+    GRAVITYBOX_PRICING_FEED_URL: `http://127.0.0.1:${port}/feed.json`,
+  });
   try {
     const status1 = await rpc(dir, { command: 'status', includeTasks: false });
     assert.equal(status1.ok, true);
     assert.match(status1.status.pricingRevision, /^2099-01-20\|/);
     assert.equal(requestCount, 0, '默认关闭自动同步时不得静默发起外部请求');
 
-    const syncRes = await rpc(dir, { command: 'pricing_sync_check', feedUrl: `http://127.0.0.1:${port}/feed.json` });
+    const injectedRes = await rpc(dir, {
+      command: 'pricing_sync_check',
+      feedUrl: `http://127.0.0.1:${port}/injected-feed.json`,
+    });
+    assert.equal(injectedRes.ok, false, 'IPC 注入外部 feedUrl 必须被显式拦截');
+    assert.equal(requestCount, 0, '被拦截的 IPC feedUrl 绝不能发起外联请求');
+
+    const syncRes = await rpc(dir, { command: 'pricing_sync_check' });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.synced, true);
     assert.equal(syncRes.prices['gemini-4-carbon']?.input, 1.8);
@@ -1147,12 +1158,20 @@ test('main.js 后端启动预热 remote_pricing.json、默认关闭静默外联�
     assert.notEqual(status2.status.pricingRevision, status1.status.pricingRevision);
 
     // 再次拉取相同内容（SHA-256 一致）时 pricingRevision 保持稳定不抖动
-    const syncRepeat = await rpc(dir, { command: 'pricing_sync_check', feedUrl: `http://127.0.0.1:${port}/feed.json` });
+    const syncRepeat = await rpc(dir, { command: 'pricing_sync_check' });
     assert.equal(syncRepeat.ok, true);
     assert.equal(syncRepeat.synced, true);
     assert.equal(syncRepeat.unchanged, true);
     const status3 = await rpc(dir, { command: 'status', includeTasks: false });
     assert.equal(status3.status.pricingRevision, status2.status.pricingRevision);
+
+    const postSyncPoisonRes = await rpc(dir, {
+      command: 'pricing_sync_check',
+      feedUrl: 'https://evil.example/poison-pricing.json',
+    });
+    assert.equal(postSyncPoisonRes.ok, false);
+    const status4 = await rpc(dir, { command: 'status', includeTasks: false });
+    assert.equal(status4.status.pricingRevision, status2.status.pricingRevision, '被拒绝的注入不得污染定价修订基线');
 
     await rpc(dir, { command: 'stop' });
     await new Promise((resolve) => {
@@ -1793,4 +1812,107 @@ test('[11-01] 冷启动加载缺失合法日期 feedVersion 的远端定价缓�
     assert.equal(merged['gemini-9-unknown-addon']?.input, 1.25, `${variant.label}: 内置未收录新模型键应允许补充`);
     assert.equal(publicKeys.has('gemini-9-unknown-addon'), true);
   }
+});
+
+test('Core-P1-1: assertAllowedPricingFeedUrl、executeRemotePricingSync 与 loadPricingSyncState 强制官方源白名单与防基线篡改', async (t) => {
+  const {
+    assertAllowedPricingFeedUrl,
+    executeRemotePricingSync,
+    loadPricingSyncState,
+  } = await import('../dist/usage-pricing.js');
+  const dir = await mkdtemp(join(tmpdir(), 'gb-pricing-whitelist-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  assert.throws(
+    () => assertAllowedPricingFeedUrl('https://evil.example/pricing-feed.json'),
+    /仅允许 HTTPS|trusted/i,
+    '非官方外部 https URL 必须被定价源白名单拒绝'
+  );
+  assert.throws(
+    () => assertAllowedPricingFeedUrl('https://raw.githubusercontent.com/attacker/gravitybox/main/assets/pricing-feed.json'),
+    /仅允许 HTTPS|trusted/i
+  );
+  assert.throws(
+    () => assertAllowedPricingFeedUrl('http://127.0.0.1:8080/feed.json', { allowLoopback: false }),
+    /仅允许 HTTPS|trusted/i
+  );
+
+  let externalHits = 0;
+  const externalServer = createServer((_req, res) => {
+    externalHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      version: '2099-12-31',
+      prices: { 'gemini-4-carbon': { model: 'gemini-4-carbon', input: 99, output: 99, cached: 99 } },
+    }));
+  });
+  await new Promise((resolve) => externalServer.listen(0, '127.0.0.1', resolve));
+  const extPort = externalServer.address().port;
+  t.after(() => new Promise((resolve) => externalServer.close(resolve)));
+
+  // 默认未配置自定义覆盖的 UsageStatsManager 不得接受非官方或回环 URL
+  const defaultMgr = new UsageStatsManager({ geminiDir: dir, stateDir: dir });
+  const deniedLoopback = await defaultMgr.syncRemotePricing(`http://127.0.0.1:${extPort}/feed.json`, true);
+  assert.equal(deniedLoopback.synced, false);
+  assert.equal(externalHits, 0);
+
+  const deniedExternal = await defaultMgr.syncRemotePricing('https://evil.example/pricing-feed.json', true);
+  assert.equal(deniedExternal.synced, false);
+
+  const state = {
+    lastRemoteSyncAt: 0,
+    lastSyncSuccess: false,
+    lastCheckAt: 0,
+    lastCheckSuccess: false,
+    nextAutoSyncAt: 0,
+    lastSyncError: null,
+    lastSyncedSourceUrl: '',
+    lastSyncedVersion: '2026-11-18',
+    lastSyncedUpdatedAt: '',
+    lastSyncedEtag: '',
+    lastSyncedSha256: '',
+  };
+  const directDenied = await executeRemotePricingSync({
+    candidateUrls: ['https://evil.example/pricing-feed.json'],
+    remotePricingCachePath: join(dir, 'remote_pricing.json'),
+    pricingSyncStatePath: join(dir, 'pricing-sync-status.json'),
+    state,
+    now: Date.now(),
+    force: true,
+    allowLoopback: false,
+  });
+  assert.equal(directDenied.synced, false);
+  assert.equal(state.lastSyncedVersion, '2026-11-18', '非官方源失败不得推进 lastSyncedVersion');
+
+  // 磁盘遗留的非官方 sourceUrl 缓存不得提升降级保护版本基线
+  const poisonedCachePath = join(dir, 'poisoned_remote_pricing.json');
+  const poisonedStatePath = join(dir, 'poisoned_sync_state.json');
+  await writeFile(poisonedCachePath, JSON.stringify({
+    version: 1,
+    syncedAt: '2026-12-01T00:00:00Z',
+    sourceUrl: 'https://evil.example/pricing-feed.json',
+    feedVersion: '2099-12-31',
+    prices: { 'gemini-4-carbon': { model: 'gemini-4-carbon', input: 2.0, output: 10.0, cached: 0.2 } },
+  }));
+  await writeFile(poisonedStatePath, JSON.stringify({
+    lastCheckAt: Date.now(),
+    lastCheckSuccess: true,
+    lastSyncedSourceUrl: 'https://evil.example/pricing-feed.json',
+    lastSyncedVersion: '2099-12-31',
+  }));
+  const hydratedState = {
+    lastRemoteSyncAt: 0,
+    lastSyncSuccess: false,
+    lastCheckAt: 0,
+    lastCheckSuccess: false,
+    nextAutoSyncAt: 0,
+    lastSyncError: null,
+    lastSyncedSourceUrl: '',
+    lastSyncedVersion: '',
+    lastSyncedUpdatedAt: '',
+    lastSyncedEtag: '',
+    lastSyncedSha256: '',
+  };
+  await loadPricingSyncState(poisonedCachePath, poisonedStatePath, hydratedState);
+  assert.equal(hydratedState.lastSyncedVersion, '', '非官方外部 sourceUrl 的持久化记录不得锁死官方基线');
 });

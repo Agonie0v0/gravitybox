@@ -312,8 +312,14 @@ enum UpdateInstaller {
                     throw UpdatePackageIntegrity.failure(L10n.t("update.error.rollback_blocked", ["dir": receiptURL.deletingLastPathComponent().path], fallback: "更新未完成，自动恢复受阻；旧版本及恢复记录已保留在 \(receiptURL.deletingLastPathComponent().path)。"))
                 }
             } else if let oldHash = receipt.oldAppHash, currentHash(target) == oldHash {
-                // 8-02: 交换前校验失败或原子交换本身失败，但磁盘上的旧版应用仍完好无损时，
-                // 自动重新拉起旧版应用，避免用户点击「重启并安装」后应用静默退出消失。
+                // 8-02 / Mac-P1-1: 交换前校验失败或原子交换本身失败，且磁盘旧版仍完好时，
+                // 先安全移除未交换的新版本临时备份副本，再重新拉起旧版应用，避免孤立备份残留。
+                let backupIsSymlink = (try? backup.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                if !backupIsSymlink,
+                   backup.resolvingSymlinksInPath().standardizedFileURL.path != target.resolvingSymlinksInPath().standardizedFileURL.path,
+                   fm.fileExists(atPath: backup.path) {
+                    try? fm.removeItem(at: backup)
+                }
                 try? openApp(target, nil, "")
             }
             throw error

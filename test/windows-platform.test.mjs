@@ -1003,7 +1003,7 @@ test('win32-helper: appGracefulClose 默认零 TerminateProcess 返回 backgroun
   }
 
   const dummyDir = await mkdtemp(join(tmpdir(), 'gb-win-close-boundary-'));
-  const dummyExe = join(dummyDir, 'dummy_headless.exe');
+  const dummyExe = join(dummyDir, 'Antigravity_headless.exe');
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   await copyFile(join(systemRoot, 'System32', 'PING.EXE'), dummyExe);
 
@@ -1882,4 +1882,22 @@ test('10-01: NSIS 升级脚本保留残留备份、严格核验三处回滚错�
     licenseIdx > 0 && noticesIdx > licenseIdx && stageCleanIdx > noticesIdx && backupCleanIdx > stageCleanIdx,
     '顶层许可文件必须在清理 .gb-upgrade-stage 与 .gb-upgrade-backup 之前搬运完成',
   );
+});
+
+test('Win-P2 静态契约：tauri.conf.json minWidth 为 880、NSIS 首次备份失败弹出 ERR_AppRunning、stale 倒计时前缀置顶', async () => {
+  const tauriConf = JSON.parse(
+    await readFile(new URL('../windows/app/src-tauri/tauri.conf.json', import.meta.url), 'utf8'),
+  );
+  const mainWin = tauriConf.app?.windows?.find(w => w.label === 'main');
+  assert.equal(mainWin?.minWidth, 880);
+  assert.equal(mainWin?.minHeight, 580);
+
+  const nsiText = await readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8');
+  assert.match(
+    nsiText,
+    /Rename "\$INSTDIR\\resources" "\$INSTDIR\\\.gb-upgrade-backup\\resources"[\s\S]*?MessageBox MB_OK\|MB_ICONSTOP "\$\(ERR_AppRunning\)" \/SD IDOK\s+Abort/,
+  );
+
+  const quotaSrc = await readFile(new URL('../windows/app/src/lib/quota.ts', import.meta.url), 'utf8');
+  assert.match(quotaSrc, /return countdown \? `\$\{staleWord\} · \$\{countdown\}` : staleWord;/);
 });

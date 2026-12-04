@@ -1825,7 +1825,7 @@ extension Assistant {
             configSaveWorkItem = nil
             try? configuration?.save()
         }
-        dismissAllSheetsAndPopovers()
+        dismissAllSheetsAndPopovers(forceForUpdateQuit: true)
         window?.orderOut(nil)
         #if NATIVE_UI_TEST
         return

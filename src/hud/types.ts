@@ -269,9 +269,9 @@ export interface ConversationHudMetrics {
     usedRatio: number;
     /** 上下文占比格式化 (如 "88%") */
     usedRatioFormatted: string;
-    /** 当前单步上下文缓存复用率 (0.0 ~ 1.0, 即 cachedContextTokens / usedTokens) */
-    stepCacheRatio?: number;
-    /** 当前单步上下文缓存复用率格式化 (如 "96%") */
+    /** 当前单步上下文缓存复用率 (0.0 ~ 1.0, 无实测 usage 时为 null) */
+    stepCacheRatio?: number | null;
+    /** 当前单步上下文缓存复用率格式化 (如 "96%", 无实测 usage 时为空串) */
     stepCacheRatioFormatted?: string;
     /**
      * 100% 真实底层上下文构成明细：

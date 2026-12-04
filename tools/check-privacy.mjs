@@ -80,8 +80,50 @@ const LOCAL_HOME_PATH_PATTERNS = [
   { label: '/home', re: /(?:^|[^A-Za-z0-9_])\/home\/([A-Za-z0-9._-]+)(?=\/|[^A-Za-z0-9._-]|$)/g, marker: '/home/' },
   { label: 'C:\\Users', re: /(?:^|[^A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)([A-Za-z0-9._-]+)(?=\\|\/|[^A-Za-z0-9._-]|$)/gi, marker: 'Users' },
 ];
-const SECRET_SYNTHETIC_EXEMPT_RE = /(?:abcde|secret|dummy|fake|example|test|placeholder|fixture)/i;
-const EXAMPLE_CONTEXT_EXEMPT_RE = /(?:示例|样例|演示|demo|sample|mock|rfc\s*1918)/i;
+const SECRET_SYNTHETIC_EXEMPT_WORDS = new Set([
+  'abcde',
+  'secret',
+  'dummy',
+  'fake',
+  'example',
+  'test',
+  'placeholder',
+  'fixture',
+]);
+const SECRET_SYNTHETIC_COMPOUND_RE = /(?:abcdef|exampleplaceholder)/i;
+const PRIVATE_IP_EXEMPT_WORDS = new Set([
+  'dummy',
+  'fake',
+  'example',
+  'test',
+  'placeholder',
+  'fixture',
+  'demo',
+  'sample',
+  'mock',
+]);
+const PRIVATE_IP_EXEMPT_CONTEXT_RE = /(?:示例|样例|演示|\brfc\s*1918\b)/i;
+
+function extractPrivacyIdentifierWords(text) {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map(w => w.toLowerCase());
+}
+
+function isSyntheticSecretLiteral(raw) {
+  if (SECRET_SYNTHETIC_COMPOUND_RE.test(raw)) return true;
+  const words = extractPrivacyIdentifierWords(raw);
+  return words.some(w => SECRET_SYNTHETIC_EXEMPT_WORDS.has(w) || SECRET_SYNTHETIC_EXEMPT_WORDS.has(w.replace(/\d+$/, '')));
+}
+
+function isSyntheticPrivateIpContext(lineText) {
+  if (PRIVATE_IP_EXEMPT_CONTEXT_RE.test(lineText)) return true;
+  const words = extractPrivacyIdentifierWords(lineText);
+  return words.some(w => PRIVATE_IP_EXEMPT_WORDS.has(w) || PRIVATE_IP_EXEMPT_WORDS.has(w.replace(/\d+$/, '')));
+}
 const SSH_PLACEHOLDER_PATH_RE = /(?:demo|example|test|fixture|placeholder|dummy|fake|sample)/i;
 const SSH_SAFE_HOST_SUFFIXES = [
   '.example',
@@ -247,7 +289,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
   for (const { name, re, allowSynthetic } of SECRET_PATTERNS) {
     for (const match of content.matchAll(re)) {
       const raw = match[0];
-      if (allowSynthetic && SECRET_SYNTHETIC_EXEMPT_RE.test(raw)) continue;
+      if (allowSynthetic && isSyntheticSecretLiteral(raw)) continue;
       issues.push({
         code: 'DISALLOWED_SECRET_LITERAL',
         file: rel,
@@ -315,7 +357,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
     if (/^(?:10\.0\.0\.0\/8|172\.16\.0\.0\/12|192\.168\.0\.0\/16)(?:[^0-9]|$)/.test(`${rawIp}${afterOnLine}`)) {
       continue;
     }
-    if (SECRET_SYNTHETIC_EXEMPT_RE.test(lineText) || EXAMPLE_CONTEXT_EXEMPT_RE.test(lineText)) continue;
+    if (isSyntheticPrivateIpContext(lineText)) continue;
 
     issues.push({
       code: 'DISALLOWED_PRIVATE_IP',
@@ -501,7 +543,14 @@ export async function scanDirectoryForPrivacy(targetDir, { excludePrefixes = [],
     let content;
     try {
       content = await readFile(join(targetDir, rel), 'utf8');
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      issues.push({
+        code: 'UNREADABLE_PACKAGE_FILE',
+        file: rel,
+        line: 1,
+        detail: `无法读取产物文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
+      });
       continue;
     }
     scannedCount++;

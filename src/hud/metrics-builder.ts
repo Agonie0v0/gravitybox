@@ -415,7 +415,8 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
   const effectiveStepUncached = rawPromptTokens > 0 ? stepUncached : fallbackEstimatedTokens;
   const usedTokens = stepCached + effectiveStepUncached;
   const usedRatio = capacityTokens > 0 ? usedTokens / capacityTokens : 0;
-  const stepCacheRatio = usedTokens > 0 ? stepCached / usedTokens : 0;
+  const hasObservedStepPrompt = latestHasUsage && rawPromptTokens > 0;
+  const stepCacheRatio: number | null = hasObservedStepPrompt ? stepCached / rawPromptTokens : null;
   const denominator = Math.max(capacityTokens, usedTokens, 1);
   const cachedBarRatio = stepCached / denominator * 100;
   const uncachedBarRatio = effectiveStepUncached / denominator * 100;
@@ -1115,7 +1116,7 @@ export function buildConversationHudMetrics(input: ComputeHudMetricsInput): Conv
       usedRatio,
       usedRatioFormatted: compactPercent(usedRatio),
       stepCacheRatio,
-      stepCacheRatioFormatted: compactPercent(stepCacheRatio),
+      stepCacheRatioFormatted: stepCacheRatio !== null ? compactPercent(stepCacheRatio) : '',
       breakdown: {
         cachedContextTokens: stepCached,
         cachedContextFormatted: formatThousandsTokens(stepCached),

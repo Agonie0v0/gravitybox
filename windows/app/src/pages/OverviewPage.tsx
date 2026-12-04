@@ -78,6 +78,7 @@ export function OverviewPage() {
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
   const [selectedEnvId, setSelectedEnvId] = useState<string>('all');
   const [scopedDashboard, setScopedDashboard] = useState<DashboardSummaryReply | null>(null);
+  const [liveQuotaRefreshError, setLiveQuotaRefreshError] = useState<string>('');
   const [scopedEnvKey, setScopedEnvKey] = useState<string>('');
   const envFetchSeqRef = useRef(0);
   const prevScopedEnvRef = useRef<string>('all');
@@ -196,7 +197,7 @@ export function OverviewPage() {
 
   const heroQuotaRefreshError = selectedSshHost
     ? selectedSshHost.lastError
-    : (dashAccounts?.quotaRefreshError ?? dashAccounts?.quota_refresh_error ?? '');
+    : (liveQuotaRefreshError || dashAccounts?.quotaRefreshError || dashAccounts?.quota_refresh_error || '');
   const heroStaleGroups = selectedSshHost
     ? []
     : (dashAccounts?.staleGroups ?? dashAccounts?.stale_groups ?? []);
@@ -549,9 +550,17 @@ export function OverviewPage() {
             type="button"
             className="gb-btn gb-btn-sm"
             disabled={!reachable || (selectedSshHost ? remoteSyncing : quotaRefreshing)}
-            onClick={() =>
-              void (selectedSshHost ? refreshRemoteEnvironments(selectedSshHost.id) : refreshAllQuotas())
-            }
+            onClick={() => {
+              setLiveQuotaRefreshError('');
+              void (selectedSshHost
+                ? refreshRemoteEnvironments(selectedSshHost.id, { rethrow: true })
+                : refreshAllQuotas({ rethrow: true })
+              ).catch(
+                (err: unknown) => {
+                  setLiveQuotaRefreshError(err instanceof Error ? err.message : String(err));
+                },
+              );
+            }}
           >
             <RotateCw
               size={12}

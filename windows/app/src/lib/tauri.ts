@@ -62,11 +62,13 @@ export async function safeRelaunchAntigravity(confirmBackgroundExit = false): Pr
 export async function quitAntigravityAndWait(
   timeoutMs = 18_000,
   confirmBackgroundExit = false,
+  includeDetachedDaemons = false,
 ): Promise<GracefulCloseOutcome> {
   if (!isTauriRuntime()) return { closed: true, reason: 'clean_exit' };
   return invoke<GracefulCloseOutcome>('quit_antigravity_and_wait_cmd', {
     timeoutMs,
     confirmBackgroundExit,
+    includeDetachedDaemons,
   });
 }
 

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1029,6 +1029,97 @@ describe('词典与指纹纯数据热同步 · dictionary-feed', { concurrency: 
       assert.equal(latestEntries, null);
     } finally {
       store.close();
+      clearRemoteBundleFingerprints();
+      await new Promise(resolve => server.close(resolve));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('D5-5: 新缓存回滚绝不越权删符号链接，且卸载成功但无旧缓存复原时重置 active 状态', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'gb-dict-feed-d5-5-'));
+    const baseDir = join(dir, 'dict');
+    const stateDir = join(dir, 'state');
+    const outsideFile = join(dir, 'outside-target.txt');
+    await mkdir(baseDir, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    await writeFile(outsideFile, 'keep-outside');
+
+    const builtinEntries = makeSampleEntries(100);
+    await writeFile(join(baseDir, 'base.json'), JSON.stringify(builtinEntries, null, 2));
+    const remoteEntries = { ...builtinEntries, 'D5-5 Remote Key': 'D5-5 远端译文' };
+    const remoteHash = sha256Hex('d5-5-bundle');
+
+    const server = createServer((req, res) => {
+      if (req.url === '/assets/ui-extraction-manifest.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ schema: 1, versions: { '99.10.0': { bundleSha256: remoteHash, verifiedAt: '2026-12-01T00:00:00Z' } } }));
+        return;
+      }
+      if (req.url === '/dict/base.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(remoteEntries));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = server.address().port;
+    let plantUnsafeCacheDuringApply = false;
+    let failApply = false;
+    let appliedEntries = null;
+
+    const plantUnsafePath = async (cachePath) => {
+      await unlink(cachePath).catch(() => {});
+      try {
+        await symlink(outsideFile, cachePath);
+      } catch (err) {
+        if (process.platform === 'win32' && err?.code === 'EPERM') {
+          await mkdir(cachePath, { recursive: true });
+        } else {
+          throw err;
+        }
+      }
+    };
+
+    try {
+      const mgr = new DictionaryFeedManager({
+        stateDir,
+        baseDir,
+        testBaseUrl: `http://127.0.0.1:${port}`,
+        onApplied: async (entries) => {
+          appliedEntries = entries;
+          if (entries && plantUnsafeCacheDuringApply) {
+            await plantUnsafePath(mgr.cachePath);
+          }
+          if (failApply) {
+            throw new Error('simulated apply failure');
+          }
+        },
+      });
+      await mgr.hydrateOnStartup(false);
+
+      // 场景 1: 首轮同步无 existingCache，若落盘后 cachePath 被替换为非普通文件，回滚必须拒绝删除它
+      plantUnsafeCacheDuringApply = true;
+      failApply = true;
+      const syncFailRes = await mgr.syncNow({ force: true });
+      assert.equal(syncFailRes.synced, false);
+      const stAfterRollback = await lstat(mgr.cachePath);
+      assert.equal(stAfterRollback.isSymbolicLink() || stAfterRollback.isDirectory(), true, '回滚不得越权删除非普通缓存文件');
+      await rm(mgr.cachePath, { recursive: true, force: true });
+
+      // 场景 2: 同步成功后磁盘缓存意外丢失并被替换为不安全路径，clearRemoteCache 卸载后即使删路径失败也必须置 active=false
+      plantUnsafeCacheDuringApply = false;
+      failApply = false;
+      const syncOk = await mgr.syncNow({ force: true });
+      assert.equal(syncOk.active, true);
+      await plantUnsafePath(mgr.cachePath);
+      await assert.rejects(() => mgr.clearRemoteCache(), /Unsafe remote-feed cache file/);
+      assert.equal(appliedEntries, null, 'onApplied(null) 应已卸载远端层');
+      assert.equal(mgr.getStatus().active, false, '无旧缓存可复原时 active 必须同步复位为 false');
+      assert.equal(isSupportedBundleHash('99.10.0', remoteHash), false);
+    } finally {
       clearRemoteBundleFingerprints();
       await new Promise(resolve => server.close(resolve));
       await rm(dir, { recursive: true, force: true });

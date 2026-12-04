@@ -482,18 +482,54 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         appliedFeesDigest: string;
         appliedRateDigest?: string | null;
         completedAt: string;
+        settled?: boolean;
     };
     let journal: Journal | undefined;
+    let savedJournal: Journal | null = null;
     try {
         const row = db.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get();
         const saved = typeof row?.value === 'string' ? JSON.parse(row.value) : null;
-        if (saved?.previewId === previewId) journal = saved;
+        if (saved && typeof saved.previewId === 'string' && /^[a-f0-9-]{36}$/i.test(saved.previewId)) {
+            savedJournal = saved as Journal;
+            if (savedJournal.previewId === previewId) journal = savedJournal;
+        }
     } catch {}
 
     const applying = options.action === 'apply';
     const phase = applying ? 'applied' : 'restored';
     const currentRev = revision(db);
     const currentFeesDigest = feesDigest(db);
+    const diskDigest = currentRateMirrorDigest(ratesPath);
+
+    // P1-5: Never overwrite an unfinished revalue_journal belonging to a different previewId.
+    // A previous revaluation is finished once its receipt file records the matching phase & fees digest
+    // (the receipt is written strictly after SQLite COMMIT and external mirror sync).
+    if (savedJournal && savedJournal.previewId !== previewId && savedJournal.settled !== true) {
+        const prevReceiptPath = join(reviews, savedJournal.previewId + '.json');
+        let prevUnfinished = false;
+        try {
+            const prevReceipt = JSON.parse(readFileSync(prevReceiptPath, 'utf8'));
+            if (prevReceipt?.phase !== savedJournal.phase) {
+                prevUnfinished = true;
+            } else if (
+                savedJournal.phase === 'applied' &&
+                typeof savedJournal.appliedFeesDigest === 'string' &&
+                prevReceipt?.appliedFeesDigest &&
+                prevReceipt.appliedFeesDigest !== savedJournal.appliedFeesDigest
+            ) {
+                prevUnfinished = true;
+            }
+        } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code;
+            if (savedJournal.phase === 'applied' || code !== 'ENOENT') {
+                prevUnfinished = true;
+            }
+        }
+        if (prevUnfinished) {
+            throw Error(bt('revalue.err.pending_journal'));
+        }
+    }
+
     if (receipt.schema !== 1 || receipt.sourceRevision !== currentRev || (applying && receipt.priceDigest !== digest(options.prices)))
         throw Error(bt('revalue.err.changed_after_preview'));
 
@@ -509,7 +545,6 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
         && effectiveFeesDigest === currentFeesDigest && sourceRateDigest !== null
         && lockCount() <= MAX_RATE_LOCKS_JSON_MIRROR_ROWS
         ? rateMirrorDigest(serializeRateLocks(db)) : recordedAppliedRateDigest;
-    const diskDigest = currentRateMirrorDigest(ratesPath);
     const rejectRateDrift = () => Error(applying ? bt('revalue.err.history_changed_after_preview') : bt('revalue.err.rates_changed_after_confirm'));
     const replay = journal?.phase === phase && journal.appliedFeesDigest === currentFeesDigest;
     const pendingApply = journal?.phase === 'applied' && receipt.phase !== 'applied';
@@ -589,6 +624,8 @@ export function revalueLedger(db: DatabaseSync, path: string, options: Aggregate
     if (currentRateMirrorDigest(ratesPath) !== targetDigest) throw rejectRateDrift();
     replaceFile(receiptPath, JSON.stringify({ ...receipt, ...nextJournal }, null, 2));
     removeReceiptTemps(reviews, previewId);
+    const settledJournal: Journal = { ...nextJournal, settled: true };
+    db.prepare("INSERT OR REPLACE INTO ledger_meta(key,value) VALUES('revalue_journal',?)").run(JSON.stringify(settledJournal));
     return {
         before: receipt.before, after: applying ? receipt.after : receipt.before,
         previewId, backupPath: receipt.backup, message: applying ? bt('revalue.msg.applied') : bt('revalue.msg.restored'),

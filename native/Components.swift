@@ -368,6 +368,7 @@ final class StickyHeaderScrollView: NSScrollView {
     let headerDivider = DesignDividerView()
     let subHeaderView: NSView?
     var onViewportHeightChanged: ((CGFloat) -> Void)?
+    var onDidLayout: (() -> Void)?
     private var lastReportedViewportHeight: CGFloat = -1
     private var boundsObserver: NSObjectProtocol?
 
@@ -460,6 +461,7 @@ final class StickyHeaderScrollView: NSScrollView {
             tile()
         }
         super.layout()
+        onDidLayout?()
     }
 
     func refreshHeaderHeight() {

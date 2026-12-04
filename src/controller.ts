@@ -205,7 +205,7 @@ export class Controller {
   private pendingRemoteTargets = new Map<string, { url: string; tries: number; exhausted: boolean }>();
   private localBrowserContextIds = new Set<string>();
   private remoteSessions = new Map<string, RemoteSessionState>();
-  private remoteProbeInFlight = new Map<string, { promise: Promise<void>; includeQuota: boolean }>();
+  private remoteProbeInFlight = new Map<string, { promise: Promise<void>; includeQuota: boolean; force: boolean; completed: boolean }>();
   private remoteObservedVersion = 0;
   private localFocusedAt = 0;
   private readonly REMOTE_SESSION_CACHE_TTL_MS = 30_000;
@@ -883,8 +883,16 @@ export class Controller {
           if (!await this.checkPageService(frame.url, activeApp)) throw new Error(this.t('controller.err.page_unverified'));
         }
         session.url = frame.url;
-        if (session.contextId === undefined) {
+        if (!isValidExecutionContextId(session.contextId)) {
+          const navGeneration = session.navigationGeneration ?? 0;
           const context = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
+          if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
+            if (!session.detaching && !this.stopped) this.scheduleSync(300);
+            return;
+          }
+          if (!isValidExecutionContextId(context?.executionContextId)) {
+            throw new Error(this.t('cdp.connection_closed'));
+          }
           session.contextId = context.executionContextId;
         }
         await this.installObserveFocusListener(session);
@@ -987,7 +995,8 @@ export class Controller {
         if(this.dormant||this.stopped||session.detaching)return;
         const preservedManualEn = !this.paused && session.languageMode === 'en';
         const conservativeModeChanged = session.bootedConservative !== undefined && session.bootedConservative !== desiredConservative;
-        if (previous?.active&&previous.runtimeId===this.runtimeId&&!conservativeModeChanged) {
+        const hudOnlyModeChanged = Boolean(previous?.hudOnly) !== this.paused;
+        if (previous?.active && previous.runtimeId === this.runtimeId && !conservativeModeChanged && !hudOnlyModeChanged) {
           if (previous.version === this.options.dictionary.version) await evalIsolated('globalThis.__GRAVITYBOX_ENGINE_V1__.refresh()');
           else await evalIsolated(`globalThis.__GRAVITYBOX_ENGINE_V1__.update(${JSON.stringify(this.options.dictionary)})`);
           const desiredLanguageMode = this.paused ? 'en' : preservedManualEn ? 'en' : (this.locale === 'zh-Hans' ? 'zh' : 'en');
@@ -1535,11 +1544,13 @@ export class Controller {
     force?: boolean;
     onlyUnobserved?: boolean;
     includeQuota?: boolean;
+    cacheTtlMs?: number;
     remoteKey?: string;
     environmentId?: string;
     nowMs?: number;
     matchAccountId?: (email: string) => string | null;
     getQuotaOverview?: (quota: QuotaData, nowMs: number) => any;
+    shouldContinue?: () => boolean;
   }): Promise<RemoteSessionState[]> {
     const nowMs = options?.nowMs ?? Date.now();
     const includeQuota = options?.includeQuota !== false;
@@ -1574,13 +1585,17 @@ export class Controller {
           return;
         }
         if (!options?.force && options?.onlyUnobserved && (entry.initialProbeAttempted || entry.observedAt !== null)) return;
+        const quotaCacheTtlMs =
+          typeof options?.cacheTtlMs === 'number' && Number.isFinite(options.cacheTtlMs) && options.cacheTtlMs > 0
+            ? options.cacheTtlMs
+            : this.REMOTE_SESSION_CACHE_TTL_MS;
         const cacheFresh =
           !options?.force &&
           entry.state === 'connected' &&
           !entry.probing &&
           Boolean(entry.email) &&
           (includeQuota
-            ? entry.observedAt !== null && nowMs - entry.observedAt < this.REMOTE_SESSION_CACHE_TTL_MS
+            ? entry.observedAt !== null && nowMs - entry.observedAt < quotaCacheTtlMs
             : entry.lastIdentityVerifiedAt !== null && entry.lastIdentityVerifiedAt > 0 && nowMs - entry.lastIdentityVerifiedAt < this.REMOTE_SESSION_CACHE_TTL_MS);
         if (cacheFresh) {
           if (entry.email && options?.matchAccountId) {
@@ -1592,12 +1607,27 @@ export class Controller {
           return;
         }
 
-        const existingInFlight = this.remoteProbeInFlight.get(entry.remoteKey);
-        if (existingInFlight) {
+        const forceRequested = options?.force === true;
+        while (true) {
+          const existingInFlight = this.remoteProbeInFlight.get(entry.remoteKey);
+          if (!existingInFlight) break;
           await existingInFlight.promise;
-          if (!includeQuota || existingInFlight.includeQuota) {
+          if (
+            existingInFlight.completed &&
+            (!includeQuota || existingInFlight.includeQuota) &&
+            (!forceRequested || existingInFlight.force)
+          ) {
             return;
           }
+          if (options?.shouldContinue && !options.shouldContinue()) {
+            return;
+          }
+          if (this.remoteProbeInFlight.get(entry.remoteKey) === existingInFlight) {
+            break;
+          }
+        }
+        if (options?.shouldContinue && !options.shouldContinue()) {
+          return;
         }
 
         const probeOrigin = entry.origin;
@@ -1608,8 +1638,10 @@ export class Controller {
             ? current : undefined;
         };
         if (!currentConnection()) return;
+        let inFlightEntry!: { promise: Promise<void>; includeQuota: boolean; force: boolean; completed: boolean };
         const probeTask = (async () => {
           try {
+            if (options?.shouldContinue && !options.shouldContinue()) return;
             const probeNowMs = options?.nowMs ?? Date.now();
             const res = await livePage.rpcClient!.probeUserAndQuota({ includeQuota });
             const current = currentConnection();
@@ -1639,6 +1671,7 @@ export class Controller {
                   : current.quotaOverview;
               }
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
               return;
             }
             if (res.authExpired) {
@@ -1646,10 +1679,12 @@ export class Controller {
               current.probing = false;
               current.lastError = 'auth_expired';
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
             } else if (res.reason !== 'context_unavailable') {
               current.probing = false;
               current.lastError = res.reason || 'rpc_error';
               this.remoteObservedVersion++;
+              inFlightEntry.completed = true;
             }
           } catch {
             const current = currentConnection();
@@ -1665,12 +1700,13 @@ export class Controller {
           if (current && current.probing && current.lastError) {
             current.probing = false;
           }
-          if (this.remoteProbeInFlight.get(entry.remoteKey)?.promise === probeTask) {
+          if (this.remoteProbeInFlight.get(entry.remoteKey) === inFlightEntry) {
             this.remoteProbeInFlight.delete(entry.remoteKey);
           }
         });
 
-        this.remoteProbeInFlight.set(entry.remoteKey, { promise: probeTask, includeQuota });
+        inFlightEntry = { promise: probeTask, includeQuota, force: forceRequested, completed: false };
+        this.remoteProbeInFlight.set(entry.remoteKey, inFlightEntry);
         await probeTask;
       })
     );
@@ -1782,58 +1818,66 @@ export class Controller {
     const hudLocale = this.effectiveHudLocale();
     for (const [id, session] of [...this.pages.entries()]) {
       if (session.detaching) continue;
+      let shouldDetach = false;
       try {
-        await session.updateChain.catch(() => {});
-        const tree = await session.cdp.send('Page.getFrameTree');
-        const frame = tree.frameTree.frame;
-        if (!allowedTarget({ type: 'page', url: frame.url }, this.options.fixture?.origin)) {
+        const hudTransitionTask = session.updateChain.catch(() => {}).then(async () => {
+          if (session.detaching || this.stopped || this.pages.get(id) !== session) return;
+          const tree = await session.cdp.send('Page.getFrameTree');
+          const frame = tree.frameTree.frame;
+          if (!allowedTarget({ type: 'page', url: frame.url }, this.options.fixture?.origin)) {
+            shouldDetach = true;
+            return;
+          }
+          session.url = frame.url;
+          await this.ensureHudBridgeAttached(session);
+          await this.applyDocumentRegistration(session);
+          let navGeneration = session.navigationGeneration ?? 0;
+          if (!isValidExecutionContextId(session.contextId)) {
+            const world = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
+            if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
+              if (!session.detaching && !this.stopped) this.scheduleSync(300);
+              return;
+            }
+            if (!isValidExecutionContextId(world?.executionContextId)) {
+              throw new Error(this.t('cdp.connection_closed'));
+            }
+            session.contextId = world.executionContextId;
+          }
+          const hudContextId = session.contextId;
+          navGeneration = session.navigationGeneration ?? 0;
+          if (!isValidExecutionContextId(hudContextId)) {
+            if (!session.detaching && !this.stopped) this.scheduleSync(300);
+            return;
+          }
+          try {
+            await this.evaluateInIsolatedWorld(
+              session,
+              hudContextId,
+              navGeneration,
+              '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))',
+            );
+            await this.evaluateInIsolatedWorld(session, hudContextId, navGeneration, this.boot(session.url, session));
+            await this.evaluateInIsolatedWorld(
+              session,
+              hudContextId,
+              navGeneration,
+              `(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(hudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true))`,
+            );
+            session.languageMode = 'en';
+          } catch (err) {
+            if (err instanceof StaleExecutionContextError) {
+              if (!session.detaching && !this.stopped) this.scheduleSync(300);
+              return;
+            }
+            throw err;
+          }
+        });
+        session.updateChain = hudTransitionTask;
+        await hudTransitionTask;
+        if (shouldDetach) {
           this.markRemoteSessionDisconnected(session);
           await this.detach(session);
           this.pages.delete(id);
-          continue;
-        }
-        session.url = frame.url;
-        await this.ensureHudBridgeAttached(session);
-        await this.refreshRegistration(session);
-        let navGeneration = session.navigationGeneration ?? 0;
-        if (!isValidExecutionContextId(session.contextId)) {
-          const world = await session.cdp.send('Page.createIsolatedWorld', { frameId: frame.id, worldName: WORLD });
-          if ((session.navigationGeneration ?? 0) !== navGeneration || session.detaching || this.stopped) {
-            if (!session.detaching && !this.stopped) this.scheduleSync(300);
-            continue;
-          }
-          if (!isValidExecutionContextId(world?.executionContextId)) {
-            throw new Error(this.t('cdp.connection_closed'));
-          }
-          session.contextId = world.executionContextId;
-        }
-        const hudContextId = session.contextId;
-        navGeneration = session.navigationGeneration ?? 0;
-        if (!isValidExecutionContextId(hudContextId)) {
-          if (!session.detaching && !this.stopped) this.scheduleSync(300);
-          continue;
-        }
-        try {
-          await this.evaluateInIsolatedWorld(
-            session,
-            hudContextId,
-            navGeneration,
-            '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))',
-          );
-          await this.evaluateInIsolatedWorld(session, hudContextId, navGeneration, this.boot(session.url, session));
-          await this.evaluateInIsolatedWorld(
-            session,
-            hudContextId,
-            navGeneration,
-            `(globalThis.__GRAVITYBOX_ATTACH_HUD__?.(), globalThis.__GRAVITYBOX_HUD_V1__?.setLanguage?.(${JSON.stringify(hudLocale)}), globalThis.__GRAVITYBOX_HUD_V1__?.setEnabled?.(true))`,
-          );
-          session.languageMode = 'en';
-        } catch (err) {
-          if (err instanceof StaleExecutionContextError) {
-            if (!session.detaching && !this.stopped) this.scheduleSync(300);
-            continue;
-          }
-          throw err;
         }
       } catch {
         this.markRemoteSessionDisconnected(session);
@@ -1884,24 +1928,29 @@ export class Controller {
         if (session.detaching) continue;
         session.languageMode = undefined;
         try {
-          if (this.hudEnabled) {
-            await this.ensureHudBridgeAttached(session);
-          }
-          const resumeCtxId = session.contextId;
-          const resumeNavGen = session.navigationGeneration ?? 0;
-          if (isValidExecutionContextId(resumeCtxId)) {
-            await this.evaluateInIsolatedWorld(
-              session,
-              resumeCtxId,
-              resumeNavGen,
-              this.hudEnabled
-                ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
-                : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',
-            ).catch((err) => {
-              if (!(err instanceof StaleExecutionContextError)) throw err;
-            });
-          }
-          await this.refreshRegistration(session);
+          const resumePrepTask = session.updateChain.catch(() => {}).then(async () => {
+            if (session.detaching || this.stopped || this.pages.get(id) !== session) return;
+            if (this.hudEnabled) {
+              await this.ensureHudBridgeAttached(session);
+            }
+            const resumeCtxId = session.contextId;
+            const resumeNavGen = session.navigationGeneration ?? 0;
+            if (isValidExecutionContextId(resumeCtxId)) {
+              await this.evaluateInIsolatedWorld(
+                session,
+                resumeCtxId,
+                resumeNavGen,
+                this.hudEnabled
+                  ? '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.({keepHud:true}))'
+                  : '(globalThis.__GRAVITYBOX_PENDING_BOOT__?.cancel?.(),globalThis.__GRAVITYBOX_ENGINE_V1__?.dispose?.(),globalThis.__GRAVITYBOX_HUD_V1__?.dispose?.())',
+              ).catch((err) => {
+                if (!(err instanceof StaleExecutionContextError)) throw err;
+              });
+            }
+            await this.applyDocumentRegistration(session);
+          });
+          session.updateChain = resumePrepTask;
+          await resumePrepTask;
           await this.queueBootstrap(session, false);
         } catch {
           this.markRemoteSessionDisconnected(session);

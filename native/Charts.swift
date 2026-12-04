@@ -119,14 +119,19 @@ final class QuotaBarView: NSView {
         guard !normalized.isEmpty else { return "" }
         if normalized.localizedCaseInsensitiveContains("reset overdue"),
            normalized.localizedCaseInsensitiveContains("stale data") {
-            return "Overdue · Stale"
+            return "Stale · Overdue"
         }
         return normalized
     }
 
     private func applyResetTypography(for displayText: String) {
         let isCompactLong = displayText.count > 16 && (staleData || displayText.localizedCaseInsensitiveContains("overdue"))
-        resetLabel.font = .systemFont(ofSize: isCompactLong ? 9.5 : 10, weight: .regular)
+        resetLabel.font = .systemFont(ofSize: isCompactLong ? 9.5 : 10, weight: staleData ? .medium : .regular)
+        // 过期状态决定数字可信度，窄宽时优先保障「数据已过期 / Stale」完整展示不被截成单字
+        resetLabel.setContentCompressionResistancePriority(
+            NSLayoutConstraint.Priority(staleData ? 245 : 235),
+            for: .horizontal
+        )
     }
 
     private var leftStack: NSStackView!
@@ -216,11 +221,10 @@ final class QuotaBarView: NSView {
         self.rawResetText = normalizedReset
         let shownReset = Self.displayResetText(from: normalizedReset)
         resetLabel.stringValue = shownReset
-        applyResetTypography(for: shownReset)
         resetLabel.alignment = .right
         resetLabel.lineBreakMode = .byTruncatingTail
         resetLabel.setContentHuggingPriority(NSLayoutConstraint.Priority(230), for: .horizontal)
-        resetLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(235), for: .horizontal)
+        applyResetTypography(for: shownReset)
         resetLabel.isHidden = resetLabel.stringValue.isEmpty
 
         percentageLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -1132,6 +1136,56 @@ final class ModelDonutChartView: NSView {
         }
     }
 
+    /// 使用最大余额法将各片占比分配为整数百分比，避免独立四舍五入合计出现 101% / 99%。
+    /// - 极小非零片（原始占比 < 0.5%）返回 0（由调用方渲染为 `<1%`），其余各片按余额降序分配凑满目标整数和。
+    static func allocateRoundedPercentages(values: [Double], total: Double) -> [Int] {
+        guard !values.isEmpty, total > 0 else {
+            return Array(repeating: 0, count: values.count)
+        }
+        let raw = values.map { max(0.0, ($0 / total) * 100.0) }
+        let rawSum = raw.reduce(0.0, +)
+        let targetTotal = min(100, Int(round(rawSum)))
+        var floors = raw.map { val -> Int in
+            if val > 0 && val < 0.5 { return 0 }
+            return Int(floor(val))
+        }
+        var remainder = targetTotal - floors.reduce(0, +)
+        if remainder > 0 {
+            let ranked = raw.indices
+                .filter { raw[$0] >= 0.5 }
+                .sorted { lhs, rhs in
+                    let fl = raw[lhs] - floor(raw[lhs])
+                    let fr = raw[rhs] - floor(raw[rhs])
+                    if abs(fl - fr) > 1e-9 { return fl > fr }
+                    return values[lhs] > values[rhs]
+                }
+            if !ranked.isEmpty {
+                var i = 0
+                while remainder > 0 && i < ranked.count {
+                    floors[ranked[i]] += 1
+                    remainder -= 1
+                    i += 1
+                }
+            }
+        } else if remainder < 0 {
+            let ranked = raw.indices
+                .filter { floors[$0] > 1 }
+                .sorted { lhs, rhs in
+                    let fl = raw[lhs] - floor(raw[lhs])
+                    let fr = raw[rhs] - floor(raw[rhs])
+                    if abs(fl - fr) > 1e-9 { return fl < fr }
+                    return values[lhs] < values[rhs]
+                }
+            var i = 0
+            while remainder < 0 && i < ranked.count {
+                floors[ranked[i]] -= 1
+                remainder += 1
+                i += 1
+            }
+        }
+        return floors
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         let radius = min(bounds.width, bounds.height) / 2 - 8.5
@@ -1172,7 +1226,9 @@ final class ModelDonutChartView: NSView {
         if let hIdx = hoveredSliceIndex, validSlices.indices.contains(hIdx), sumUsd > 0 {
             let hSlice = validSlices[hIdx]
             activeUsd = hSlice.usd
-            let pct = Int(round((hSlice.usd / sumUsd) * 100.0))
+            let effectiveTotal = max(totalUsd, sumUsd)
+            let pcts = Self.allocateRoundedPercentages(values: validSlices.map(\.usd), total: effectiveTotal)
+            let pct = pcts.indices.contains(hIdx) ? pcts[hIdx] : Int(round((hSlice.usd / effectiveTotal) * 100.0))
             let pctText = (hSlice.usd > 0 && pct == 0) ? "<1" : "\(pct)"
             subLabelString = L10n.t("component.donut.share_pct", ["pct": pctText], fallback: "占比 \(pctText)%")
         } else {

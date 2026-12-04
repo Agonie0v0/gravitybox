@@ -212,9 +212,12 @@ async function acquireProcessLeaseInternal(
             }
             if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure;
             // Acquire/release the recovery lease through the same stale-owner protocol.
+            if (reclaimDepth >= MAX_RECLAIM_RECURSION_DEPTH) {
+              throw new Error(busyMessage);
+            }
             const remainingMs = deadline - Date.now();
             if (remainingMs <= 0) {
-              if (reclaimDepth >= MAX_RECLAIM_RECURSION_DEPTH || reclaimedLockRetryUsed) {
+              if (reclaimedLockRetryUsed) {
                 throw new Error(busyMessage);
               }
               const cleanup = await acquireProcessLeaseInternal(reclaimPath, 0, busyMessage, reclaimDepth + 1);

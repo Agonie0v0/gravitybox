@@ -478,6 +478,33 @@ try {
     assert.equal(unknownText.startsWith('Configure frobnicator widgets across orbital clusters.'), true);
     await main.evaluate('document.querySelector("#inline-combo-probe").remove()');
   });
+  await check('2.38.0 Cloud 权限、Gemini API 密钥内联组与运行环境密钥按钮完整汉化', async () => {
+    await main.evaluate(`document.body.insertAdjacentHTML('beforeend',
+      '<div id="v238-settings-probe" data-gravitybox-ui>' +
+        '<span id="cloud-perm-sub">Configure what the agent can do in local and cloud conversations. <a id="cloud-perm-link" href="https://example.com">Learn more</a>.</span>' +
+        '<div id="cloud-perm-desc">Controls permissions for cloud conversations.</div>' +
+        '<div id="gemini-key-sub"><span>Add <span><a id="gemini-key-link" href="https://aistudio.google.com/apikey">your Google AI Studio key</a></span> to use Gemini models at API pricing for chats on this computer.</span></div>' +
+        '<div id="env-desc">Configure global network secrets and environment variables for your cloud environments.</div>' +
+        '<button id="btn-add-secret">+ Add secret</button>' +
+        '<div id="empty-secret">No global network secrets saved yet.</div>' +
+        '<button id="btn-add-var">+ Add variable</button>' +
+        '<div id="empty-var">No global environment variables saved yet.</div>' +
+      '</div>'
+    )`);
+    await until(async () => await text(main, '#cloud-perm-sub') === '配置智能体在本地与云端对话中的操作权限。 了解更多。', 8000, 'cloud perm inline');
+    assert.equal(await main.evaluate('document.querySelector("#cloud-perm-link")?.textContent'), '了解更多');
+    assert.equal(await text(main, '#cloud-perm-desc'), '控制云端对话的权限。');
+    await until(async () => await text(main, '#gemini-key-sub') === '添加 您的 Google AI Studio 密钥，以按 API 计价在本机对话中使用 Gemini 模型。', 8000, 'gemini key inline');
+    assert.equal((await text(main, '#gemini-key-sub')).includes('to use Gemini models'), false);
+    assert.equal(await main.evaluate('document.querySelector("#gemini-key-link")?.textContent'), '您的 Google AI Studio 密钥');
+    assert.equal(await main.evaluate('document.querySelector("#gemini-key-link")?.getAttribute("href")'), 'https://aistudio.google.com/apikey');
+    await until(async () => await text(main, '#env-desc') === '为您的云端运行环境配置全局网络密钥和环境变量。', 8000, 'env desc');
+    assert.equal(await text(main, '#btn-add-secret'), '+ 添加密钥');
+    assert.equal(await text(main, '#empty-secret'), '尚未保存全局网络密钥。');
+    assert.equal(await text(main, '#btn-add-var'), '+ 添加变量');
+    assert.equal(await text(main, '#empty-var'), '尚未保存全局环境变量。');
+    await main.evaluate('document.querySelector("#v238-settings-probe").remove()');
+  });
   await check('%s/ICU 占位符不支持时明确披露（能力清单与候选标记）', async () => {
     const tree = await main.send('Page.getFrameTree');const context = await main.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-localization-v1' });
     const caps = await main.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.capabilities()', context.executionContextId);
@@ -3408,6 +3435,57 @@ ${engine}`,auth.executionContextId);assert.equal(await cdp.evaluate('!!globalThi
       assert.equal(await text(cdp, '#f236-blocker'), 'Review', 'feed-card-blocker 不得翻译');
       assert.equal(await text(cdp, '#f236-hosts'), 'Settings', 'credential-host-chips 不得翻译');
       assert.equal(await text(cdp, '#f236-mention'), 'Review', 'chat-mention-chip 不得翻译');
+      await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.dispose()', ctx.executionContextId);
+    } finally {
+      cdp?.close();
+      if (target?.targetId) await browserCommand('Target.closeTarget', { targetId: target.targetId }).catch(error => { chromeErrors += '\nTarget cleanup: ' + error.message; });
+    }
+  });
+  await check('Antigravity 2.38.0: Workspace Trust 路径/思考正文/实时浏览器地址/自动化命令/OAuth 回调保护与新增词条模板翻译', async () => {
+    let target, cdp;
+    try {
+      ({ target, cdp } = await openIsolatedPage('/'));
+      const tree = await cdp.send('Page.getFrameTree');
+      const ctx = await cdp.send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'GRAVITYBOX-238-test' });
+      const [baseDict, engine] = await Promise.all([
+        readFile(join(root, 'dict/base.json'), 'utf8').then((s) => JSON.parse(s)),
+        readFile(join(root, 'dist/engine.js'), 'utf8'),
+      ]);
+      await cdp.evaluate(`document.body.innerHTML = ${JSON.stringify(
+        '<div id="v238-fixture" data-gravitybox-ui>' +
+          '<button id="v238-import-chrome" type="button">Import from Chrome</button>' +
+          '<h2 id="v238-banked-title">Banked Resets</h2>' +
+          '<button id="v238-stay-restricted" type="button">Stay restricted</button>' +
+          '<button id="v238-take-control" type="button">Take control</button>' +
+          '<span id="v238-uploading-inline">Uploading <strong>my-skill</strong>...</span>' +
+          '<button id="v238-use-banked" type="button">Use banked reset (2 left)</button>' +
+          '<ul data-testid="workspace-trust-folder-list">' +
+            '<li id="v238-trust-folder" data-testid="workspace-trust-folder">Settings</li>' +
+          '</ul>' +
+          '<div id="v238-thinking-body" data-testid="session-live-thinking-body">Continue</div>' +
+          '<div id="v238-browser-addr" data-testid="live-browser-tab-address">Review</div>' +
+          '<p id="v238-auto-cmd" data-testid="automation-command-text">Settings</p>' +
+          '<code id="v238-oauth-uri" data-testid="dynamic-oauth-callback-uri">Cancel</code>' +
+        '</div>'
+      )}`);
+      await cdp.evaluate(
+        `globalThis.__GRAVITYBOX_BOOT__=${JSON.stringify({ origin, path: '/', dictionary: { schema: 1, version: '238-test', entries: baseDict } })};\n${engine}`,
+        ctx.executionContextId
+      );
+      await until(async () =>
+        (await text(cdp, '#v238-import-chrome')) === '从 Chrome 导入' &&
+        (await text(cdp, '#v238-banked-title')) === '备用重置次数' &&
+        (await text(cdp, '#v238-stay-restricted')) === '保持受限模式' &&
+        (await text(cdp, '#v238-take-control')) === '接管控制' &&
+        (await text(cdp, '#v238-uploading-inline')) === '正在上传 my-skill...' &&
+        (await text(cdp, '#v238-use-banked')) === '使用备用重置（剩余 2 次）'
+      , 8000, '2.38.0 strings, inline group, and template translated');
+
+      assert.equal(await text(cdp, '#v238-trust-folder'), 'Settings', 'workspace-trust-folder 不得翻译');
+      assert.equal(await text(cdp, '#v238-thinking-body'), 'Continue', 'session-live-thinking-body 不得翻译');
+      assert.equal(await text(cdp, '#v238-browser-addr'), 'Review', 'live-browser-tab-address 不得翻译');
+      assert.equal(await text(cdp, '#v238-auto-cmd'), 'Settings', 'automation-command-text 不得翻译');
+      assert.equal(await text(cdp, '#v238-oauth-uri'), 'Cancel', 'dynamic-oauth-callback-uri 不得翻译');
       await cdp.evaluate('globalThis.__GRAVITYBOX_ENGINE_V1__.dispose()', ctx.executionContextId);
     } finally {
       cdp?.close();

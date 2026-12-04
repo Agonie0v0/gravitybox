@@ -41,6 +41,8 @@ export interface QuotaContractView {
   refreshComplete: boolean | null;
   refreshMessage: string;
   standbyMode: string | null;
+  argonPooledInFamily?: string | null;
+  carbonPooledInFamily?: string | null;
 }
 
 const ORCHESTRATOR_RE = /^orchestrator(?:[-_].+|\s*\([^)]*\)|\s+.+)?$/i;
@@ -182,7 +184,7 @@ function buildResetText(
     : localizeCountdown(resetCountdown, locale);
   if (effectiveStale) {
     const staleWord = translate(locale, 'quota.stale_data');
-    return countdown ? `${countdown} · ${staleWord}` : staleWord;
+    return countdown ? `${staleWord} · ${countdown}` : staleWord;
   }
   return countdown;
 }
@@ -420,6 +422,17 @@ export function parseQuotaContract(
   const refreshComplete = typeof refreshState?.complete === 'boolean' ? refreshState.complete : null;
   const refreshMessage = String(refreshState?.error ?? refreshState?.message ?? '').trim();
 
+  const argonObj = asObj(raw.argonStatus) ?? asObj(nested?.argonStatus);
+  const carbonObj = asObj(raw.carbonStatus) ?? asObj(nested?.carbonStatus);
+  const argonPooledInFamily =
+    String(argonObj?.mode ?? '').trim().toLowerCase() === 'unified'
+      ? String(argonObj?.pooledInFamily ?? '').trim().toLowerCase() || null
+      : null;
+  const carbonPooledInFamily =
+    String(carbonObj?.mode ?? '').trim().toLowerCase() === 'unified'
+      ? String(carbonObj?.pooledInFamily ?? '').trim().toLowerCase() || null
+      : null;
+
   return {
     hasContract: displayGroups.length > 0 || familyWindows !== null,
     displayGroups: [...coreGroups, ...standaloneGroups],
@@ -429,6 +442,8 @@ export function parseQuotaContract(
     refreshComplete,
     refreshMessage,
     standbyMode,
+    argonPooledInFamily,
+    carbonPooledInFamily,
   };
 }
 

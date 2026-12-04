@@ -216,6 +216,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
             let mut timeout_ms: u64 = 8000;
             let mut confirm_background_exit = false;
             let mut grace_ms: u64 = 2500;
+            let mut include_detached_daemons = false;
             while let Some(arg) = iter.next() {
                 if let Some(v) = parse_flag_value("--prefix", &arg, &mut iter)? {
                     prefixes.push(v);
@@ -233,6 +234,12 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                     confirm_background_exit = true;
                 } else if arg == "--confirm-background-exit=false" {
                     confirm_background_exit = false;
+                } else if arg == "--include-detached-daemons"
+                    || arg == "--include-detached-daemons=true"
+                {
+                    include_detached_daemons = true;
+                } else if arg == "--include-detached-daemons=false" {
+                    include_detached_daemons = false;
                 } else {
                     return Err(HelperError::invalid_args(
                         "unknown argument for app-graceful-close",
@@ -246,6 +253,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                 timeout_ms,
                 confirm_background_exit,
                 grace_ms,
+                include_detached_daemons,
             };
             let resp = process::app_graceful_close(&prefixes, opts)?;
             emit_json(&resp);

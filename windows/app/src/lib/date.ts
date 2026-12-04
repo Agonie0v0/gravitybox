@@ -99,13 +99,34 @@ export const CUSTOM_DATE_PRESETS = [
 
 export type CustomDatePreset = (typeof CUSTOM_DATE_PRESETS)[number];
 
+export function getSystemFirstWeekday(): 0 | 1 {
+  try {
+    const tag =
+      (typeof navigator !== 'undefined' && navigator.language) ||
+      Intl.DateTimeFormat().resolvedOptions().locale;
+    if (tag && typeof Intl.Locale === 'function') {
+      const loc = new Intl.Locale(tag) as Intl.Locale & {
+        getWeekInfo?: () => { firstDay?: number };
+        weekInfo?: { firstDay?: number };
+      };
+      const info = typeof loc.getWeekInfo === 'function' ? loc.getWeekInfo() : loc.weekInfo;
+      if (info && typeof info.firstDay === 'number') {
+        return info.firstDay === 7 ? 0 : 1;
+      }
+    }
+  } catch {
+    // Fallback to ISO Monday when Intl weekInfo is unavailable
+  }
+  return 1;
+}
+
 export function getCustomDatePresetRange(
   preset: CustomDatePreset,
   reference: Date = new Date(),
-  locale: ResolvedLocale = 'zh-Hans',
+  _locale: ResolvedLocale = 'zh-Hans',
+  firstDayOfWeek: 0 | 1 = getSystemFirstWeekday(),
 ): { start: string; end: string } {
   const today = new Date(reference.getFullYear(), reference.getMonth(), reference.getDate(), 12, 0, 0, 0);
-  const firstDayOfWeek = locale === 'en' ? 0 : 1;
   const weekOffset = (today.getDay() - firstDayOfWeek + 7) % 7;
   if (preset === 'this_week') {
     const start = new Date(today.getFullYear(), today.getMonth(), today.getDate() - weekOffset, 12, 0, 0, 0);

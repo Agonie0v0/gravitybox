@@ -73,7 +73,7 @@ export class Tasks {
     if (!current) return false;
     if (id && id !== current.task.id) return false;
     if (current.task.cancellable === false) return false;
-    current.abort.abort(new Error(bt('tasks.abort_reason')));
+    current.abort.abort(new DOMException(bt('tasks.abort_reason'), 'AbortError'));
     return true;
   }
   async stop() { this.cancel(); await this.current?.work?.catch(() => {}); await this.chain.catch(() => {}); }

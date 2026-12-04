@@ -151,7 +151,7 @@ enum UsageCsvExporter {
 
     private static func formatDecimal(_ value: Double?, places: Int) -> String {
         guard let v = value, v.isFinite else { return "" }
-        return String(format: "%.\(places)f", v)
+        return String(format: "%.\(places)f", locale: Locale(identifier: "en_US_POSIX"), v)
     }
 
     static func buildUsageSummaryCsv(
@@ -766,7 +766,9 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
     let emptyTitle = text(L10n.t("usage_log.loading_rows"), size: 13, weight: .medium, color: Design.secondary)
     let emptyIcon = NSImageView()
     // F08: filtered/searched empty results get an explicit way back instead of a contradictory footer.
-    let clearFiltersButton = button(L10n.t("usage_log.clear_filters"), target: nil, action: #selector(clearFilters))
+    let clearSearchButton = button(L10n.t("usage_log.clear_search"), target: nil, action: #selector(clearSearchOnly))
+    let clearFiltersButton = button(L10n.t("usage_log.clear_all_filters"), target: nil, action: #selector(clearFilters))
+    let emptyActionsRow = NSStackView()
     let emptyView = NSView()
     var snapshotID: String?
     var loading = false
@@ -787,6 +789,8 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
     var customStartSec: Int?
     var customEndExclusiveSec: Int?
     var customRangeLabel: String?
+    var localizedCustomRangeLabelProvider: (() -> String?)?
+    var hasInheritedCustomRange = false
     var usingCustomRange = false
     private var availableEnvironments: [[String: Any]] = []
     private var availableAccounts: [[String: Any]] = []
@@ -841,9 +845,11 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         customEndDate: String? = nil,
         customStartSec: Int? = nil,
         customEndExclusiveSec: Int? = nil,
-        customRangeLabel: String? = nil
+        customRangeLabel: String? = nil,
+        localizedCustomRangeLabelProvider: (() -> String?)? = nil
     ) {
         self.app = app
+        self.localizedCustomRangeLabelProvider = localizedCustomRangeLabelProvider
         let inheritedEnv = environmentId ?? (app.usagePage?.selectedEnvironmentId ?? app.usageFilterScope.rawEnvironmentId)
         let trimmedEnv = inheritedEnv.trimmingCharacters(in: .whitespacesAndNewlines)
         self.selectedEnvironmentId = trimmedEnv.isEmpty ? "all" : trimmedEnv
@@ -859,16 +865,19 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             self.customStartSec = sSec
             self.customEndExclusiveSec = eSec
             self.customRangeLabel = labelTrimmed.isEmpty ? nil : labelTrimmed
+            self.hasInheritedCustomRange = true
             self.usingCustomRange = true
             customRangeBadge.title = !labelTrimmed.isEmpty ? labelTrimmed : "\(s) – \(e)"
             customRangeBadge.isHidden = false
         } else if selected == "custom", !s.isEmpty, !e.isEmpty {
             self.customStartDate = s
             self.customEndDate = e
+            self.hasInheritedCustomRange = true
             self.usingCustomRange = true
             customRangeBadge.title = "\(s) – \(e)"
             customRangeBadge.isHidden = false
         } else {
+            self.hasInheritedCustomRange = false
             self.usingCustomRange = false
             customRangeBadge.isHidden = true
         }
@@ -952,10 +961,21 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         emptyIcon.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([emptyIcon.widthAnchor.constraint(equalToConstant: 24), emptyIcon.heightAnchor.constraint(equalToConstant: 24)])
         emptyTitle.alignment = .center
+        clearSearchButton.target = self
+        clearSearchButton.setAccessibilityLabel(L10n.t("usage_log.clear_search"))
+        clearSearchButton.isHidden = true
         clearFiltersButton.target = self
-        clearFiltersButton.setAccessibilityLabel(L10n.t("usage_log.clear_filters_a11y"))
+        clearFiltersButton.setAccessibilityLabel(L10n.t("usage_log.clear_all_filters"))
         clearFiltersButton.isHidden = true
-        let empty = vertical([emptyIcon, emptyTitle, clearFiltersButton], spacing: 10); empty.alignment = .centerX
+        emptyActionsRow.orientation = .horizontal
+        emptyActionsRow.alignment = .centerY
+        emptyActionsRow.spacing = 8
+        emptyActionsRow.detachesHiddenViews = true
+        emptyActionsRow.translatesAutoresizingMaskIntoConstraints = false
+        emptyActionsRow.addArrangedSubview(clearSearchButton)
+        emptyActionsRow.addArrangedSubview(clearFiltersButton)
+        emptyActionsRow.isHidden = true
+        let empty = vertical([emptyIcon, emptyTitle, emptyActionsRow], spacing: 10); empty.alignment = .centerX
         emptyView.addSubview(empty); empty.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([empty.centerXAnchor.constraint(equalTo:emptyView.centerXAnchor),empty.centerYAnchor.constraint(equalTo:emptyView.centerYAnchor),empty.leadingAnchor.constraint(greaterThanOrEqualTo:emptyView.leadingAnchor,constant:20),empty.trailingAnchor.constraint(lessThanOrEqualTo:emptyView.trailingAnchor,constant:-20)])
         listHost.addSubview(emptyView); pin(emptyView,to:listHost)
@@ -1018,7 +1038,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                 guard let self, !self.closed else { return }
                 self.syncFilterControls()
                 if let err = self.lastReadErrorMessage {
-                    let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                    let safeErr = self.app?.maskSensitiveText(err) ?? AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
                     self.status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr])
                 }
                 self.table.reloadData()
@@ -1035,11 +1055,22 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         search.placeholderString = L10n.t("usage_log.search_placeholder")
         search.setAccessibilityLabel(L10n.t("usage_log.search_a11y"))
         var labels = [L10n.t("usage.period.today"), L10n.t("usage.period.7d"), L10n.t("usage.period.30d"), L10n.t("usage.period.all")]
-        if usingCustomRange {
+        if hasInheritedCustomRange {
             labels.append(L10n.t("usage.period.custom"))
         }
         for (idx, lbl) in labels.enumerated() where idx < period.segmentCount {
             period.setLabel(lbl, forSegment: idx)
+        }
+        if hasInheritedCustomRange {
+            if let refreshed = localizedCustomRangeLabelProvider?()?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !refreshed.isEmpty {
+                customRangeLabel = refreshed
+                customRangeBadge.title = refreshed
+            } else if let s = customStartDate, let e = customEndDate, !s.isEmpty, !e.isEmpty,
+                      (customRangeLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                customRangeBadge.title = "\(s) – \(e)"
+            }
+            customRangeBadge.invalidateIntrinsicContentSize()
         }
         refreshButton.title = L10n.t("common.refresh")
         refreshButton.invalidateIntrinsicContentSize()
@@ -1052,8 +1083,10 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         previous.title = L10n.t("usage_log.prev_page")
         next.title = L10n.t("usage_log.next_page")
         closeButtonRef.title = L10n.t("usage_log.done")
-        clearFiltersButton.title = L10n.t("usage_log.clear_filters")
-        clearFiltersButton.setAccessibilityLabel(L10n.t("usage_log.clear_filters_a11y"))
+        clearSearchButton.title = L10n.t("usage_log.clear_search")
+        clearSearchButton.setAccessibilityLabel(L10n.t("usage_log.clear_search"))
+        clearFiltersButton.title = L10n.t("usage_log.clear_all_filters")
+        clearFiltersButton.setAccessibilityLabel(L10n.t("usage_log.clear_all_filters"))
         pageNumber.setAccessibilityLabel(L10n.t("usage_log.page_a11y"))
         if !listScopeFromBackend && !listScope.isEmpty {
             listScope = L10n.t("usage_log.scope.default")
@@ -1063,7 +1096,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         if loading {
             status.stringValue = L10n.t("usage_log.loading")
         } else if let err = lastReadErrorMessage {
-            let safeErr = AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+            let safeErr = app?.maskSensitiveText(err) ?? AccountIdentity.maskEmailsInText(err, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
             status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr])
         } else if rows.isEmpty {
             if filterActive {
@@ -1213,26 +1246,24 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
         }
         snapshotID = nil; closed = true; requestRevision += 1; searchDebounce?.cancel(); sheet.sheetParent?.endSheet(sheet) }
     @objc func periodChanged() {
-        if usingCustomRange {
-            if period.selectedSegment == 4 {
-                return
-            }
-            let nextIndex = max(0, min(periods.count - 1, period.selectedSegment))
-            usingCustomRange = false
-            customRangeBadge.isHidden = true
-            period.updateSegments(
-                labels: [
-                    L10n.t("usage.period.today"),
-                    L10n.t("usage.period.7d"),
-                    L10n.t("usage.period.30d"),
-                    L10n.t("usage.period.all")
-                ],
-                selectedIndex: nextIndex,
-                animated: false
-            )
+        let selectedIdx = period.selectedSegment
+        let nextUsingCustom = hasInheritedCustomRange && selectedIdx == 4
+        if nextUsingCustom {
+            guard !usingCustomRange else { return }
+            usingCustomRange = true
+            customRangeBadge.isHidden = false
             if let snapshotID { app?.bridge.send(["command": "usage_snapshot_release", "snapshotId": snapshotID]) { _ in } }
             snapshotID = nil
             syncFilterControls()
+        } else if usingCustomRange {
+            usingCustomRange = false
+            customRangeBadge.isHidden = true
+            if let snapshotID { app?.bridge.send(["command": "usage_snapshot_release", "snapshotId": snapshotID]) { _ in } }
+            snapshotID = nil
+            syncFilterControls()
+        } else {
+            if let snapshotID { app?.bridge.send(["command": "usage_snapshot_release", "snapshotId": snapshotID]) { _ in } }
+            snapshotID = nil
         }
         offset = 0
         fetch()
@@ -1328,12 +1359,25 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
     }
     @objc func previousPage() { offset = max(0, offset - 200); fetch() }
     @objc func nextPage() { offset += 200; fetch() }
-    /// F08: true when a search term is narrowing the list (period is part of the query too but the
-    /// page always has a period; the confusing empty footer came from the text search).
-    var filterActive: Bool {
+    var hasSearchQuery: Bool {
         !search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || selectedEnvironmentId != "all"
-            || selectedAccountId != "all"
+    }
+
+    var hasScopeFilter: Bool {
+        selectedEnvironmentId != "all" || selectedAccountId != "all"
+    }
+
+    /// F08: true when a search term or scope filter is narrowing the list.
+    var filterActive: Bool {
+        hasSearchQuery || hasScopeFilter
+    }
+
+    /// 仅清除搜索词，保留当前账号和环境范围（防止误扩大列表与导出范围）。
+    @objc func clearSearchOnly() {
+        searchDebounce?.cancel()
+        search.stringValue = ""
+        offset = 0
+        fetch()
     }
 
     @objc func clearFilters() {
@@ -1412,7 +1456,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             case .failure(let error):
                 self.snapshotID = nil
                 self.lastReadErrorMessage = error.localizedDescription
-                let safeErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                let safeErr = activeApp.maskSensitiveText(error.localizedDescription)
                 self.rows = []; self.table.reloadData(); self.status.stringValue = L10n.t("usage_log.status.read_failed", ["error": safeErr]); self.status.textColor = accessibleDangerColor(); self.emptyTitle.stringValue = L10n.t("usage_log.empty.failed"); self.updateEmptyState(failed:true)
             case .success(let value):
                 let retPeriod = (value["period"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1546,7 +1590,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                     writer = created
                     self.activeExportWriter = created
                 } catch {
-                    let safeErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                    let safeErr = currentApp.maskSensitiveText(error.localizedDescription)
                     self.status.stringValue = L10n.t("usage_log.export.failed", ["error": safeErr])
                     self.status.textColor = accessibleDangerColor()
                     return
@@ -1663,7 +1707,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                     }
                     switch result {
                     case .failure(let error):
-                        let safeErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                        let safeErr = liveApp.maskSensitiveText(error.localizedDescription)
                         finishExport(errorMsg: L10n.t("usage_log.export.failed", ["error": safeErr]), abortStream: true)
                     case .success(let value):
                         let retPeriod = (value["period"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1780,7 +1824,7 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
                                     }
                                     switch writeResult {
                                     case .failure(let err):
-                                        let safeErr = AccountIdentity.maskEmailsInText(err.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                                        let safeErr = liveApp.maskSensitiveText(err.localizedDescription)
                                         finishExport(errorMsg: L10n.t("usage_log.export.failed", ["error": safeErr]), abortStream: true)
                                     case .success:
                                         writtenCount = nextCount
@@ -1894,7 +1938,12 @@ final class UsageLogController: NSObject, NSTableViewDataSource, NSTableViewDele
             emptyTitle.stringValue = L10n.t("usage_log.empty.none")
         }
         emptyIcon.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-        clearFiltersButton.isHidden = !filterActive || failed || loading
+        let showActions = filterActive && !failed && !loading
+        let showClearSearch = showActions && hasSearchQuery
+        let showClearAll = showActions && hasScopeFilter
+        clearSearchButton.isHidden = !showClearSearch
+        clearFiltersButton.isHidden = !showClearAll
+        emptyActionsRow.isHidden = !showActions
     }
     private static func isSshEventRow(_ row: [String: Any]) -> Bool {
         let rawEnvKind = ((row["environment_kind"] as? String) ?? (row["environmentKind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

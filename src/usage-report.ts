@@ -553,10 +553,12 @@ export function buildUsageSummaryReport(input: BuildUsageReportInput): TokenUsag
     }
   }
   if (customRange?.isExactTimestamp && customRange.useHourly && customHourlyMap) {
-    const firstHourSec = Math.floor(customRange.startSec / 3600) * 3600;
-    const lastHourSec = Math.floor(Math.max(customRange.startSec, customRange.endExclusiveSec - 1) / 3600) * 3600;
+    // 15-minute buckets (900s) align cleanly with half-hour/45m timezones and 30m DST shifts (matching usage-aggregate.ts).
+    const firstBucketSec = Math.floor(customRange.startSec / 900) * 900;
+    const lastAllowedSec = Math.max(customRange.startSec, customRange.endExclusiveSec - 1);
     const maxSlots = 48;
-    for (let ts = firstHourSec, count = 0; ts <= lastHourSec && count < maxSlots; ts += 3600, count++) {
+    const maxSteps = maxSlots * 4 + 4;
+    for (let ts = firstBucketSec, step = 0; ts <= lastAllowedSec && customHourlyMap.size < maxSlots && step < maxSteps; ts += 900, step++) {
       const d = new Date(ts * 1000);
       const key = `${formatLocalDate(d)} ${String(d.getHours()).padStart(2, '0')}:00`;
       if (!customHourlyMap.has(key)) {

@@ -48,7 +48,7 @@ export function isManualOnlyQuotaRefreshConfiguredFor(
 export { mergeLiveQuotaWithSaved, normalizeSubscriptionTier, projectQuotaContract };
 import { CacheMaintenance } from './maintenance.js';
 import { mkdir, lstat, chmod, readFile, readdir, writeFile } from 'node:fs/promises';
-import { realpathSync, readFileSync } from 'node:fs';
+import { realpathSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { createServer, createConnection } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { homedir } from 'node:os';
@@ -896,7 +896,8 @@ async function run() {
   else if (typeof configuredAutoPricingSync === 'boolean') usageManager.setAutoRemotePricingSync(configuredAutoPricingSync);
   await usageManager.hydratePricingCatalog().catch(() => {});
   await (async () => {
-    const listRes = await accountsManager.listAccounts().catch(() => null);
+    const startupLive = await probeLiveCached({ identityOnly: true }).catch(() => null);
+    const listRes = await accountsManager.listAccounts({ liveEmailHint: startupLive?.email ?? null }).catch(() => null);
     for (const acc of listRes?.accounts ?? []) {
       if (acc.quota?.models?.length) {
         registerObservedModelsFromSource(acc.quota.models);
@@ -957,6 +958,7 @@ async function run() {
   let periodicDictionarySyncTimer: ReturnType<typeof setInterval> | undefined;
   let startupQuotaRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   let periodicQuotaRefreshTimer: ReturnType<typeof setInterval> | undefined;
+  let configFileWatcher: FSWatcher | undefined;
   let periodicRemoteSyncTimer: ReturnType<typeof setInterval> | undefined;
   try {
   // Preserve the original config once before migrating the retired channel.
@@ -1096,6 +1098,7 @@ async function run() {
     if (!Number.isInteger(port) || !origin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error(bt('main.fixture_invalid'));
     fixture = { port, origin };
   }
+  let autoQuotaRefreshEpoch = 0;
   const expiredWindowRefreshAt = new Map<string, number>();
   function scheduleExpiredQuotaCorrection(targetId: string | null, quota: QuotaData | null | undefined, nowMs: number = Date.now()): void {
     if (stopping || fixture || !isAutoQuotaRefreshEnabled()) return;
@@ -1104,11 +1107,16 @@ async function run() {
     const lastAttempt = expiredWindowRefreshAt.get(key) ?? 0;
     if (nowMs - lastAttempt < 60_000) return;
     expiredWindowRefreshAt.set(key, nowMs);
+    const scheduledEpoch = autoQuotaRefreshEpoch;
+    const shouldContinue = () => !stopping && isAutoQuotaRefreshEnabled() && autoQuotaRefreshEpoch === scheduledEpoch;
     if (targetId) {
-      void accountsManager.refreshQuota(targetId).catch(() => {});
+      void accountsManager.refreshQuota(targetId, globalThis.fetch, { shouldContinue }).catch(() => {});
     } else {
       void accountsManager.probeLiveLanguageServer(globalThis.fetch, { forceRefresh: true })
-        .then(res => persistLiveIdeModelsIfPresent(res))
+        .then(res => {
+          if (!shouldContinue()) return;
+          return persistLiveIdeModelsIfPresent(res);
+        })
         .catch(() => {});
     }
   }
@@ -1410,7 +1418,15 @@ async function run() {
     environmentId?: string;
     nonBlocking?: boolean;
     nowMs?: number;
+    shouldContinue?: () => boolean;
   }): Promise<RemoteSessionState[]> {
+    const isExplicitManualForce = options?.force === true && !options?.shouldContinue;
+    const isAllowedToProbeQuota = () => {
+      if (stopping) return false;
+      if (options?.shouldContinue && !options.shouldContinue()) return false;
+      if (!isExplicitManualForce && !isAutoQuotaRefreshEnabled()) return false;
+      return true;
+    };
     const index = await accountsManager.loadIndex().catch(() => null);
     if (index?.accounts) {
       refreshCachedAccountIds(index.accounts);
@@ -1425,24 +1441,38 @@ async function run() {
       accountsManager.getAccountQuotaOverview({ quota }, { nowMs });
 
     const nowMs = options?.nowMs ?? Date.now();
+    if (options?.shouldContinue && !options.shouldContinue()) {
+      return controller.getRemoteSessionsSnapshot(nowMs);
+    }
+    const resolveSshAutoRefreshIntervalMs = (): number => {
+      const minutes = accountsManager.getConfiguredQuotaRefreshMinutes();
+      if (!isAutoQuotaRefreshMinutes(minutes)) return 0;
+      const cooldownMs = minutes * 60_000;
+      const staleMs = accountsManager.getConfiguredQuotaStaleSeconds() * 1000;
+      return Math.max(30_000, Math.min(cooldownMs, staleMs));
+    };
     const autoRefreshEnabled = isAutoQuotaRefreshEnabled();
-    const includeQuota = options?.force === true || autoRefreshEnabled;
+    const sshAutoRefreshIntervalMs = autoRefreshEnabled ? resolveSshAutoRefreshIntervalMs() : 0;
+    const includeQuota = options?.force === true ? isAllowedToProbeQuota() : autoRefreshEnabled;
+    const quotaGuard = includeQuota && !isExplicitManualForce ? isAllowedToProbeQuota : options?.shouldContinue;
     let sessions: RemoteSessionState[];
     if (options?.nonBlocking) {
       sessions = controller.getRemoteSessionsSnapshot(nowMs);
       const needsBgProbe = sessions.some(
         s => s.state === 'connected' && (autoRefreshEnabled
-          ? (!s.observedAt || nowMs - s.observedAt >= 30_000)
+          ? (!s.observedAt || nowMs - s.observedAt >= sshAutoRefreshIntervalMs)
           : !s.observedAt && !s.initialProbeAttempted)
       );
       if (needsBgProbe) {
         void controller.probeRemoteSessions({
           onlyUnobserved: !autoRefreshEnabled,
           includeQuota: autoRefreshEnabled,
+          ...(autoRefreshEnabled ? { cacheTtlMs: sshAutoRefreshIntervalMs } : {}),
           matchAccountId,
           getQuotaOverview,
+          ...(quotaGuard ? { shouldContinue: quotaGuard } : {}),
         }).then(probed => {
-          if (!autoRefreshEnabled) return;
+          if (!autoRefreshEnabled || (quotaGuard && !quotaGuard())) return;
           for (const s of probed) {
             if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
               void accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
@@ -1451,16 +1481,21 @@ async function run() {
         }).catch(() => {});
       }
     } else {
+      if (options?.force === true && !isAllowedToProbeQuota()) {
+        return controller.getRemoteSessionsSnapshot(nowMs);
+      }
       sessions = await controller.probeRemoteSessions({
         force: options?.force,
         onlyUnobserved: !options?.force && !autoRefreshEnabled,
         includeQuota,
+        ...(includeQuota && sshAutoRefreshIntervalMs > 0 ? { cacheTtlMs: sshAutoRefreshIntervalMs } : {}),
         remoteKey: options?.remoteKey,
         environmentId: options?.environmentId,
         matchAccountId,
         getQuotaOverview,
+        ...(quotaGuard ? { shouldContinue: quotaGuard } : {}),
       });
-      if (includeQuota) {
+      if (includeQuota && (!quotaGuard || quotaGuard())) {
         for (const s of sessions) {
           if (s.state === 'connected' && s.quota?.models?.length && s.matchedLocalAccountId) {
             await accountsManager.syncRemoteObservedQuota(s.matchedLocalAccountId, s.quota, s.tier).catch(() => null);
@@ -1481,6 +1516,7 @@ async function run() {
     remoteKey?: string;
     environmentId?: string;
     nonBlocking?: boolean;
+    shouldContinue?: () => boolean;
   }): Promise<Record<string, unknown>[]> {
     const nowMs = Date.now();
     const sessions = await refreshRemoteSessionsSnapshot({ ...options, nowMs });
@@ -1519,20 +1555,30 @@ async function run() {
   store.on('invalid', message => controller.dictionaryError(String(message)));
   store.on('valid', () => controller.dictionaryError());
   let commandChain = Promise.resolve(); const ipcMetrics = { statusRequests: 0, taskPayloadReplies: 0 };
-  const startQuotaRefreshTask = () => tasks.begin('quota-refresh', bt('main.task.quota_refresh_title'), async (signal, progress, _commit) => {
+  const startQuotaRefreshTask = (taskOptions?: { shouldContinue?: () => boolean }) => tasks.begin('quota-refresh', bt('main.task.quota_refresh_title'), async (signal, progress, _commit) => {
+    const guard = taskOptions?.shouldContinue;
+    if (guard && !guard()) {
+      return {
+        summary: { message: bt('main.task.quota_refresh_ok', { total: 0, incompletePart: '', stalePart: '' }), updatedCount: 0, failures: [], incomplete: 0, skippedStandby: 0 },
+      };
+    }
     const remoteProbePromise = controller.getRemoteSessionsSnapshot().some(s => s.state !== 'disconnected')
-      ? buildRemoteSessionsPayload({ force: true }).catch(() => [] as Record<string, unknown>[])
+      ? buildRemoteSessionsPayload({ force: true, ...(guard ? { shouldContinue: guard } : {}) }).catch(() => [] as Record<string, unknown>[])
       : Promise.resolve([] as Record<string, unknown>[]);
+    const localRefreshPromise = (guard && !guard())
+      ? Promise.resolve({ accounts: [] as Account[], failures: [] as Array<{ id: string; error: string }>, skippedStandby: 0 })
+      : accountsManager.refreshAllQuotas(globalThis.fetch, {
+          signal,
+          ...(guard ? { shouldContinue: guard } : {}),
+          onAccountUpdated: (account, done, total) => {
+            if (account?.quota?.models?.length) {
+              registerObservedModelsFromSource(account.quota.models);
+            }
+            progress(done, total);
+          },
+        });
     const [result] = await Promise.all([
-      accountsManager.refreshAllQuotas(globalThis.fetch, {
-        signal,
-        onAccountUpdated: (account, done, total) => {
-          if (account?.quota?.models?.length) {
-            registerObservedModelsFromSource(account.quota.models);
-          }
-          progress(done, total);
-        },
-      }),
+      localRefreshPromise,
       remoteProbePromise,
     ]);
     if (controller.getRemoteSessionsSnapshot().length > 0) {
@@ -1586,8 +1632,9 @@ async function run() {
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
     if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
     if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
-    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
-    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (startupQuotaRefreshTimer) { clearTimeout(startupQuotaRefreshTimer); startupQuotaRefreshTimer = undefined; }
+    if (periodicQuotaRefreshTimer) { clearInterval(periodicQuotaRefreshTimer); periodicQuotaRefreshTimer = undefined; }
+    if (configFileWatcher) { try { configFileWatcher.close(); } catch {} configFileWatcher = undefined; }
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
     try { serverHandle?.close(); } catch {}
     shutdownPromise = (async () => {
@@ -1676,6 +1723,7 @@ async function run() {
       if (command === 'ping') { reply({ ok: true, pid: process.pid }); return; }
       if (command === 'status') {
         ipcMetrics.statusRequests++;
+        syncAutoQuotaRefreshTimers();
         (async () => {
           let activeAccountEmail = '';
           let activeFiveHourQuota: number | null = null;
@@ -2348,11 +2396,14 @@ async function run() {
           if(command==='api_pricing_revalue'){const mode = parsed.mode === 'unpriced_only' ? 'unpriced_only' : 'force_all';reply({ok:true,...await usageManager.revalueHistory(parsed.confirm===true, { mode, previewId: typeof parsed.previewId === 'string' ? parsed.previewId : undefined })});return;}
           if(command==='api_pricing_revalue_rollback'){reply({ok:true,...await usageManager.restoreRevalueHistory(String(parsed.previewId ?? ''),parsed.confirm===true)});return;}
           if(command==='pricing_sync_set'){await atomicJson(join(stateDir, 'pricing-preferences.json'), {enabled:parsed.enabled===true});usageManager.setAutoRemotePricingSync(parsed.enabled===true);if(parsed.enabled===true)maybeScheduleAutoPricingSync('enabled');reply({ok:true});return;}
-          if(command==='pricing_sync_check'){
-            if(parsed.feedUrl!==undefined&&typeof parsed.feedUrl!=='string')throw new Error(bt('main.pricing_feed_invalid'));
-            const res=await usageManager.syncRemotePricing(parsed.feedUrl,true);
-            const catalogPayload=await buildPricingCatalogPayload();
-            reply({ok:true,...res,...catalogPayload,status:await usageManager.getPricingSyncStatus()});
+          if (command === 'pricing_sync_check') {
+            // 安全红线：严禁从 IPC 接受外部 feedUrl，仅允许内置官方白名单源或受控测试环境变量
+            if (parsed.feedUrl !== undefined || parsed.url !== undefined) {
+              throw new Error(bt('main.pricing_feed_invalid'));
+            }
+            const res = await usageManager.syncRemotePricing(undefined, true);
+            const catalogPayload = await buildPricingCatalogPayload();
+            reply({ ok: true, ...res, ...catalogPayload, status: await usageManager.getPricingSyncStatus() });
             return;
           }
           if (command === 'dictionary_sync_set') {
@@ -2460,16 +2511,20 @@ async function run() {
             }); return;
           }
           if (command === 'account_delete') {
-            const deleteId = typeof parsed.id === 'string' ? parsed.id.trim() : '';
-            const existingAccount = deleteId ? await accountsManager.getAccount(deleteId).catch(() => null) : null;
-            const indexSummary = (!existingAccount && deleteId)
+            if (typeof parsed.id !== 'string') {
+              throw new Error(bt('accounts.err.invalid_id'));
+            }
+            const deleteId = parsed.id.trim();
+            if (!deleteId) {
+              throw new Error(bt('accounts.err.invalid_id'));
+            }
+            const existingAccount = await accountsManager.getAccount(deleteId).catch(() => null);
+            const indexSummary = !existingAccount
               ? (await accountsManager.loadIndex().catch(() => null))?.accounts.find(item => item.id === deleteId)
               : undefined;
             const deletedEmail = existingAccount?.email ?? indexSummary?.email ?? null;
-            await accountsManager.deleteAccount(parsed.id);
-            if (deleteId) {
-              await switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
-            }
+            await accountsManager.deleteAccount(deleteId);
+            await switchService.purgeRecoveryForDeletedAccount({ id: deleteId, email: deletedEmail }).catch(() => {});
             reply({ ok: true });
             return;
           }
@@ -2687,9 +2742,13 @@ async function run() {
   startupDictionarySyncTimer.unref();
   periodicDictionarySyncTimer = setInterval(() => maybeScheduleAutoDictionarySync('timer'), 3_600_000);
   periodicDictionarySyncTimer.unref();
-  const probeOverdueRemoteSessions = async (overdueRemoteKeys: string[]): Promise<void> => {
-    if (overdueRemoteKeys.length === 0 || stopping) return;
+  const probeOverdueRemoteSessions = async (
+    overdueRemoteKeys: string[],
+    shouldContinue?: () => boolean,
+  ): Promise<void> => {
+    if (overdueRemoteKeys.length === 0 || stopping || (shouldContinue && !shouldContinue())) return;
     const idx = await accountsManager.loadIndex().catch(() => null);
+    if (stopping || (shouldContinue && !shouldContinue())) return;
     const matchAccountId = (email: string): string | null => {
       if (!idx || !email) return null;
       const targetEmail = email.toLowerCase();
@@ -2704,9 +2763,11 @@ async function run() {
           remoteKey: rk,
           matchAccountId,
           getQuotaOverview,
+          ...(shouldContinue ? { shouldContinue } : {}),
         }).catch(() => [])
       )
     );
+    if (stopping || (shouldContinue && !shouldContinue())) return;
     for (const list of refreshed) {
       for (const s of list) {
         if (s.quota?.models?.length) registerObservedModelsFromSource(s.quota.models);
@@ -2718,12 +2779,35 @@ async function run() {
   let autoQuotaRefreshCheckInFlight = false;
   let lastAutoQuotaRefreshStartAt = 0;
   let lastAutoQuotaRefreshIntervalMinutes = 0;
+  let lastObservedAutoQuotaRefreshMinutes = accountsManager.getConfiguredQuotaRefreshMinutes();
+  const clearAutoQuotaRefreshTimers = () => {
+    if (startupQuotaRefreshTimer) {
+      clearTimeout(startupQuotaRefreshTimer);
+      startupQuotaRefreshTimer = undefined;
+    }
+    if (periodicQuotaRefreshTimer) {
+      clearInterval(periodicQuotaRefreshTimer);
+      periodicQuotaRefreshTimer = undefined;
+    }
+  };
   const maybeScheduleAutoQuotaRefresh = () => {
     if (stopping || fixture || process.env.GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH === '1') return;
     if (autoQuotaRefreshCheckInFlight) return;
     const minutes = accountsManager.getConfiguredQuotaRefreshMinutes();
-    const validInterval = [5, 10, 15, 30, 60].includes(minutes);
-    if (!validInterval) return;
+    const validInterval = isAutoQuotaRefreshMinutes(minutes);
+    if (!validInterval) {
+      if (periodicQuotaRefreshTimer || startupQuotaRefreshTimer) {
+        autoQuotaRefreshEpoch += 1;
+        clearAutoQuotaRefreshTimers();
+      }
+      return;
+    }
+    const epoch = autoQuotaRefreshEpoch;
+    const isAutoRefreshStillValid = () =>
+      !stopping
+      && epoch === autoQuotaRefreshEpoch
+      && accountsManager.getConfiguredQuotaRefreshMinutes() === minutes
+      && isAutoQuotaRefreshMinutes(minutes);
     const hasLocalOAuthClient = hasLocalOAuthClientConfigured();
     const cooldownMs = minutes * 60_000;
     const autoIntervalDue = !(lastAutoQuotaRefreshIntervalMinutes === minutes && Date.now() - lastAutoQuotaRefreshStartAt < cooldownMs);
@@ -2732,25 +2816,29 @@ async function run() {
     autoQuotaRefreshCheckInFlight = true;
     void (async () => {
       try {
+        if (!isAutoRefreshStillValid()) return;
         const nowMs = Date.now();
         const nowSec = nowMs / 1000;
         const staleMs = accountsManager.getConfiguredQuotaStaleSeconds() * 1000;
-        const sshRefreshIntervalMs = Math.min(cooldownMs, staleMs);
+        const sshRefreshIntervalMs = Math.max(30_000, Math.min(cooldownMs, staleMs));
 
         // 1. 在线 SSH 主机纳入定时静默配额刷新
         const overdueRemoteKeys = onlineSshSessions
           .filter(s => !s.observedAt || nowMs - s.observedAt >= sshRefreshIntervalMs)
           .map(s => s.remoteKey);
-        if (overdueRemoteKeys.length > 0 && !stopping) {
-          await probeOverdueRemoteSessions(overdueRemoteKeys);
+        if (overdueRemoteKeys.length > 0 && isAutoRefreshStillValid()) {
+          await probeOverdueRemoteSessions(overdueRemoteKeys, isAutoRefreshStillValid);
         }
+        if (!isAutoRefreshStillValid()) return;
 
         if (!autoIntervalDue || tasks.list().some(t => t.state === 'running')) return;
         const index = await accountsManager.loadIndex();
+        if (!isAutoRefreshStillValid()) return;
         const enabledSummaries = index.accounts.filter(acc => !acc.disabled);
         if (enabledSummaries.length === 0) return;
         const intervalSec = minutes * 60;
         const identity = await resolveActiveIdentityForIpc();
+        if (!isAutoRefreshStillValid()) return;
         const activeRemoteEmails = new Set(
           controller
             .getRemoteSessionsSnapshot(nowMs)
@@ -2759,6 +2847,7 @@ async function run() {
         );
         let hasOverdueAccount = false;
         for (const summary of enabledSummaries) {
+          if (!isAutoRefreshStillValid()) return;
           const saved = await accountsManager.getAccount(summary.id).catch(() => null);
           if (!saved || saved.disabled || saved.validation_blocked) continue;
           if (accountCredentialReadiness(saved, nowSec).state === 'needs_authorization') continue;
@@ -2780,20 +2869,62 @@ async function run() {
             }
           }
         }
-        if (!hasOverdueAccount || stopping) return;
+        if (!hasOverdueAccount || !isAutoRefreshStillValid()) return;
         if (tasks.list().some(t => t.state === 'running')) return;
         lastAutoQuotaRefreshStartAt = Date.now();
         lastAutoQuotaRefreshIntervalMinutes = minutes;
-        startQuotaRefreshTask();
+        startQuotaRefreshTask({ shouldContinue: isAutoRefreshStillValid });
       } catch {}
     })().finally(() => {
       autoQuotaRefreshCheckInFlight = false;
     });
   };
-  startupQuotaRefreshTimer = setTimeout(() => maybeScheduleAutoQuotaRefresh(), 5_000);
-  startupQuotaRefreshTimer.unref();
-  periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
-  periodicQuotaRefreshTimer.unref();
+  const syncAutoQuotaRefreshTimers = (options?: { initialStartup?: boolean }) => {
+    if (stopping || fixture || process.env.GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH === '1') {
+      autoQuotaRefreshEpoch += 1;
+      clearAutoQuotaRefreshTimers();
+      return;
+    }
+    const minutes = accountsManager.getConfiguredQuotaRefreshMinutes();
+    if (minutes !== lastObservedAutoQuotaRefreshMinutes) {
+      lastObservedAutoQuotaRefreshMinutes = minutes;
+      autoQuotaRefreshEpoch += 1;
+    }
+    if (!isAutoQuotaRefreshMinutes(minutes)) {
+      clearAutoQuotaRefreshTimers();
+      return;
+    }
+    if (!periodicQuotaRefreshTimer) {
+      periodicQuotaRefreshTimer = setInterval(() => maybeScheduleAutoQuotaRefresh(), 30_000);
+      periodicQuotaRefreshTimer.unref();
+      if (options?.initialStartup) {
+        startupQuotaRefreshTimer = setTimeout(() => {
+          startupQuotaRefreshTimer = undefined;
+          maybeScheduleAutoQuotaRefresh();
+        }, 5_000);
+        startupQuotaRefreshTimer.unref();
+      }
+    }
+  };
+  syncAutoQuotaRefreshTimers({ initialStartup: true });
+  if (!fixture && process.env.GRAVITYBOX_DISABLE_AUTO_QUOTA_REFRESH !== '1') {
+    try {
+      configFileWatcher = watch(stateDir, (_eventType, filename) => {
+        if (!filename || filename === 'config.json') {
+          syncAutoQuotaRefreshTimers();
+        }
+      });
+      configFileWatcher.on('error', () => {
+        try {
+          configFileWatcher?.close();
+        } catch {}
+        configFileWatcher = undefined;
+      });
+      configFileWatcher.unref?.();
+    } catch {
+      configFileWatcher = undefined;
+    }
+  }
   periodicRemoteSyncTimer = setInterval(() => {
     if (stopping || fixture) return;
     syncRemoteTargetStateAndMaybeTriggerSync();
@@ -2845,7 +2976,9 @@ async function run() {
         }
       }
     }).catch(() => {}),
-    accountsManager.listAccounts().then(listRes => {
+    probeLiveCached({ identityOnly: true }).catch(() => null)
+      .then(startupLive => accountsManager.listAccounts({ liveEmailHint: startupLive?.email ?? null }))
+      .then(listRes => {
       refreshCachedAccountIds(listRes.accounts);
       if (listRes.active_account) {
         const q = accountsManager.getAccountQuotaOverview(listRes.active_account);
@@ -2878,8 +3011,9 @@ async function run() {
     if (periodicPricingSyncTimer) clearInterval(periodicPricingSyncTimer);
     if (startupDictionarySyncTimer) clearTimeout(startupDictionarySyncTimer);
     if (periodicDictionarySyncTimer) clearInterval(periodicDictionarySyncTimer);
-    if (startupQuotaRefreshTimer) clearTimeout(startupQuotaRefreshTimer);
-    if (periodicQuotaRefreshTimer) clearInterval(periodicQuotaRefreshTimer);
+    if (startupQuotaRefreshTimer) { clearTimeout(startupQuotaRefreshTimer); startupQuotaRefreshTimer = undefined; }
+    if (periodicQuotaRefreshTimer) { clearInterval(periodicQuotaRefreshTimer); periodicQuotaRefreshTimer = undefined; }
+    if (configFileWatcher) { try { configFileWatcher.close(); } catch {} configFileWatcher = undefined; }
     if (periodicRemoteSyncTimer) clearInterval(periodicRemoteSyncTimer);
     try { serverHandle?.close(); } catch {}
     await accountLogin.close().catch(() => {});

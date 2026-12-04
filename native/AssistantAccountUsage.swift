@@ -652,6 +652,7 @@ extension Assistant {
             for child in view.subviews { apply(child) }
         }
         apply(pageHost)
+        overview?.syncLiveQuotaRefreshStatus()
         updateStatusItemState()
         if menuTracking || isMenuPanelShown {
             menuPanelController?.syncFromAssistant()

@@ -177,9 +177,9 @@ interface AppContextValue {
   fetchMaintenanceScan: (retentionDays?: number, force?: boolean) => Promise<MaintenanceScanReply | null>;
   fetchProxy: (force?: boolean) => Promise<ProxyInfo | null>;
   applyProxy: (mode: ProxyMode, manualUrl?: string) => Promise<ProxyInfo>;
-  refreshRemoteEnvironments: (environmentId?: string) => Promise<void>;
-  refreshAllQuotas: (opts?: { silent?: boolean }) => Promise<void>;
-  refreshSingleAccountQuota: (id: string) => Promise<void>;
+  refreshRemoteEnvironments: (environmentId?: string, opts?: { rethrow?: boolean }) => Promise<void>;
+  refreshAllQuotas: (opts?: { silent?: boolean; rethrow?: boolean }) => Promise<void>;
+  refreshSingleAccountQuota: (id: string, opts?: { rethrow?: boolean }) => Promise<void>;
   toggleLocalization: (enable: boolean) => Promise<void>;
   toggleHud: (enable: boolean) => Promise<void>;
   openAntigravity: () => Promise<void>;
@@ -811,8 +811,13 @@ export function AppProvider({
   );
 
   const refreshRemoteEnvironments = useCallback(
-    async (environmentId?: string) => {
-      if (remoteSyncing || !reachable) return;
+    async (environmentId?: string, opts?: { rethrow?: boolean }) => {
+      if (remoteSyncing || !reachable) {
+        if (opts?.rethrow) {
+          throw new Error(reachable ? t('assistant_account.refresh_in_progress') : t('assistant_account.service_not_ready'));
+        }
+        return;
+      }
       setRemoteSyncing(true);
       try {
         await backendRequest({
@@ -825,11 +830,12 @@ export function AppProvider({
         showToast(locale === 'en' ? 'Remote SSH environments synced' : '已同步 SSH 远端配额与用量');
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+        if (opts?.rethrow) throw err;
       } finally {
         setRemoteSyncing(false);
       }
     },
-    [fetchAccounts, fetchDashboard, fetchStatus, locale, reachable, remoteSyncing, showToast],
+    [fetchAccounts, fetchDashboard, fetchStatus, locale, reachable, remoteSyncing, showToast, t],
   );
 
   const setLanguage = useCallback(
@@ -941,13 +947,15 @@ export function AppProvider({
       purpose: 'switch' | 'maintenance' = 'maintenance',
       preConfirmedBackgroundExit = false,
     ): Promise<{ closed: boolean; reason?: string }> => {
-      let outcome = await quitAntigravityAndWait(timeoutMs, preConfirmedBackgroundExit);
+      // Only when `preConfirmedBackgroundExit === true` (detachedOnly paths after explicit confirmation)
+      // should detached background daemons (`language_server` / `sidecar`) be included in close candidates.
+      let outcome = await quitAntigravityAndWait(timeoutMs, preConfirmedBackgroundExit, preConfirmedBackgroundExit);
       if (!outcome.closed && outcome.reason === 'background_resident' && !preConfirmedBackgroundExit) {
         const confirmed = await askBackgroundExitConfirmation('', purpose);
         if (!confirmed) {
           return { closed: false, reason: 'user_cancelled' };
         }
-        outcome = await quitAntigravityAndWait(timeoutMs, true);
+        outcome = await quitAntigravityAndWait(timeoutMs, true, false);
       }
       return { closed: outcome.closed, reason: outcome.reason };
     },
@@ -1031,11 +1039,18 @@ export function AppProvider({
     }
   }, [fetchProxy, fetchStatus, proxyInfo?.effectiveUrl, proxyInfo?.runningState, scheduleTimer, showToast, status.mode, triggerSafeRelaunch]);
 
-  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean }) => {
-    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) return;
+  const refreshAllQuotas = useCallback(async (opts?: { silent?: boolean; rethrow?: boolean }) => {
+    if (quotaRefreshLockRef.current || quotaRefreshing || !reachable) {
+      if (opts?.rethrow) {
+        throw new Error(reachable ? t('assistant_account.refresh_in_progress') : t('assistant_account.service_not_ready'));
+      }
+      return;
+    }
     const silent = Boolean(opts?.silent);
+    const rethrow = Boolean(opts?.rethrow);
     quotaRefreshLockRef.current = true;
     setQuotaRefreshing(true);
+    let taskFailureMessage = '';
     try {
       const start = await backendRequest<{ taskId?: string }>({ command: 'quota_refresh_start' });
       const taskId = start?.taskId;
@@ -1054,19 +1069,19 @@ export function AppProvider({
           if (!list) continue;
           const task = list.tasks?.find((item) => item.id === taskId);
           if (!task || task.state !== 'running') {
-            if (!silent) {
-              if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
-                showToast(task.error || task.message || t('assistant.quota_refresh_incomplete'), true);
-              } else if (task?.message) {
-                showToast(task.message);
-              }
+            if (task?.state === 'failed' || task?.state === 'cancelled' || task?.state === 'error') {
+              taskFailureMessage = task.error || task.message || t('assistant.quota_refresh_incomplete');
+              if (!silent) showToast(taskFailureMessage, true);
+            } else if (!silent && task?.message) {
+              showToast(task.message);
             }
             completed = true;
             break;
           }
         }
-        if (!completed && mountedRef.current && !silent) {
-          showToast(t('assistant.quota_refresh_timeout'), true);
+        if (!completed && mountedRef.current) {
+          taskFailureMessage = t('assistant.quota_refresh_timeout');
+          if (!silent) showToast(taskFailureMessage, true);
         }
       } else {
         await backendRequest({ command: 'quota_refresh_all' });
@@ -1074,10 +1089,14 @@ export function AppProvider({
       if (mountedRef.current) {
         await Promise.all([fetchDashboard(true), fetchAccounts(), fetchAutoSwitch()]);
       }
+      if (taskFailureMessage && rethrow) {
+        throw new Error(taskFailureMessage);
+      }
     } catch (err) {
       if (mountedRef.current && !silent) {
         showToast(err instanceof Error ? err.message : String(err), true);
       }
+      if (rethrow) throw err;
     } finally {
       quotaRefreshLockRef.current = false;
       if (mountedRef.current) {
@@ -1087,8 +1106,13 @@ export function AppProvider({
   }, [fetchAccounts, fetchAutoSwitch, fetchDashboard, quotaRefreshing, reachable, showToast, t]);
 
   const refreshSingleAccountQuota = useCallback(
-    async (id: string) => {
-      if (!id || !reachable) return;
+    async (id: string, opts?: { rethrow?: boolean }) => {
+      if (!id || !reachable) {
+        if (opts?.rethrow) {
+          throw new Error(reachable ? t('assistant_account.invalid_id') : t('assistant_account.service_not_ready'));
+        }
+        return;
+      }
       setRefreshingAccountIds((prev) => new Set(prev).add(id));
       try {
         const res = await backendRequest<{ message?: string; notice?: string; standbyDeferred?: boolean }>({
@@ -1100,6 +1124,7 @@ export function AppProvider({
         await Promise.all([fetchDashboard(true), fetchAccounts()]);
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err), true);
+        if (opts?.rethrow) throw err;
       } finally {
         setRefreshingAccountIds((prev) => {
           const next = new Set(prev);
@@ -1108,7 +1133,7 @@ export function AppProvider({
         });
       }
     },
-    [fetchAccounts, fetchDashboard, reachable, showToast],
+    [fetchAccounts, fetchDashboard, reachable, showToast, t],
   );
 
   const interactiveSwitchAccount = useCallback(

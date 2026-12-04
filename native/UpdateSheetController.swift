@@ -123,6 +123,20 @@ private final class UpdateNotesDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
+private final class UpdateBulletDotView: NSView {
+    override var isOpaque: Bool { false }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        Design.blue.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+    }
+}
+
 final class UpdateSheetController: NSObject, NSWindowDelegate {
     static let sheetWidth: CGFloat = 452
     static let notesSheetHeight: CGFloat = 312
@@ -139,7 +153,7 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
         case progressInstalling
     }
 
-    unowned let app: Assistant
+    private weak var app: Assistant?
     let sheet = SheetWindow(
         contentRect: NSRect(x: 0, y: 0, width: UpdateSheetController.sheetWidth, height: UpdateSheetController.notesSheetHeight),
         styleMask: [.titled, .closable],
@@ -151,6 +165,7 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     private var enteredProgressFlow = false
     private var currentRelease: AppReleaseInfo?
     private var starRecordedForCurrentPresentation = false
+    private var isClosed = false
 
     // Containers
     private let notesContainer = NSView()
@@ -453,10 +468,7 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
             let isBullet = rawLine.hasPrefix("• ")
             let bodyText = isBullet ? String(rawLine.dropFirst(2)) : rawLine
             if isBullet {
-                let dot = NSView()
-                dot.wantsLayer = true
-                dot.layer?.cornerRadius = 2.75
-                dot.layer?.backgroundColor = Design.blue.cgColor
+                let dot = UpdateBulletDotView()
                 dot.translatesAutoresizingMaskIntoConstraints = false
                 NSLayoutConstraint.activate([
                     dot.widthAnchor.constraint(equalToConstant: 5.5),
@@ -485,9 +497,16 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     private func recordStarShownIfNeeded(for version: String) {
-        guard !starRecordedForCurrentPresentation else { return }
+        guard !isClosed, !starRecordedForCurrentPresentation, let app else { return }
         if app.configuration.value.recordUpdateSheetStarShown(forVersion: version) {
-            try? app.configuration.save()
+            do {
+                try app.configuration.save()
+            } catch {
+                // Storage cannot be persisted: hide the star CTA conservatively to avoid repeating across restarts.
+                app.configuration.value.starPromptStateUnavailable = true
+                notesStarBtn.isHidden = true
+                progressStarBtn.isHidden = true
+            }
         }
         starRecordedForCurrentPresentation = true
     }
@@ -503,7 +522,9 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     func show(in parent: NSWindow) {
+        guard let app else { return }
         guard let release = app.updateManager.availableRelease else { return }
+        isClosed = false
         if sheet.sheetParent != nil {
             refreshState()
             return
@@ -519,12 +540,18 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
         populateBullets(for: release)
         refreshState(animatedResize: false, willBeVisible: true)
         app.presentRetainedSheet(controller: self, sheet: sheet, in: parent) { [weak self] _ in
-            self?.enteredProgressFlow = false
-            self?.starRecordedForCurrentPresentation = false
+            guard let self else { return }
+            self.isClosed = true
+            self.enteredProgressFlow = false
+            self.starRecordedForCurrentPresentation = false
         }
     }
 
     func refreshState(animatedResize: Bool = true, willBeVisible: Bool = false) {
+        guard !isClosed, let app else {
+            if isShown { closeSheet() }
+            return
+        }
         guard let release = app.updateManager.availableRelease ?? currentRelease else {
             if isShown { closeSheet() }
             return
@@ -651,7 +678,17 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
             notesLaterBtn.title = L10n.t("update.sheet.later", fallback: "稍后再说")
             notesPrimaryBtn.title = L10n.t("about.install_now", fallback: "立即更新")
             notesPrimaryBtn.isEnabled = true
-            targetHeight = Self.notesSheetHeight + (message.isEmpty ? 0 : 20)
+            let errorExtraHeight: CGFloat
+            if message.isEmpty {
+                errorExtraHeight = 0
+            } else {
+                let errorWidth = max(120, Self.sheetWidth - 40)
+                let measuredHeight = notesErrorLabel.cell?.cellSize(
+                    forBounds: NSRect(x: 0, y: 0, width: errorWidth, height: .greatestFiniteMagnitude)
+                ).height ?? 16
+                errorExtraHeight = ceil(measuredHeight) + 8
+            }
+            targetHeight = Self.notesSheetHeight + errorExtraHeight
 
         case .idle, .checking, .upToDate:
             if isShown { closeSheet() }
@@ -669,6 +706,10 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func handleNotesPrimaryAction() {
+        guard !isClosed, let app else {
+            closeSheet()
+            return
+        }
         guard let release = app.updateManager.availableRelease ?? currentRelease else {
             closeSheet()
             return
@@ -684,6 +725,10 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func handleProgressAction() {
+        guard !isClosed, let app else {
+            closeSheet()
+            return
+        }
         guard let release = app.updateManager.availableRelease ?? currentRelease else {
             closeSheet()
             return
@@ -702,7 +747,7 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func openFullReleaseNotes() {
-        if let release = app.updateManager.availableRelease ?? currentRelease {
+        if let release = app?.updateManager.availableRelease ?? currentRelease {
             NSWorkspace.shared.open(release.htmlURL)
         } else {
             NSWorkspace.shared.open(AppUpdateManager.releasesPageURL)
@@ -710,18 +755,20 @@ final class UpdateSheetController: NSObject, NSWindowDelegate {
     }
 
     @objc func openStarFromSheet() {
-        app.recordStarPromptClicked()
+        guard !isClosed else { return }
+        app?.recordStarPromptClicked()
         NSWorkspace.shared.open(AboutPage.repositoryPageURL)
         refreshState(animatedResize: false)
     }
 
     @objc func closeSheet() {
-        if case .installing = app.updateManager.state {
+        if let app, case .installing = app.updateManager.state {
             #if !NATIVE_UI_TEST
             NSSound.beep()
             #endif
             return
         }
+        isClosed = true
         sheet.sheetParent?.endSheet(sheet)
     }
 

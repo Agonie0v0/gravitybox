@@ -239,8 +239,8 @@ enum SystemProxyResolver {
         return .success("\(scheme)://\(userInfoPrefix)\(host.lowercased()):\(port)")
     }
 
-    /// 脱敏代理 URL 中的认证凭据，仅供 UI 副标题与日志展示；无凭据 URL 原样返回。
-    static func redactProxyUrl(_ raw: String) -> String {
+    /// 脱敏代理 URL 中的认证凭据与敏感查询/片段，仅供 UI 副标题与日志展示。
+    static func redactProxyUrl(_ raw: String, preservePath: Bool = false) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
 
@@ -256,25 +256,26 @@ enum SystemProxyResolver {
 
         let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
         let authority = rest[..<authorityEnd]
-        let suffix = rest[authorityEnd...]
+        let pathOnly: Substring
+        if preservePath && authorityEnd < rest.endIndex && rest[authorityEnd] == "/" {
+            let suffix = rest[authorityEnd...]
+            let queryOrFrag = suffix.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? suffix.endIndex
+            pathOnly = suffix[..<queryOrFrag]
+        } else {
+            pathOnly = ""
+        }
 
         guard let atIndex = authority.lastIndex(of: "@") else {
-            return trimmed
+            return "\(schemePrefix)\(authority)\(pathOnly)"
         }
         let userInfo = authority[..<atIndex]
         let hostPart = authority[authority.index(after: atIndex)...]
         guard !userInfo.isEmpty else {
-            return trimmed
+            return "\(schemePrefix)\(authority)\(pathOnly)"
         }
 
-        let redactedUserInfo: String
-        if let colonIndex = userInfo.firstIndex(of: ":") {
-            let username = userInfo[..<colonIndex]
-            redactedUserInfo = username.isEmpty ? "[REDACTED]" : "\(username):[REDACTED]"
-        } else {
-            redactedUserInfo = "[REDACTED]"
-        }
-        return "\(schemePrefix)\(redactedUserInfo)@\(hostPart)\(suffix)"
+        // P1-8: Drop full userinfo (including username or percent-encoded email) so no identity leaks into UI/diagnostics.
+        return "\(schemePrefix)[REDACTED]@\(hostPart)\(pathOnly)"
     }
 
     static func resolve(
@@ -313,7 +314,7 @@ enum SystemProxyResolver {
                 )
             }
             if let pac = snap.pacUrl, !pac.isEmpty {
-                return .systemUnsupported(.pac(redactProxyUrl(pac)))
+                return .systemUnsupported(.pac(redactProxyUrl(pac, preservePath: true)))
             }
             if let socks = snap.socksUrl, !socks.isEmpty {
                 return .systemUnsupported(.socksOnly(redactProxyUrl(socks)))

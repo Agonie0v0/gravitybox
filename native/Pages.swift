@@ -251,6 +251,7 @@ final class DashboardPage: NSObject {
     private var requestGeneration: Int = 0
     var lastMetricsFetchTime: Date = .distantPast
     var lastSuccessfulSummary: [String: Any]?
+    private var lastRenderedSummary: [String: Any]?
     private var cachedSummariesByEnv: [String: [String: Any]] = [:]
     private var cachedSummaryFetchTimeByEnv: [String: Date] = [:]
     private var lastRenderedContextKey: String = "all"
@@ -1061,6 +1062,14 @@ final class DashboardPage: NSObject {
 
     private func currentOverviewScope() -> EnvironmentScope {
         EnvironmentScope(rawEnvironmentId: app.overviewEnvironmentKey)
+    }
+
+    /// 当用户点击总览「刷新配额」遇到失败或恢复时，立即将前端刷新错误状态同步到总览状态行（零额外 RPC）。
+    func syncLiveQuotaRefreshStatus() {
+        guard app.selectedOverviewRemoteSession() == nil else { return }
+        let envId = currentOverviewEnvironmentId()
+        guard let summary = cachedSummariesByEnv[envId] ?? lastSuccessfulSummary ?? lastRenderedSummary else { return }
+        renderSummary(summary, isStaleFallback: false)
     }
 
     @objc func refreshActiveQuota() {
@@ -2018,6 +2027,9 @@ final class DashboardPage: NSObject {
     }()
 
     func renderSummary(_ result: [String: Any], isStaleFallback: Bool) {
+        if !isStaleFallback {
+            lastRenderedSummary = result
+        }
         let signpost = PerformanceSignpost.begin("DashboardRenderSummary")
         defer { PerformanceSignpost.end("DashboardRenderSummary", signpost) }
         let resultEnvId = summaryEnvironmentId(result)
@@ -2107,7 +2119,14 @@ final class DashboardPage: NSObject {
                 let isStale = acc["isStale"] as? Bool == true
 
                 let isConnected = acc["isLiveVerified"] as? Bool == true
-                let refreshErr = acc["quotaRefreshError"] as? String ?? ""
+                let activeAccId = ((acc["currentAccountId"] as? String) ?? (acc["activeAccountId"] as? String) ?? (acc["id"] as? String) ?? app.activeAccountId)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let serverRefreshErr = (acc["quotaRefreshError"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let singleErr = (!activeAccId.isEmpty ? (app.singleAccountRefreshErrors[activeAccId] ?? "") : "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErrRaw = (app.quotaRefreshError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErr = (!globalErrRaw.isEmpty && !InterfaceText.isMultiAccountSummary(globalErrRaw)) ? globalErrRaw : ""
+                let refreshErr = !singleErr.isEmpty ? singleErr : (!serverRefreshErr.isEmpty ? serverRefreshErr : globalErr)
                 let liveEmail = (acc["liveAccountEmail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 // B02: one source of truth for the badge title, its tint and the visible status

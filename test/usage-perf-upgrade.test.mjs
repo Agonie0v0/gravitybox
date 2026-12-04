@@ -322,7 +322,7 @@ test('Stage1A+1B+2B: largeLedger 归档不重复写库、Worker 重启免重导 
   assert.equal(rC.custom.totals.total_tokens, 600_000);
 
   // 验证 Worker 重启后 imported_rates_stamp 已落盘至 ledger_meta
-  await mgr.ledger.close();
+  await mgr.ledger.recycleWorker();
   const dbMeta = new DatabaseSync(mgr.ledger.path, { readOnly: true });
   const stampRow = dbMeta.prepare("SELECT value FROM ledger_meta WHERE key='imported_rates_stamp'").get();
   dbMeta.close();

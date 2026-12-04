@@ -59,18 +59,59 @@ jobs:
         with:
           node-version: 22
 
-      - name: Download Published Release Manifest & SHA-256 Sidecar
+      - name: Verify Published Release State & Download Assets
         shell: bash
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
+          DMG_NAME="GravityBox-${VERSION}-arm64.dmg"
+          REL_JSON=$(gh api "repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}")
+          node -e '
+            const rel = JSON.parse(process.argv[1]);
+            if (rel.draft !== false || rel.prerelease !== false) {
+              console.error("仅允许同步已公开正式版 Release（拒绝 draft 或 prerelease）");
+              process.exit(1);
+            }
+          ' "$REL_JSON"
           DL_DIR="$RUNNER_TEMP/gravitybox-tap-assets"
           mkdir -p "$DL_DIR"
           gh release download "$RELEASE_TAG" \
             --repo "${{ github.repository }}" \
             --pattern "release-manifest.json" \
-            --pattern "GravityBox-${VERSION}-arm64.dmg.sha256" \
+            --pattern "${DMG_NAME}.sha256" \
             --dir "$DL_DIR"
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const { execFileSync } = require("node:child_process");
+            const path = require("node:path");
+            const rel = JSON.parse(process.argv[1]);
+            const dmgName = process.argv[2];
+            const dlDir = process.argv[3];
+            const repo = process.argv[4];
+            const tag = process.argv[5];
+            const sidecar = fs.readFileSync(path.join(dlDir, dmgName + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
+            const dmgAsset = (rel.assets || []).find(a => a.name === dmgName);
+            if (!dmgAsset) {
+              console.error("Release 缺少目标 DMG 资产: " + dmgName);
+              process.exit(1);
+            }
+            if (typeof dmgAsset.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(dmgAsset.digest)) {
+              const apiHash = dmgAsset.digest.slice(7).toLowerCase();
+              if (apiHash !== sidecar) {
+                console.error(`SHA-256 与 Release 资产摘要不一致: sidecar=${sidecar}, api=${apiHash}`);
+                process.exit(1);
+              }
+            } else {
+              // 远端 API 缺失有效 sha256 摘要时绝不静默跳过，下载真实安装包复算字节摘要。
+              execFileSync("gh", ["release", "download", tag, "--repo", repo, "--pattern", dmgName, "--dir", dlDir], { stdio: "inherit" });
+              const actualHash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dlDir, dmgName))).digest("hex");
+              if (actualHash !== sidecar) {
+                console.error(`下载 DMG 实测 SHA-256 与 sidecar 不一致: sidecar=${sidecar}, actual=${actualHash}`);
+                process.exit(1);
+              }
+            }
+          ' "$REL_JSON" "$DMG_NAME" "$DL_DIR" "${{ github.repository }}" "$RELEASE_TAG"
           echo "DL_DIR=$DL_DIR" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 

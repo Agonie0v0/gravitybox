@@ -51,8 +51,11 @@ async function main() {
   for (const count of counts) {
     const directory = await mkdtemp(join(tmpdir(), 'gb-ledger-benchmark-'));
     const delay = monitorEventLoopDelay({ resolution: 10 });
+    let ledger = null;
+    let manager = null;
     try {
-      const ledger = new UsageLedger(directory), now = Math.floor(Date.now() / 1000), batchSize = 5000;
+      ledger = new UsageLedger(directory);
+      const now = Math.floor(Date.now() / 1000), batchSize = 5000;
       delay.enable();
       const start = performance.now();
       for (let offset = 0; offset < count; offset += batchSize) {
@@ -63,7 +66,7 @@ async function main() {
         await ledger.save(batch);
       }
       const seededMs = performance.now() - start;
-      const manager = new UsageStatsManager({ stateDir: directory, geminiDir: join(directory, 'absent') });
+      manager = new UsageStatsManager({ stateDir: directory, geminiDir: join(directory, 'absent') });
       await manager.savePricingTable({ 'benchmark-model': { model: 'benchmark-model', input: 1, output: 2, cached: 0.1 } });
       const scanStart = performance.now(), report = await manager.getUsageSummary(true), summaryMs = performance.now() - scanStart;
       if (report.all_time.totals.request_count !== count || report.all_time.totals.total_tokens !== 6 * count) throw Error('Benchmark totals mismatch');
@@ -79,7 +82,9 @@ async function main() {
       console.log(JSON.stringify(results.at(-1)));
     } finally {
       try { delay.disable(); } catch {}
-      await rm(directory, { recursive: true, force: true });
+      try { await manager?.shutdown?.(5000); } catch {}
+      try { await ledger?.close?.(5000); } catch {}
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
   if (outPath) await writeFile(outPath, JSON.stringify(results, null, 2));

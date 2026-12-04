@@ -868,6 +868,8 @@ function buildStableQuotaSignature(quota: Record<string, unknown> | null): unkno
     reset_time: quota.reset_time ?? null,
     resetTime: quota.resetTime ?? null,
     staleGroups: quota.staleGroups ?? null,
+    is_forbidden: quota.is_forbidden ?? null,
+    forbidden_reason: quota.forbidden_reason ?? null,
     models: quota.models ?? null,
     familyWindows: quota.familyWindows ?? null,
     familyModelQuota: quota.familyModelQuota ?? null,

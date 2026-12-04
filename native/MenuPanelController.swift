@@ -1871,7 +1871,22 @@ final class MenuPanelController: NSViewController {
         }
 
         let quota = account["quota"] as? [String: Any]
-        let rawStamp = QuotaPresentation.number(quota?["last_updated"]) ?? QuotaPresentation.number(account["quota_last_updated"]) ?? 0
+        var rawStamp = QuotaPresentation.number(quota?["last_updated"]) ?? QuotaPresentation.number(account["quota_last_updated"]) ?? 0
+        if rawStamp <= 0, let rawGroups = (account["quotaGroups"] as? [[String: Any]]) ?? (quota?["quota_groups"] as? [[String: Any]]) {
+            var latestObserved: Double = 0
+            for g in rawGroups {
+                if let wins = g["windows"] as? [[String: Any]] {
+                    for w in wins {
+                        if let obs = QuotaPresentation.number(w["observedAt"]) ?? QuotaPresentation.number(w["observed_at"]), obs > latestObserved {
+                            latestObserved = obs
+                        }
+                    }
+                }
+            }
+            if latestObserved > 0 {
+                rawStamp = latestObserved
+            }
+        }
         let stamp = rawStamp > 10_000_000_000 ? rawStamp / 1000.0 : rawStamp
         let freshness = app.quotaFreshness(forAccount: account, now: now)
         let explicitAccountFreshness = QuotaFreshness(rawValueOrNil: (account["quotaFreshness"] as? String) ?? (quota?["quotaFreshness"] as? String))
@@ -1971,7 +1986,10 @@ final class MenuPanelController: NSViewController {
             quotaFooterLabel.toolTip = nil
             quotaFooterLabel.setAccessibilityHelp(nil)
         } else {
-            quotaFooterLabel.stringValue = L10n.t("menu_panel.quota.no_record", fallback: "尚未取得配额记录")
+            let hasKnownQuota = contract.displayGroups.contains { $0.windows.contains { $0.percentage != nil } }
+            quotaFooterLabel.stringValue = hasKnownQuota
+                ? offlinePrefix + L10n.t("menu_panel.quota.unknown_time", fallback: "采样时间未知")
+                : L10n.t("menu_panel.quota.no_record", fallback: "尚未取得配额记录")
             quotaFooterLabel.textColor = .secondaryLabelColor
             quotaFooterLabel.toolTip = nil
             quotaFooterLabel.setAccessibilityHelp(standbyMode == "snapshot_cooling" ? L10n.t("accounts.standby.multi_device_hint") : nil)

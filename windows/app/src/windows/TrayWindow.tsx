@@ -51,12 +51,90 @@ import {
   sshStateI18nKey,
   sshStatePillClass,
   sshStateSortOrder,
+  toEpochMs,
   type NormalizedSshEnv,
 } from '../lib/ssh';
 import { hideTrayWindow, quitApp, setTrayAutohideSuppressed, showMainWindow } from '../lib/tauri';
 import type { FixedUsagePeriodKey, LanguageSetting, UsageSummaryReply } from '../lib/types';
 
 const PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
+
+function resolveQuotaUpdatedTs(
+  source: Record<string, unknown> | null | undefined,
+  ...fallbacks: unknown[]
+): number {
+  const quotaObj =
+    source?.quota && typeof source.quota === 'object'
+      ? (source.quota as Record<string, unknown>)
+      : null;
+  const directTs = toEpochMs(
+    quotaObj?.last_updated ??
+      quotaObj?.lastUpdated ??
+      source?.quota_last_updated ??
+      source?.quotaLastUpdated ??
+      source?.lastQuotaObservedAt ??
+      source?.last_quota_observed_at ??
+      source?.observedAt ??
+      source?.observed_at ??
+      quotaObj?.observedAt ??
+      quotaObj?.observed_at,
+  );
+  if (directTs > 0) return directTs;
+
+  let latestObserved = 0;
+  const bump = (candidate: unknown) => {
+    const ms = toEpochMs(candidate);
+    if (ms > latestObserved) latestObserved = ms;
+  };
+
+  const groupLists = [
+    source?.quotaGroups,
+    source?.quota_groups,
+    quotaObj?.quotaGroups,
+    quotaObj?.quota_groups,
+    quotaObj?.groups,
+    source?.groups,
+  ];
+  for (const list of groupLists) {
+    if (!Array.isArray(list)) continue;
+    for (const group of list) {
+      if (!group || typeof group !== 'object') continue;
+      const gRec = group as Record<string, unknown>;
+      bump(gRec.observedAt ?? gRec.observed_at ?? gRec.last_updated ?? gRec.lastUpdated);
+      if (Array.isArray(gRec.windows)) {
+        for (const win of gRec.windows) {
+          if (!win || typeof win !== 'object') continue;
+          const wRec = win as Record<string, unknown>;
+          bump(wRec.observedAt ?? wRec.observed_at);
+        }
+      }
+    }
+  }
+
+  const modelLists = [
+    source?.standaloneModels,
+    source?.standalone_models,
+    quotaObj?.standaloneModels,
+    quotaObj?.standalone_models,
+    quotaObj?.models,
+    source?.models,
+  ];
+  for (const list of modelLists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const mRec = item as Record<string, unknown>;
+      bump(mRec.observedAt ?? mRec.observed_at ?? mRec.own_observed_at ?? mRec.last_updated);
+    }
+  }
+
+  if (latestObserved > 0) return latestObserved;
+  for (const fb of fallbacks) {
+    const ms = toEpochMs(fb);
+    if (ms > 0) return ms;
+  }
+  return 0;
+}
 
 export function TrayWindow() {
   const {
@@ -367,14 +445,11 @@ export function TrayWindow() {
     [quotaSource, locale],
   );
   const quotaUpdatedTs = selectedQuotaSshHost
-    ? selectedQuotaSshHost.quotaLastUpdated
-    : Number(
-        (effectiveActiveAccount?.quota as { last_updated?: number } | null)?.last_updated ??
-          effectiveActiveAccount?.quota_last_updated ??
-          effectiveActiveAccount?.quotaLastUpdated ??
-          dashboard?.accounts?.quotaLastUpdated ??
-          0,
-      );
+    ? resolveQuotaUpdatedTs(quotaSource, selectedQuotaSshHost.quotaLastUpdated)
+    : resolveQuotaUpdatedTs(quotaSource, dashboard?.accounts?.quotaLastUpdated);
+  const hasKnownQuota = quotaContract.displayGroups.some((group) =>
+    group.windows.some((win) => win.percentage !== null),
+  );
 
   const recommendedId =
     autoSwitchConfig.enabled && autoSwitchPreview?.shouldSwitch
@@ -1052,10 +1127,14 @@ export function TrayWindow() {
                   )}
                 </div>
 
-                {(quotaUpdatedTs > 0 || activeQuotaFromHost) && (
+                {(quotaUpdatedTs > 0 || hasKnownQuota || activeQuotaFromHost) && (
                   <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)', textAlign: 'right' }}>
                     {[
-                      quotaUpdatedTs > 0 ? t('common.updated_at', { time: formatShortTime(quotaUpdatedTs) }) : '',
+                      quotaUpdatedTs > 0
+                        ? t('common.updated_at', { time: formatShortTime(quotaUpdatedTs) })
+                        : hasKnownQuota
+                        ? t('menu_panel.quota.unknown_time')
+                        : '',
                       activeQuotaFromHost ? t('accounts.ssh.quota_from_remote', { host: activeQuotaFromHost }) : '',
                     ]
                       .filter(Boolean)
@@ -1131,11 +1210,9 @@ export function TrayWindow() {
                 const expanded = expandedAccountIds.has(acc.id);
                 const contract = parseQuotaContract(effectiveAcc as Record<string, unknown>, locale, { compact: true });
                 const tier = normalizeTier(effectiveAcc.subscription_tier, locale);
-                const updatedTs = Number(
-                  (effectiveAcc.quota as { last_updated?: number } | null)?.last_updated ??
-                    effectiveAcc.quota_last_updated ??
-                    effectiveAcc.quotaLastUpdated ??
-                    0,
+                const updatedTs = resolveQuotaUpdatedTs(effectiveAcc as Record<string, unknown>);
+                const accHasKnownQuota = contract.displayGroups.some((group) =>
+                  group.windows.some((win) => win.percentage !== null),
                 );
                 const identity = displayAccountIdentity(effectiveAcc.name, effectiveAcc.email, locale, masked);
                 const singleRefreshing = quotaRefreshing || refreshingAccountIds.has(acc.id);
@@ -1230,7 +1307,11 @@ export function TrayWindow() {
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 2 }}>
                           <span className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                             {[
-                              updatedTs > 0 ? t('common.updated_at', { time: formatShortTime(updatedTs) }) : '',
+                              updatedTs > 0
+                                ? t('common.updated_at', { time: formatShortTime(updatedTs) })
+                                : accHasKnownQuota
+                                ? t('menu_panel.quota.unknown_time')
+                                : '',
                               quotaFromHost ? t('accounts.ssh.quota_from_remote', { host: quotaFromHost }) : '',
                             ]
                               .filter(Boolean)

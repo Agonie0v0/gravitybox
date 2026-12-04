@@ -6,17 +6,20 @@
 
 ## [Unreleased]
 
-## [1.3.1] - 2026-12-01
+## [1.3.1] - 2026-12-04
 
 ### Added
-- **双端用量分析 CSV 导出与自定义日期快捷预设（macOS / Windows 同步对齐）**：
-  - 用量页与请求明细弹窗的「导出…」统一升级为双格式菜单（**导出为 JSON… / 导出为 CSV…**）；CSV 输出带 UTF-8 BOM 与 CRLF 换行（Excel / Numbers 直开不乱码），完整覆盖当前视图模式（按模型折叠或按思考档拆分）、环境/账号筛选、区间加权 `tok/s`、缓存命中率、估算费用与汇总行，内置 RFC 4180 转义、表格公式注入防护（转义 `=+-@\t\r` 前导符）并与账号隐私遮挡保持一致；Windows Tauri 侧新增受 `state_dir` 边界守卫与原子替换保护的 `save_csv_file` 命令（`native/Usage.swift`、`native/UsageLog.swift`、`windows/app/src/lib/csv.ts`、`windows/app/src-tauri/src/commands.rs`）。
-  - 自定义日期区间栏新增 **本月 / 上月 / 近 90 天** 快捷预设胶囊（含命中高亮，零后端协议变动，直接复用现有自定义区间查询与 8 组 LRU 缓存）。
+- **Antigravity `2.38.0` 官方词典、指纹与防误译保护适配**：登记并验证 `2.38.0` 官方包指纹与 AST 提取快照（`ui-strings/2.38.0.json`，覆盖 `2.23.0`～`2.38.0`），在 `dict/base.json` 补齐 Workspace Trust、Banked Resets、Gemini API Key、Live Browser、Computer Use、Chrome Cookie 导入、语音反馈、远程技能与节日点缀等 215 条静态词条与 10 条 JSX 内联组整句模板；`runtime/engine.js` 新增 27 条动态模板规则及 5 处防误译内容保护选择器（`workspace-trust-folder`、`session-live-thinking-body`、`live-browser-tab-address`、`automation-command-text`、`dynamic-oauth-callback-uri`），并在 `src/bundle.ts` 过滤 `Content-Type` HTTP 协议头噪声。
+- **双端官方配额周期筛选、配额满额等效估算与自定义毛玻璃日期弹窗（macOS / Windows 同步对齐）**：
+  - 用量页顶部升级为自适应单/双行混合顶栏与「自定义 ▾」毛玻璃日期弹窗，内置 **本轮 5 小时 / 本轮一周** 官方配额周期快捷选项（支持精确时间戳左闭右开查询与跨午夜按小时分桶）以及 **本周 / 上周 / 本月 / 上月 / 今年** 自然日历快捷预设（含显式 `presetId` 高亮与 8 组 LRU 缓存）（`native/Usage.swift`、`native/UsageQuotaCycles.swift`、`windows/app/src/pages/UsagePage.tsx`、`windows/app/src/components/UsageCustomRangePopover.tsx`、`windows/app/src/lib/usage-cycles.ts`、`windows/app/src/lib/date.ts`）。
+  - 新增 **配额满额等效估算弹窗**（macOS `QuotaEquivalenceSheetController` / Windows `QuotaEquivalenceModal`）：按各官方配额池（独立分池，尊重后端共享池归属并排除 Orchestrator）结合本机与已同步 SSH 账本线性反推 100% 满额等效 API 价值与 Token，内置低样本（`< 5%`）、粗略估算（`< 15%`）、未启动、快照过期、部分计价/已计价零金额、缓存命中率（含缓存写入分母）及离线读取失败状态守卫，并支持一键定向刷新配额或跳转至用量页查看该时段完整用量（`native/QuotaEquivalenceSheetController.swift`、`windows/app/src/sheets/QuotaEquivalenceModal.tsx`、`assets/i18n/`）。
+- **双端用量分析 CSV 导出（macOS / Windows 同步对齐）**：
+  - 用量页与请求明细弹窗的「导出…」统一升级为双格式菜单（**导出为 JSON… / 导出为 CSV…**）；CSV 输出带 UTF-8 BOM 与 CRLF 换行，完整覆盖当前视图模式（按模型折叠或按思考档拆分）、环境/账号筛选、区间加权 `tok/s`、缓存命中率、估算费用与汇总行，内置 RFC 4180 转义、表格公式注入防护（转义 `=+-@\t\r` 前导符）并与账号隐私遮挡保持一致；Windows Tauri 侧新增受 `state_dir` 边界守卫与原子替换保护的 `save_csv_file` 命令（`native/Usage.swift`、`native/UsageLog.swift`、`windows/app/src/lib/csv.ts`、`windows/app/src-tauri/src/commands.rs`）。
 - **Windows Scoop Bucket 自动同步模板与文档完善**：新增 `tools/scoop/README.md` 与 `tools/scoop/sync-scoop-bucket.yml.example`（对称于 Homebrew Tap 自动同步并严格纳入 `WINDOWS_ONLY_PATHS` 隔离）；在双语 README、`CONTRIBUTING.md` 与 `tools/install-win.ps1` 补齐 Windows 未签名产物 SmartScreen 放行指引以及 Intel (`x86_64`) Mac 源码构建前置浏览器说明。
 
 ### Changed
 - **账本流式聚合、可续跑分批列存索引与 IPC/HUD 轻量化**：
-  - 移除账本 Worker 侧全量 `IndexedLedgerRow[]` 内存对象缓存，改为 SQLite 单遍流式聚合与按日期范围索引下推（在默认 256 MiB Worker 堆内存上限下可完整跑通百万级账本聚合与流式费用重估 `preview` / `apply` / `restore`，10 万条账本冷启动不再阻塞重建索引，10 万条账本索引就绪后的单周热筛选基准为 5–15 ms）；`event_index` 补建与完工校验拆分为按游标可中断、受 25 ms 时间预算约束的三阶段无锁校验后台任务（`fill -> verify_missing -> verify_extra`），并在前景持续插入时防饿死续排（就绪前自动走兼容查询，索引表约带来 20%–35% 的额外本地 SQLite 磁盘空间开销）（`src/usage-aggregate.ts`、`src/usage-ledger-worker.ts`、`src/usage-ledger.ts`、`src/usage-revalue.ts`）。
+  - 移除账本 Worker 侧全量 `IndexedLedgerRow[]` 内存对象缓存，改为 SQLite 单遍流式聚合与按日期范围索引下推（在默认 256 MiB Worker 堆内存上限下通过百万级合成账本聚合与流式费用重估测试，10 万条账本冷启动不再阻塞重建索引，10 万条账本索引就绪后的单周热筛选基准为 5–15 ms）；`event_index` 补建与完工校验拆分为按游标可中断、受 25 ms 时间预算约束的三阶段无锁校验后台任务（`fill -> verify_missing -> verify_extra`），并在前景持续插入时防饿死续排（就绪前自动走兼容查询，索引表约带来 20%–35% 的额外本地 SQLite 磁盘空间开销）（`src/usage-aggregate.ts`、`src/usage-ledger-worker.ts`、`src/usage-ledger.ts`、`src/usage-revalue.ts`）。
   - 请求明细 `usage_events` 新增含 `HMAC-SHA256` 完整性校验与全过滤作用域绑定（覆盖快照版本/ID、实际匹配邮箱与复用 `total`）的不透明 keyset 游标分页（完全向后兼容 `offset`），在正常追加写入期间支持列存游标无缝降级回 `event_revisions`；双端明细导出升级为首屏锁定总数与快照身份、按游标分批流式写入临时文件、校验完整行数后原子提交，并在界面关闭/取消/写错或 Rust 流超时与超额时清理全部临时产物（macOS 导出中止与写入/提交统一串行化至 `exportWriteQueue`）（`src/usage-aggregate.ts`、`native/UsageLog.swift`、`windows/app/src/lib/usage-log-export.ts`、`windows/app/src/sheets/UsageLogModal.tsx`、`windows/app/src-tauri/src/commands.rs`）。
   - 合并 `status` 周期轮询中的重复环境快照投影、剥离配额模型中冗余 `supported_mime_types` 映射并按需增量下发环境节点（`src/main.ts`、`src/ipc-projections.ts`、`src/quota.ts`、`native/Assistant.swift`）。
 - **关于页极简化、统一升级前更新弹窗与防打扰 Star 策略（macOS / Windows 同步对齐）**：
@@ -24,7 +27,7 @@
 - **单模型上下文 HUD 卡片视觉统一与核心指标升级**：将单模型状态下的上下文 HUD 卡片升级为与多模型状态齐平的两段式结构，新增 `Step Cache Reuse / 本步缓存复用` 与独立 `Context Compactions / 上下文压缩` 行，并修复窄分栏中上下文卡片二次定位溢出问题（`runtime/hud-instance.js`、`runtime/hud-popover.js`、`runtime/hud-styles.js`、`runtime/hud-i18n.js`、`assets/i18n/`）。
 - **HUD `metrics-engine` 纯结构模块化拆分**：将 5,200+ 行单文件 `src/hud/metrics-engine.ts` 按严格单向依赖拆分为 `src/hud/step-parser.ts`（Protobuf/元数据与子代理引用解析）、`src/hud/context-stages.ts`（多模型与 Orchestrator 上下文阶段分类）、`src/hud/metrics-builder.ts`（指标聚合计算）与瘦身门面 `src/hud/metrics-engine.ts`（完整保留原对外导出签名，零行为变化）。
 - **Windows 运行时代理状态探测与双端分协议核验**：Windows Tauri / Win32 Helper 新增运行中 Antigravity 主进程与 `language_server` 代理环境变量及 Chromium `--proxy-server` 探测与状态提示（`matched` / `mismatch` / `overridden` / `missing` / `unknown`），双端均按 HTTP / HTTPS 协议分别核对，缺失证据时保守回报 `unknown` 不报假绿（`windows/win-helper/src/process.rs`、`windows/app/src-tauri/src/antigravity.rs`、`windows/app/src/pages/SettingsPage.tsx`、`native/SystemProxy.swift`）。
-- **双端验证范围**：macOS 端已完成全量 Node 自动化与回归测试、百万级与 10 万级账本压测、Swift 编译与 AppKit 离屏 UI 测试及无头浏览器回归；Windows x64 端已完成 React/TypeScript 生产构建、前端模拟 IPC 冒烟与导出/缓存契约单测，Rust/Tauri 编译测试与安装器冒烟交由云端 Windows CI 验收，成品安装升级待草稿发版后实机核验。
+- **双端验证范围**：macOS 端已完成全量 Node 自动化与回归测试、百万级与 10 万级账本压测、Swift `-O` 编译与 UI 测试类型检查、无头浏览器回归及 `2.23.0`～`2.38.0` 全版本词典门禁；Windows x64 端已完成 React/TypeScript 生产构建、前端模拟 IPC 冒烟与导出/缓存契约单测，Rust/Tauri 编译测试与安装器冒烟交由云端 Windows CI 验收，成品安装升级待草稿发版后实机核验。
 
 ### Fixed
 - **发版前全模块安全、隔离与事务一致性收口加固**：
@@ -44,7 +47,14 @@
 - **纯数据词典热同步退让清理与代理联动**：当应用内置词典升版并淘汰本地旧热同步缓存时，启动水合自动清理磁盘残留 `dictionary-cache.json`、重置过时 ETag/SHA-256 并同步落盘干净状态；更新代理配置（`proxy_set`）后自动清除失败冷却，仅在已启用自动同步时按需重调度（未开启时保持零外联）（`src/dictionary-feed.ts`、`src/main.ts`）。
 - **自适应主题 HUD 现代色域对比度守卫与上下文卡片两档自适应宽度**：为 `.hud-theme-probe` 补齐 `--secondary-foreground` 与 `--muted-foreground` 探针采样，确保宿主使用 `hsl(...)` / `oklch(...)` / `color-mix(...)` 等现代 CSS 色值定义低对比度辅助文字时仍能准确触发对比度守卫并回退内置安全色；同时将上下文展开 HUD 卡片由固定 `344px` 优化为按状态两档自适应（常规单模型模式收窄至 `296px` 与会话统计 / Token 用量卡片保持一致节奏，启用 Orchestrator 或多模型阶段列表时自动扩展至 `344px` 并实时重算定位）（`runtime/hud-styles.js`、`runtime/hud-instance.js`）。
 - **无头测试浏览器缺失前置兜底**：`test/browser.mjs` 在派生无头浏览器前增加 `existsSync` 校验，未安装 Chrome 且未执行 `node tools/setup-test-browser.mjs` 时直接输出清晰可执行指引而非原始 `ENOENT`。
-- **发版前全量收口与定价同步加固**：同步 `2026-12-01` 官方定价目录并加固价格巡检（过渡宽限期防回滚、未合入告警兜底与规范化去重）；修复 `purge-forked-clones` 旧别名清理与 `deleteSelfAlias` 索引补写、`ensureEventIndexSynced` 空库/整批次边界、大账本缓存复用键及 `UsageLedger` 后台补建关闭竞态；补全 `EnvironmentRegistry` 稳定签名（`quotaGroups` / `familyModelQuota`）、HUD 次要前景 `fail-closed` 对比度与 `hsl()` 解析；完善双端隐私导出对历史无邮箱账号与公式注入的脱敏拦截、Windows 维护弹窗快照与导出流限流/锁分离、Win32 助手敏感结构体零 `Debug` + `Drop` 清零，以及 Homebrew / Scoop 同步工作流正式版与清单交叉校验守卫。
+- **发版前全量收口与定价同步加固**：同步 `2026-12-01` 官方定价目录并加固价格巡检（过渡宽限期防回滚、未合入告警兜底与规范化去重）；修复 `purge-forked-clones` 旧别名清理与 `deleteSelfAlias` 索引补写、`ensureEventIndexSynced` 空库/整批次边界、大账本缓存复用键及 `UsageLedger` 后台补建关闭竞态；补全 `EnvironmentRegistry` 稳定签名（`quotaGroups` / `familyModelQuota`）、HUD 次要前景 `fail-closed` 对比度、`hsl()` 解析及仅估算上下文步 `stepCacheRatio` 置空显示 `—`；完善双端隐私导出对历史无邮箱账号与公式注入的脱敏拦截、游标降级 `event_revisions` 账号 `TRIM` 对齐、历史重估未收口恢复日志防覆盖、Windows `UsageCacheCoordinator.invalidate()` 推进代次并清理在途请求、`0`（仅手动）按配置动态停用配额后台定时器与异步复核、双端代理脱敏剥离 URL 后缀、NSIS 半升级中断重试补移旧件保护、Star 提示损坏/写入失败保守隐藏、Windows 维护弹窗快照与导出流限流/锁分离、Win32 助手敏感结构体零 `Debug` + `Drop` 清零，以及 Homebrew / Scoop 同步工作流正式版与清单交叉校验守卫。
+- **跨端全模块细节收口与 UX 对齐**：
+  - **并发与后台任务竞态防线**：隔离自动刷新取消信号与并发手动刷新，`detectCurrentAntigravityEmail` 与启动身份探测统一走只读 `identityOnly` 路径；动态对齐过期配额补刷周期（`autoQuotaRefreshEpoch`）与 SSH 缓存 TTL；为 `Controller` 远端探测去重加入完成态守卫、`hudOnly` 切换按 `session.updateChain` 严格串行化，以及 `UsageLedger.close()` 排空后终态拒绝防复活。
+  - **半小时时区、重估持久化与 Fork/Protobuf 边界修复**：修复精确时间戳小时桶跨半小时时区 900 秒步进、`ledgerEventPage` 分支目标邮箱口径统一、`revalue_journal` 写入回执后持久 `settled` 防历史误锁，以及 `isStrictSubagentSummary` 排除对话分支（Fork）与 SSH Worker Protobuf 投影上限一致。
+  - **Adaptive HUD 色彩解析与轻量上下文契约**：移除浅色 `.hud-theme-probe` 硬编码 `#FFFFFF` 回退并基于主机探针单一真值评估对比度，支持无单位 `hsl()` 与 CSS `none` 通道关键词；`dictionary-feed` 启动缓存水合增加容量与非符号链接安全校验。
+  - **双端用量配额满额估算与更新安装加固**：为 macOS 配额满额估算弹窗接入可垂直滚动池列表、多账号空目标防误算、千位以上紧凑 USD 展示、查看本轮自动切回「全部环境」并在退出周期还原，以及更新退出通道（`quitForUpdate`）强制收起 `.installing` 弹层与 CSV POSIX 小数点；对齐 Windows 配额刷新透传错误、精确周期下明细刷新保留时间戳、`UsagePage` 报错横幅重试恢复与局部筛选状态同步。
+  - **Windows 安全退出隔离与安装器稳定性**：Win32 助手将常规重启与确认清理后台进程隔离至显式 `--include-detached-daemons` 标志；修复 NSIS 升级文件复制后还原 `$INSTDIR`、残留半成品清理与无备份回滚路径弹窗中止；加固 Tauri 并发同路径导出流互斥锁。
+- **发版前全量深度审核终验收口加固**：将 `Controller` `hudOnly` 过渡中的 `detach` 移出 `session.updateChain` 消除自等待死锁并重检并发升级探针；将 macOS `QuotaEquivalenceSheetController` 等 6 类弹窗及关联控制器统一改用 `weak var app`、`isClosed` 关闭守卫与关闭/退订提前清理，杜绝宿主释放后通知触发的 `SIGABRT` 闪退，并收敛未上报独立配额池；禁止 `pricing_sync_check` 外部任意 URL 传参、锁定官方定价源白名单/每跳重定向与基线防篡改，补全 `AccountsManager` 非取消并发方取消传递及 `acquireProcessLease` 递归深度上限；修复双端未保存 SSH / 本机实时账号（`liveAccountEmail`）周期下钻上下文丢失、小账本半小时时区 900 秒步进偏差与 Windows 托盘 `observedAt`/未知采样时间兜底，并完成 macOS 自更新交换前清理备份、Win32 代理规则列表 fail-closed、Tauri 导出并发提交锁守卫、`ci-windows.yml` 主干必检与 `check-privacy.mjs` 词边界门禁收口（`src/controller.ts`、`src/main.ts`、`src/usage-pricing.ts`、`src/usage-report.ts`、`src/accounts.ts`、`src/process-lock.ts`、`native/QuotaEquivalenceSheetController.swift`、`native/Usage.swift`、`native/UpdateInstaller.swift`、`windows/win-helper/src/process.rs`、`windows/app/src/pages/UsagePage.tsx`、`windows/app/src-tauri/src/commands.rs`、`tools/check-privacy.mjs`、`.github/workflows/ci-windows.yml`）。
 
 ## [1.3.0] - 2026-11-30
 

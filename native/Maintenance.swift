@@ -57,7 +57,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         "Network Persistent State": ("maintenance.catalog.network_state", "antenna.radiowaves.left.and.right")
     ]
 
-    unowned let app: Assistant
+    private(set) weak var app: Assistant?
     let view: NSView
 
     // Header & Primary Action Controls
@@ -106,6 +106,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
     // Popover Audit State
     var detailPopover: NSPopover?
     var activePopoverKind: DetailKind?
+    weak var lastPopoverAnchor: NSView?
     private var languageObserver: NSObjectProtocol?
 
     // State
@@ -449,8 +450,9 @@ final class CachePage: NSObject, NSPopoverDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.dismissDetailPopover()
-            self?.applyLocalizedChrome()
+            guard let self, self.app != nil else { return }
+            self.dismissDetailPopover()
+            self.applyLocalizedChrome()
         }
 
         Design.applyControls(view)
@@ -645,9 +647,10 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func setBusy(_ isBusy: Bool) {
+        let reachable = app?.reachable ?? false
         busy = isBusy
-        scanButton.setBusy(isBusy, available: app.reachable)
-        retentionPopup.isEnabled = !isBusy && app.reachable
+        scanButton.setBusy(isBusy, available: reachable)
+        retentionPopup.isEnabled = !isBusy && reachable
         restoreLatestButton.isEnabled = !isBusy
         sheetDoneButton.isEnabled = !isBusy
         if isBusy {
@@ -656,16 +659,17 @@ final class CachePage: NSObject, NSPopoverDelegate {
             historyLogsSwitch.isEnabled = false
         } else {
             updateSummaryAndControls()
-            if app.pendingLocalizedRebuildAfterMaintenance && app.preferencesController?.maintenanceSheet == nil {
+            if let app, app.pendingLocalizedRebuildAfterMaintenance && app.preferencesController?.maintenanceSheet == nil {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.busy,
-                          self.app.pendingLocalizedRebuildAfterMaintenance,
-                          self.app.preferencesController?.maintenanceSheet == nil else { return }
-                    self.app.pendingLocalizedRebuildAfterMaintenance = false
-                    self.app.cachePage = nil
-                    self.app.preferencesController = nil
-                    if self.app.currentPage == 3 {
-                        self.app.navigate(3, force: true)
+                          let app = self.app,
+                          app.pendingLocalizedRebuildAfterMaintenance,
+                          app.preferencesController?.maintenanceSheet == nil else { return }
+                    app.pendingLocalizedRebuildAfterMaintenance = false
+                    app.cachePage = nil
+                    app.preferencesController = nil
+                    if app.currentPage == 3 {
+                        app.navigate(3, force: true)
                     }
                 }
             }
@@ -673,7 +677,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     func fetch(force: Bool = false, rollbackRetentionDays: Int? = nil) {
-        guard !confirmDialogOpen else { return }
+        guard !confirmDialogOpen, let app else { return }
         if !force && !hasCompletedScan,
            let cached = app.lastMaintenanceScanPayload,
            intVal(cached, "retentionDays", fallback: 7) == selectedRetentionDays,
@@ -739,16 +743,16 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 self.heroSubtitleLabel.toolTip = nil
                 self.heroSubtitleLabel.menu = nil
                 self.setBusy(false)
-                self.app.lastMaintenanceScanPayload = value
-                self.app.lastMaintenanceScanAt = now
+                self.app?.lastMaintenanceScanPayload = value
+                self.app?.lastMaintenanceScanAt = now
                 self.applyScanPayload(value)
-                self.app.preferencesController?.applyStorageScanPayload(value)
+                self.app?.preferencesController?.applyStorageScanPayload(value)
             }
         }
     }
 
     @objc func retentionWindowChanged() {
-        guard !busy, !confirmDialogOpen, app.reachable else {
+        guard !busy, !confirmDialogOpen, app?.reachable == true else {
             if let matchIdx = Self.retentionChoices.firstIndex(where: { $0.days == selectedRetentionDays }) {
                 retentionPopup.selectItem(at: matchIdx)
                 _ = Design.syncPopUpWidth(retentionPopup)
@@ -1025,10 +1029,10 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func relaunchAntigravityAndSyncState(delay: TimeInterval) {
-        app.suppressLifecycleAutoQuit(seconds: 45.0)
+        app?.suppressLifecycleAutoQuit(seconds: 45.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            self.app.openAntigravity()
+            self.app?.openAntigravity()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self, !self.busy else { return }
                 self.syncLiveRunningState()
@@ -1043,7 +1047,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         warn.messageText = L10n.t("maintenance.preflight_blocked_title")
         warn.informativeText = AccountIdentity.maskEmailsInText(msg, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
         warn.addButton(withTitle: L10n.t("maintenance.btn.known"))
-        var parentWindow = app.window
+        var parentWindow = app?.window
         while let sheet = parentWindow?.activeSheetWindow { parentWindow = sheet }
         if let parentWindow, parentWindow.isVisible {
             warn.beginSheetModal(for: parentWindow, completionHandler: nil)
@@ -1058,7 +1062,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
             self?.confirmDialogOpen = false
             handler(resp)
         }
-        var parentWindow = app.window
+        var parentWindow = app?.window
         while let sheet = parentWindow?.activeSheetWindow { parentWindow = sheet }
         if let parentWindow, parentWindow.isVisible {
             alert.beginSheetModal(for: parentWindow, completionHandler: wrapped)
@@ -1073,12 +1077,13 @@ final class CachePage: NSObject, NSPopoverDelegate {
         uiStillRunningKey: String,
         action: @escaping () -> Void
     ) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
         setFeedback(statusText, color: Design.secondary)
         app.terminateDetachedDaemonsGracefully { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 action()
@@ -1086,7 +1091,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 self.setBusy(false)
                 let msg = L10n.t(uiStillRunningKey)
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1095,7 +1100,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
@@ -1114,6 +1119,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         return
         #else
         if appRunning {
+            guard let app else { return }
             setBusy(true)
             app.bridge.send(["command": "maintenance_preflight"]) { [weak self] preflightRes in
                 guard let self else { return }
@@ -1185,13 +1191,14 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func quitAntigravityAndSmartClear(scopes: [String]) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
         setFeedback(L10n.t("maintenance.simple.status_restarting_clean"), color: Design.secondary)
 
         app.quitAntigravityAndWaitDetailed { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 self.performSmartClear(scopes: scopes, restartAfter: true)
@@ -1199,7 +1206,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 self.setBusy(false)
                 let msg = L10n.t("maintenance.error.quit_first_clear")
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1208,13 +1215,14 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
     }
 
     private func performSmartClear(scopes: [String], restartAfter: Bool) {
+        guard let app else { return }
         setBusy(true)
         if restartAfter {
             app.suppressLifecycleAutoQuit(seconds: 90.0)
@@ -1232,7 +1240,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
             switch response {
             case .failure(let error):
                 self.setFeedback(error.localizedDescription, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(error.localizedDescription, error: true)
+                self.app?.showMessage(error.localizedDescription, error: true)
                 self.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.5)
@@ -1257,10 +1265,10 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     msg = L10n.t("maintenance.simple.success_nothing")
                 }
                 self.setFeedback(msg, color: Design.secondary)
-                self.app.showMessage(msg)
+                self.app?.showMessage(msg)
                 self.fetch(force: true)
-                self.app.overview?.fetch()
-                self.app.usagePage?.fetch(force: true)
+                self.app?.overview?.fetch()
+                self.app?.usagePage?.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.6)
                 }
@@ -1278,6 +1286,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         executeRestoreRequest(snapshotId: snapshotId, restartAfter: false)
         #else
         if appRunning {
+            guard let app else { return }
             setBusy(true)
             app.bridge.send(["command": "maintenance_preflight"]) { [weak self] preflightRes in
                 guard let self else { return }
@@ -1348,13 +1357,14 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func quitAntigravityAndRestore(snapshotId: String) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
         setFeedback(L10n.t("maintenance.simple.status_restarting_undo"), color: Design.secondary)
 
         app.quitAntigravityAndWaitDetailed { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 self.executeRestoreRequest(snapshotId: snapshotId, restartAfter: true)
@@ -1362,7 +1372,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 self.setBusy(false)
                 let msg = L10n.t("maintenance.restore.quit_body")
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1371,13 +1381,14 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
                 self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(msg, error: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
     }
 
     private func executeRestoreRequest(snapshotId: String, restartAfter: Bool) {
+        guard let app else { return }
         setBusy(true)
         if restartAfter {
             app.suppressLifecycleAutoQuit(seconds: 90.0)
@@ -1390,7 +1401,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
             switch response {
             case .failure(let error):
                 self.setFeedback(error.localizedDescription, color: accessibleWarningColor(), isError: true)
-                self.app.showMessage(error.localizedDescription, error: true)
+                self.app?.showMessage(error.localizedDescription, error: true)
                 self.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.5)
@@ -1398,10 +1409,10 @@ final class CachePage: NSObject, NSPopoverDelegate {
             case .success(let value):
                 let msg = (value["message"] as? String) ?? L10n.t("maintenance.simple.success_undone")
                 self.setFeedback(msg, color: Design.secondary)
-                self.app.showMessage(msg)
+                self.app?.showMessage(msg)
                 self.fetch(force: true)
-                self.app.overview?.fetch()
-                self.app.usagePage?.fetch(force: true)
+                self.app?.overview?.fetch()
+                self.app?.usagePage?.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.6)
                 }

@@ -242,8 +242,9 @@ export class UsageStatsManager {
     this.pricingCachePath = join(stateDir, 'api_pricing.json');
     this.remotePricingCachePath = join(stateDir, 'remote_pricing.json');
     this.pricingSyncStatePath = join(stateDir, 'pricing-sync-status.json');
-    this.remotePricingUrl = options?.remotePricingUrl ?? process.env.GRAVITYBOX_PRICING_FEED_URL ?? 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json';
-    this.customRemoteUrlConfigured = Boolean(options?.remotePricingUrl || process.env.GRAVITYBOX_PRICING_FEED_URL);
+    const envRemotePricingUrl = process.env.GRAVITYBOX_PRICING_FEED_URL?.trim() || undefined;
+    this.remotePricingUrl = options?.remotePricingUrl ?? envRemotePricingUrl ?? 'https://raw.githubusercontent.com/Enzoo404/gravitybox/main/assets/pricing-feed.json';
+    this.customRemoteUrlConfigured = Boolean(options?.remotePricingUrl || envRemotePricingUrl);
     this.fallbackPricingUrls = options?.fallbackPricingUrls ?? DEFAULT_PRICING_FEED_URLS;
     this.autoRemotePricingSync = false;
     if (pathsEqual(this.geminiDir, defaultGeminiDir) && pathsEqual(stateDir, defaultStateDir)) {
@@ -2027,6 +2028,7 @@ export class UsageStatsManager {
         state: snapshot,
         now,
         force,
+        allowLoopback: this.customRemoteUrlConfigured,
       });
       this.applyPricingSyncState(snapshot);
       this.syncStateLoaded = true;

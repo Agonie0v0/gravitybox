@@ -436,6 +436,7 @@ final class AboutPage: NSObject {
             githubStarBtn.softAccentTint = UpdateSheetController.starWarmTint
             githubStarBtn.softAccentForeground = UpdateSheetController.starWarmForeground
         }
+        githubStarBtn.setAccessibilityLabel(L10n.t("about.project.star_a11y"))
         githubStarBtn.invalidateIntrinsicContentSize()
         githubStarBtn.needsDisplay = true
     }

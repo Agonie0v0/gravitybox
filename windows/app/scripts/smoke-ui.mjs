@@ -171,8 +171,8 @@ export function resolveSmokeBrowserBin({ env = process.env, platform = process.p
 }
 
 /** Build the browser init script that installs a faithful Tauri 2 IPC & event mock using synthetic privacy-safe data. */
-export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 'zh-Hans', initialTheme = 'light' } = {}) {
-  const configJson = JSON.stringify({ version, initialLanguage, initialTheme });
+export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 'zh-Hans', initialTheme = 'light', fixtureProfile = 'default' } = {}) {
+  const configJson = JSON.stringify({ version, initialLanguage, initialTheme, fixtureProfile });
   return `(() => {
     const SEED = ${configJson};
     const nowMs = Date.now();
@@ -191,6 +191,10 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
     const state = {
       tauriCalls: [],
       backendCommands: [],
+      usageEventsPayloads: [],
+      usageSummaryPayloads: [],
+      failNextQuotaRefresh: false,
+      failNextScopedUsage: false,
       autostart: false,
       darkMode: SEED.initialTheme === 'dark',
       trayEnglish: SEED.initialLanguage === 'en',
@@ -233,8 +237,8 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
       dictionarySync: {
         autoSyncEnabled: false,
         active: false,
-        builtinAntigravityVersion: '2.36.0',
-        latestAntigravityVersion: '2.36.0',
+        builtinAntigravityVersion: '2.38.0',
+        latestAntigravityVersion: '2.38.0',
         entryCount: 1420,
         lastCheckAt: nowSec - 1800,
         lastCheckSuccess: true,
@@ -259,7 +263,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         lastUsageSyncedAt: nowSec - 45,
         focused: false,
         quota: {
-          groups: [
+          quotaGroups: [
             {
               key: 'gemini_pro',
               displayName: 'Gemini 3.1 Pro',
@@ -289,7 +293,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         lastUsageSyncedAt: nowSec - 90,
         focused: false,
         quota: {
-          groups: [
+          quotaGroups: [
             {
               key: 'gemini_pro',
               displayName: 'Gemini 3.1 Pro',
@@ -319,6 +323,39 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         lastUsageSyncedAt: nowSec - 3600,
         focused: false,
       },
+      ...(SEED.fixtureProfile === 'd3_1_unsaved'
+        ? [
+            {
+              environmentId: 'ssh:unsaved-box.example.test',
+              kind: 'ssh',
+              hostLabel: 'unsaved-box.example.test',
+              lifecycleState: 'online',
+              online: true,
+              windowCount: 1,
+              accountEmail: 'unsaved-ssh@example.test',
+              accountName: 'Unsaved SSH',
+              subscriptionTier: 'PRO',
+              lastQuotaObservedAt: nowSec - 40,
+              lastUsageSyncedAt: nowSec - 45,
+              focused: false,
+              quota: {
+                quotaGroups: [
+                  {
+                    key: 'gemini_pro',
+                    displayName: 'Gemini 3.1 Pro',
+                    brands: ['gemini'],
+                    availability: 'available',
+                    quotaState: 'ok',
+                    windows: [
+                      { id: '5h', period: '5h', label: '5h', remaining: 0.72, resetTime: reset5hIso, known: true, stale: false },
+                      { id: 'weekly', period: 'weekly', label: 'weekly', remaining: 0.68, resetTime: resetWeeklyIso, known: true, stale: false },
+                    ],
+                  },
+                ],
+              },
+            },
+          ]
+        : []),
     ];
 
     const quotaGroupsPrimary = [
@@ -360,35 +397,87 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
       },
     ];
 
-    const accounts = [
+    const trayObsGroups = [
       {
-        id: 'acc-alice',
-        email: 'alice@example.test',
-        name: 'Alice Demo',
-        subscription_tier: 'PRO',
-        disabled: false,
-        validation_blocked: false,
-        quota_last_updated: nowSec - 25,
-        quotaSourceEnvironmentId: 'local',
-        activeRemoteEnvIds: ['ssh:dev-box.example.test'],
-        credentialReadiness: { state: 'ready', message: 'Ready' },
-        quotaGroups: quotaGroupsPrimary,
-        quota: { groups: quotaGroupsPrimary },
-      },
-      {
-        id: 'acc-bob',
-        email: 'bob@example.test',
-        name: 'Bob Standby',
-        subscription_tier: 'ULTRA',
-        disabled: false,
-        validation_blocked: false,
-        quota_last_updated: nowSec - 300,
-        quotaSourceEnvironmentId: 'local',
-        credentialReadiness: { state: 'ready', message: 'Ready' },
-        quotaGroups: quotaGroupsStandby,
-        quota: { groups: quotaGroupsStandby },
+        key: 'gemini_pro',
+        displayName: 'Gemini 3.1 Pro',
+        brands: ['gemini'],
+        availability: 'available',
+        quotaState: 'ok',
+        windows: [
+          {
+            id: '5h',
+            period: '5h',
+            label: '5h',
+            remaining: 0.88,
+            resetTime: reset5hIso,
+            known: true,
+            stale: false,
+            observedAt: nowSec - 120,
+          },
+        ],
       },
     ];
+
+    const accounts =
+      SEED.fixtureProfile === 'd3_1_local_unsaved'
+        ? []
+        : SEED.fixtureProfile === 'tray_observed_fallback'
+        ? [
+            {
+              id: 'acc-obs',
+              email: 'obs@example.test',
+              name: 'Obs Fallback',
+              subscription_tier: 'PRO',
+              disabled: false,
+              validation_blocked: false,
+              quotaSourceEnvironmentId: 'local',
+              credentialReadiness: { state: 'ready', message: 'Ready' },
+              quotaGroups: trayObsGroups,
+              quota: { quotaGroups: trayObsGroups },
+            },
+            {
+              id: 'acc-unknown-time',
+              email: 'unknown-time@example.test',
+              name: 'Unknown Timestamp',
+              subscription_tier: 'ULTRA',
+              disabled: false,
+              validation_blocked: false,
+              quotaSourceEnvironmentId: 'local',
+              credentialReadiness: { state: 'ready', message: 'Ready' },
+              quotaGroups: quotaGroupsStandby,
+              quota: { quotaGroups: quotaGroupsStandby },
+            },
+          ]
+        : [
+            {
+              id: 'acc-alice',
+              email: 'alice@example.test',
+              name: 'Alice Demo',
+              subscription_tier: 'PRO',
+              disabled: false,
+              validation_blocked: false,
+              quota_last_updated: nowSec - 25,
+              quotaSourceEnvironmentId: 'local',
+              activeRemoteEnvIds: ['ssh:dev-box.example.test'],
+              credentialReadiness: { state: 'ready', message: 'Ready' },
+              quotaGroups: quotaGroupsPrimary,
+              quota: { quotaGroups: quotaGroupsPrimary },
+            },
+            {
+              id: 'acc-bob',
+              email: 'bob@example.test',
+              name: 'Bob Standby',
+              subscription_tier: 'ULTRA',
+              disabled: false,
+              validation_blocked: false,
+              quota_last_updated: nowSec - 300,
+              quotaSourceEnvironmentId: 'local',
+              credentialReadiness: { state: 'ready', message: 'Ready' },
+              quotaGroups: quotaGroupsStandby,
+              quota: { quotaGroups: quotaGroupsStandby },
+            },
+          ];
 
     const byModel = [
       {
@@ -518,10 +607,39 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         speedDurationSeconds: Number(((row.speedDurationSeconds || 0) * multiplier).toFixed(1)),
       }));
 
-    const buildUsageReply = (period, startDate, endDate, environmentId = 'all', accountId = 'all') => {
-      const multiplier = period === 'today' ? 1 : period === '7d' ? 5 : period === '30d' ? 14 : period === 'all' ? 22 : 3;
-      const totalTokens = 1347500 * multiplier;
-      const requestCount = 97 * multiplier;
+    const buildUsageReply = (
+      period,
+      startDate,
+      endDate,
+      environmentId = 'all',
+      accountId = 'all',
+      startSec = null,
+      endExclusiveSec = null,
+    ) => {
+      const hasExactTs =
+        period === 'custom' &&
+        typeof startSec === 'number' &&
+        typeof endExclusiveSec === 'number' &&
+        endExclusiveSec > startSec;
+      const durationSec = hasExactTs ? endExclusiveSec - startSec : 0;
+      const multiplier =
+        hasExactTs
+          ? durationSec <= 6 * 3600
+            ? 0.85
+            : durationSec > 2 * 86400
+            ? 4.2
+            : 2.1
+          : period === 'today'
+          ? 1
+          : period === '7d'
+          ? 5
+          : period === '30d'
+          ? 14
+          : period === 'all'
+          ? 22
+          : 3;
+      const totalTokens = Math.round(1347500 * multiplier);
+      const requestCount = Math.round(97 * multiplier);
       const estimatedUsd = Number((4.16 * multiplier).toFixed(2));
       const scaledByModel = scaleUsageEntries(byModel, multiplier);
       const scaledByModelEffort = scaleUsageEntries(byModelEffort, multiplier);
@@ -553,18 +671,18 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         },
         summary: {
           totalTokens,
-          promptTokens: 730000 * multiplier,
-          candidatesTokens: 109500 * multiplier,
-          cachedTokens: 490000 * multiplier,
-          cacheWriteTokens: 18000 * multiplier,
+          promptTokens: Math.round(730000 * multiplier),
+          candidatesTokens: Math.round(109500 * multiplier),
+          cachedTokens: Math.round(490000 * multiplier),
+          cacheWriteTokens: Math.round(18000 * multiplier),
           requestCount,
           estimatedUsd,
           cacheHitRate: 40.2,
           avgOutputTps: 81.2,
           medianOutputTps: 79.6,
-          speedSampleCount: 89 * multiplier,
-          speedOutputTokens: 106300 * multiplier,
-          speedDurationSeconds: 1313.4 * multiplier,
+          speedSampleCount: Math.round(89 * multiplier),
+          speedOutputTokens: Math.round(106300 * multiplier),
+          speedDurationSeconds: Number((1313.4 * multiplier).toFixed(1)),
           hasThinkingEffortVariants: true,
           databasesScanned: 2,
           databasesDiscovered: 2,
@@ -577,9 +695,9 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         byModelEffort: scaledByModelEffort,
         hasThinkingEffortVariants: true,
         avgOutputTps: 81.2,
-        speedSampleCount: 89 * multiplier,
-        speedOutputTokens: 106300 * multiplier,
-        speedDurationSeconds: 1313.4 * multiplier,
+        speedSampleCount: Math.round(89 * multiplier),
+        speedOutputTokens: Math.round(106300 * multiplier),
+        speedDurationSeconds: Number((1313.4 * multiplier).toFixed(1)),
         todayHourly,
         dailyTrends,
         ...(isCustom
@@ -587,6 +705,14 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
               customRange: {
                 startDate: resolvedStart,
                 endDate: resolvedEnd,
+                ...(hasExactTs
+                  ? {
+                      startSec,
+                      endExclusiveSec,
+                      isExactTimestamp: true,
+                      useHourly: durationSec <= 48 * 3600,
+                    }
+                  : {}),
                 dayCount,
                 isSingleDay: resolvedStart === resolvedEnd,
               },
@@ -650,7 +776,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
             ok: true,
             status: {
               mode: 'connected',
-              appVersion: '2.36.0',
+              appVersion: '2.38.0',
               locale: state.uiConfig.appLanguage === 'en' ? 'en' : 'zh-Hans',
               configuredLanguage: state.uiConfig.appLanguage || 'system',
               translationEnabled: true,
@@ -671,21 +797,52 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           };
         case 'dashboard_summary': {
           const today = buildUsageReply('today', undefined, undefined, payload.environmentId || 'all', 'all');
+          const dashAcc =
+            SEED.fixtureProfile === 'd3_1_local_unsaved'
+              ? {
+                  total: 0,
+                  currentAccountId: null,
+                  activeEmail: 'local-live@example.test',
+                  configuredEmail: 'local-live@example.test',
+                  isLiveVerified: true,
+                  activeName: 'Local Live Unsaved',
+                  activeTier: 'PRO',
+                  liveAccountEmail: 'local-live@example.test',
+                  readyCount: 1,
+                  autoSwitchEnabled: false,
+                  quotaGroups: quotaGroupsPrimary,
+                  quota: { quotaGroups: quotaGroupsPrimary },
+                }
+              : SEED.fixtureProfile === 'tray_observed_fallback'
+              ? {
+                  ...accounts[0],
+                  total: accounts.length,
+                  currentAccountId: 'acc-obs',
+                  activeEmail: 'obs@example.test',
+                  configuredEmail: 'obs@example.test',
+                  isLiveVerified: true,
+                  activeName: 'Obs Fallback',
+                  activeTier: 'PRO',
+                  liveAccountEmail: 'obs@example.test',
+                  readyCount: 2,
+                  autoSwitchEnabled: false,
+                }
+              : {
+                  ...accounts[0],
+                  total: accounts.length,
+                  currentAccountId: 'acc-alice',
+                  activeEmail: 'alice@example.test',
+                  configuredEmail: 'alice@example.test',
+                  isLiveVerified: true,
+                  activeName: 'Alice Demo',
+                  activeTier: 'PRO',
+                  liveAccountEmail: 'alice@example.test',
+                  readyCount: 2,
+                  autoSwitchEnabled: state.autoSwitchConfig.enabled,
+                };
           return {
             ok: true,
-            accounts: {
-              ...accounts[0],
-              total: accounts.length,
-              currentAccountId: 'acc-alice',
-              activeEmail: 'alice@example.test',
-              configuredEmail: 'alice@example.test',
-              isLiveVerified: true,
-              activeName: 'Alice Demo',
-              activeTier: 'PRO',
-              liveAccountEmail: 'alice@example.test',
-              readyCount: 2,
-              autoSwitchEnabled: state.autoSwitchConfig.enabled,
-            },
+            accounts: dashAcc,
             usage: {
               todayTokens: today.summary.totalTokens,
               totalTokens: today.summary.totalTokens * 12,
@@ -703,7 +860,14 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           };
         }
         case 'account_list':
-          return { ok: true, activeId: 'acc-alice', currentAccountId: 'acc-alice', identityState: 'verified', accounts, pendingSwitch: false };
+          return {
+            ok: true,
+            activeId: SEED.fixtureProfile === 'd3_1_local_unsaved' ? null : accounts[0]?.id ?? null,
+            currentAccountId: SEED.fixtureProfile === 'd3_1_local_unsaved' ? null : accounts[0]?.id ?? null,
+            identityState: 'verified',
+            accounts,
+            pendingSwitch: false,
+          };
         case 'auto_switch_get':
           return { ok: true, config: { ...state.autoSwitchConfig } };
         case 'auto_switch_set':
@@ -712,8 +876,28 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         case 'auto_switch_best':
           return { ok: true, currentAccount: accounts[0], bestCandidate: accounts[1], account: accounts[1], shouldSwitch: false, reason: 'Current account has healthy quota' };
         case 'usage_summary': {
+          state.usageSummaryPayloads.push({
+            period: payload.period,
+            environmentId: payload.environmentId || 'all',
+            accountId: payload.accountId || 'all',
+            startSec: payload.startSec ?? null,
+            endExclusiveSec: payload.endExclusiveSec ?? null,
+          });
+          if (state.failNextScopedUsage && ((payload.environmentId && payload.environmentId !== 'all') || (payload.accountId && payload.accountId !== 'all'))) {
+            const msg = typeof state.failNextScopedUsage === 'string' ? state.failNextScopedUsage : 'Simulated scoped ledger read error';
+            state.failNextScopedUsage = false;
+            throw new Error(msg);
+          }
           const period = payload.period || 'today';
-          const base = buildUsageReply(period, payload.startDate, payload.endDate, payload.environmentId, payload.accountId);
+          const base = buildUsageReply(
+            period,
+            payload.startDate,
+            payload.endDate,
+            payload.environmentId,
+            payload.accountId,
+            payload.startSec ?? null,
+            payload.endExclusiveSec ?? null,
+          );
           if (period !== 'custom' && (!payload.accountId || payload.accountId === 'all') && (!payload.environmentId || payload.environmentId === 'all')) {
             base.periods = {
               today: buildUsageReply('today'),
@@ -725,6 +909,17 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
           return base;
         }
         case 'usage_events':
+          state.usageEventsPayloads.push({
+            period: payload.period,
+            startDate: payload.startDate,
+            endDate: payload.endDate,
+            startSec: payload.startSec,
+            endExclusiveSec: payload.endExclusiveSec,
+            environmentId: payload.environmentId,
+            accountId: payload.accountId,
+            offset: payload.offset,
+            force: payload.force,
+          });
           return {
             ok: true,
             snapshot_id: 'snap-events-fixture',
@@ -841,6 +1036,11 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
         case 'quota_refresh_all':
         case 'quota_refresh':
         case 'remote_quota_refresh':
+          if (state.failNextQuotaRefresh) {
+            const msg = typeof state.failNextQuotaRefresh === 'string' ? state.failNextQuotaRefresh : 'Simulated quota refresh error';
+            state.failNextQuotaRefresh = false;
+            throw new Error(msg);
+          }
           return { ok: true, refreshed: true };
         default:
           return { ok: true };
@@ -898,7 +1098,7 @@ export function buildTauriMockInitScript({ version = '1.3.0', initialLanguage = 
                 installDir: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity',
                 exePath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe',
                 installed: true,
-                version: '2.36.0',
+                version: '2.38.0',
                 running: true,
                 debugPortReady: true,
               },
@@ -1157,7 +1357,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
     await browserCdp.connect();
     openClients.push(browserCdp);
 
-    const openMockedPage = async ({ hash, width, height, initialTheme = 'light', initialLanguage = 'zh-Hans' }) => {
+    const openMockedPage = async ({ hash, width, height, initialTheme = 'light', initialLanguage = 'zh-Hans', fixtureProfile = 'default' }) => {
       const { targetId } = await browserCdp.send('Target.createTarget', { url: 'about:blank' });
       const pageTarget = await waitUntil(async () => {
         const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
@@ -1193,7 +1393,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
         features: [{ name: 'prefers-color-scheme', value: initialTheme }],
       });
       await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
-        source: buildTauriMockInitScript({ version, initialTheme, initialLanguage }),
+        source: buildTauriMockInitScript({ version, initialTheme, initialLanguage, fixtureProfile }),
       });
       await cdp.send('Page.navigate', { url: `${origin}/index.html${hash}` });
       await waitUntil(async () => cdp.evaluate(`document.readyState === 'complete' && (document.body?.innerText?.trim()?.length || 0) > 40`), 10000, `render ${hash}`);
@@ -1276,28 +1476,100 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await assertViewHealthy(main, '用量页-按模型', mainErrors);
       await captureShot(main, screenshotDir, '04-usage-model.png');
 
-      // Switch to 1.3.0 thinking effort split
+      // Verify v1.3.1 single-row UsagePage header (no legacy second context-bar row) & merged scope menu
+      const headerLayoutCheck = await main.evaluate(`(() => {
+        const row = document.querySelector('[data-testid="win-usage-header-row"]');
+        const legacyBar = document.querySelector('.gb-usage-context-bar');
+        const title = row?.querySelector('.gb-page-title');
+        const scopeBtn = document.querySelector('[data-testid="win-usage-scope-trigger"]');
+        const periodSeg = document.querySelector('[data-testid="win-usage-period-segment"]');
+        const moreBtn = document.querySelector('[data-testid="win-usage-custom-trigger"]');
+        const refreshBtn = document.querySelector('[data-testid="win-usage-refresh-btn"]');
+        const exportBtn = document.querySelector('[data-testid="win-usage-export-btn"]');
+        if (!row || !title || !moreBtn || !refreshBtn || !exportBtn) return null;
+        const rowRect = row.getBoundingClientRect();
+        const rects = [title, scopeBtn, periodSeg, moreBtn, refreshBtn, exportBtn]
+          .filter(Boolean)
+          .map((el) => el.getBoundingClientRect());
+        const singleRow = rects.every((r) => Math.abs((r.top + r.bottom) / 2 - (rowRect.top + rowRect.bottom) / 2) <= 6);
+        const noOverflow = rects.every((r) => r.right <= rowRect.right + 1.5);
+        let noOverlap = true;
+        for (let i = 1; i < rects.length; i += 1) {
+          if (rects[i - 1].right > rects[i].left + 1) noOverlap = false;
+        }
+        return {
+          hasLegacyBar: Boolean(legacyBar),
+          singleRow,
+          noOverflow,
+          noOverlap,
+          scopeVisible: Boolean(scopeBtn),
+          scopeText: scopeBtn?.textContent?.trim() || '',
+          moreText: moreBtn.textContent?.trim() || '',
+          periodVisible: Boolean(periodSeg),
+        };
+      })()`);
+      assert.ok(headerLayoutCheck && !headerLayoutCheck.hasLegacyBar, '用量页不应再渲染旧的第二行 .gb-usage-context-bar');
+      assert.ok(headerLayoutCheck.singleRow && headerLayoutCheck.noOverflow && headerLayoutCheck.noOverlap, `用量页单行顶栏对齐/防重叠检查失败: ${JSON.stringify(headerLayoutCheck)}`);
+      assert.ok(headerLayoutCheck.scopeVisible && headerLayoutCheck.periodVisible, `默认宽度下应同时显示作用域胶囊与 4 段常用周期: ${JSON.stringify(headerLayoutCheck)}`);
+      assert.match(headerLayoutCheck.moreText, /更多|More/, `时间胶囊未选中自定义时应显示「更多/More」(实际: ${headerLayoutCheck.moreText})`);
+
+      // Open merged scope menu and verify grouped Environment/Account items + abbreviated label on selection
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-menu"]'))`), 5000, 'usage scope menu');
+      const scopeMenuInfo = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const m = document.querySelector('[data-testid="win-usage-scope-menu"]');
+        if (!m) return null;
+        return {
+          alpha: parseColor(getComputedStyle(m).backgroundColor).a,
+          text: m.innerText || '',
+          itemCount: m.querySelectorAll('.gb-usage-scope-item').length,
+        };
+      })()`);
+      assert.ok(scopeMenuInfo && scopeMenuInfo.alpha >= 0.85 && scopeMenuInfo.itemCount >= 2, `作用域菜单检查失败: ${JSON.stringify(scopeMenuInfo)}`);
+      const pickedAcc = await main.evaluate(`(() => {
+        const items = Array.from(document.querySelectorAll('[data-testid^="win-usage-scope-acc-"]'))
+          .filter((el) => el.getAttribute('data-testid') !== 'win-usage-scope-acc-all');
+        if (!items.length) return false;
+        items[0].click();
+        return true;
+      })()`);
+      assert.equal(pickedAcc, true, '作用域菜单中未找到具体账号选项');
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]')`), 5000, 'scope menu close after pick');
+      const activeScopeCheck = await main.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid="win-usage-scope-trigger"]');
+        return { active: Boolean(btn?.classList.contains('is-active')), text: btn?.textContent?.trim() || '' };
+      })()`);
+      assert.ok(activeScopeCheck.active && activeScopeCheck.text.length > 0 && !activeScopeCheck.text.includes('@'), `选中账号后作用域胶囊应激活并显示简称（不含 @）: ${JSON.stringify(activeScopeCheck)}`);
+      // Reset account back to all
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-acc-all"]'))`), 5000, 'scope menu reopen');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-acc-all"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]')`), 5000, 'scope menu close reset');
+
+      // Switch to 1.3.0 thinking effort split (now anchored in Model Breakdown card header)
       const switchedEffort = await main.evaluate(`(() => {
-        const btns = Array.from(document.querySelectorAll('.gb-usage-context-bar .gb-segmented-btn'));
-        const target = btns.find(b => /思考档|Thinking/i.test(b.textContent || ''));
+        const seg = document.querySelector('[data-testid="win-usage-breakdown-header"] [data-testid="win-usage-effort-segment"]');
+        if (!seg) return false;
+        const btns = Array.from(seg.querySelectorAll('.gb-segmented-btn'));
+        const target = btns.find(b => /思考档|Thinking|Effort/i.test(b.textContent || ''));
         if (!target) return false;
         target.click();
         return true;
       })()`);
-      assert.equal(switchedEffort, true, '未找到「按思考档」切换按钮');
+      assert.equal(switchedEffort, true, '未在模型用量卡片标题栏找到「按思考档」切换按钮');
       await waitUntil(async () => main.evaluate(`document.body.innerText.includes('High') && document.body.innerText.includes('Low')`), 5000, 'thinking effort badges');
       await assertViewHealthy(main, '用量页-按思考档', mainErrors);
       await captureShot(main, screenshotDir, '05-usage-thinking.png');
 
       // Switch to hybrid custom date range popover (official cycles + embedded calendar)
       const switchedCustom = await main.evaluate(`(() => {
-        const trigger = document.querySelector('[data-testid="win-usage-custom-trigger"]')
-          || Array.from(document.querySelectorAll('.gb-usage-sticky-header button')).find(b => /自定义|Custom/i.test(b.textContent || ''));
+        const trigger = document.querySelector('[data-testid="win-usage-custom-trigger"]');
         if (!trigger) return false;
         trigger.click();
         return true;
       })()`);
-      assert.equal(switchedCustom, true, '未找到「自定义」日期区间按钮');
+      assert.equal(switchedCustom, true, '未找到「更多」日期区间按钮');
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-popover"], [role="dialog"]'))`), 5000, 'custom range popover');
       await assertViewHealthy(main, '用量页-自定义日历', mainErrors);
       const customPopoverCheck = await main.evaluate(`(() => {
@@ -1311,25 +1583,56 @@ async function runSmoke({ screenshotDir = null } = {}) {
           const circle = d.querySelector('.gb-calendar-day-circle') || d;
           return contrastRatio(d, circle);
         });
+        const hintEl = pop.querySelector('[data-testid="win-custom-calendar-hint"]');
+        const calBoxEl = pop.querySelector('.gb-custom-range-calendar-box');
+        const hintRect = hintEl ? hintEl.getBoundingClientRect() : null;
+        const calBoxRect = calBoxEl ? calBoxEl.getBoundingClientRect() : null;
         return {
           alpha: bg.a,
           left: rect.left,
           right: rect.right,
+          height: rect.height,
           innerWidth: window.innerWidth,
           selectedCount: selectedDays.length,
           minDayContrast: dayContrasts.length ? Math.min(...dayContrasts) : 0,
+          hintText: (hintEl?.textContent || '').trim(),
+          hintInsetOffset: hintRect && calBoxRect ? hintRect.left - calBoxRect.left : -1,
         };
       })()`);
       assert.ok(customPopoverCheck && customPopoverCheck.alpha >= 0.85, `UsageCustomRangePopover 背景不透明度不足 (alpha=${customPopoverCheck?.alpha})`);
       assert.ok(customPopoverCheck.left >= 0 && customPopoverCheck.right <= customPopoverCheck.innerWidth, `UsageCustomRangePopover 越界 (${customPopoverCheck.left}..${customPopoverCheck.right} / ${customPopoverCheck.innerWidth})`);
       assert.ok(customPopoverCheck.selectedCount > 0 && customPopoverCheck.minDayContrast >= 4.5, `自定义日历选中日期对比度不足 (${customPopoverCheck.minDayContrast.toFixed(2)})`);
+      assert.equal(customPopoverCheck.hintText, '点击日历选择起止日期', `日历底栏提示文案应为「点击日历选择起止日期」，实际: ${customPopoverCheck.hintText}`);
+      assert.ok(customPopoverCheck.hintInsetOffset >= 8 && customPopoverCheck.hintInsetOffset <= 14, `日历底栏提示应与日历卡片 10px 内边距齐平，实际偏移 ${customPopoverCheck.hintInsetOffset}`);
+
+      // Verify in-place days <-> months <-> years drill-down, zero height jump, and Escape layer return
+      await main.evaluate(`document.querySelector('[data-testid="win-calendar-title-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`document.querySelectorAll('[data-testid="win-calendar-months-grid"] .gb-calendar-picker-cell').length === 12`), 5000, 'calendar months grid');
+      const monthsHeight = await main.evaluate(`document.querySelector('[data-testid="win-usage-custom-popover"]')?.getBoundingClientRect().height || 0`);
+      assert.ok(Math.abs(monthsHeight - customPopoverCheck.height) <= 2, `切至月份网格时浮层高度不应跳动 (${monthsHeight} vs ${customPopoverCheck.height})`);
+
+      await main.evaluate(`document.querySelector('[data-testid="win-calendar-title-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`document.querySelectorAll('[data-testid="win-calendar-years-grid"] .gb-calendar-picker-cell').length === 12`), 5000, 'calendar years grid');
+      const yearsHeight = await main.evaluate(`document.querySelector('[data-testid="win-usage-custom-popover"]')?.getBoundingClientRect().height || 0`);
+      assert.ok(Math.abs(yearsHeight - customPopoverCheck.height) <= 2, `切至年份网格时浮层高度不应跳动 (${yearsHeight} vs ${customPopoverCheck.height})`);
+
+      await main.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-calendar-months-grid"]')) && Boolean(document.querySelector('[data-testid="win-usage-custom-popover"]'))`), 5000, 'Escape from years returns to months without closing popover');
+
+      await main.evaluate(`document.querySelector('[data-testid="win-calendar-title-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-calendar-year-2024"]'))`), 5000, 're-enter years grid');
+      await main.evaluate(`document.querySelector('[data-testid="win-calendar-year-2024"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-calendar-months-grid"]')) && (document.querySelector('[data-testid="win-calendar-title-btn"]')?.textContent || '').includes('2024')`), 5000, 'select year 2024 transitions to months');
+      await main.evaluate(`document.querySelector('[data-testid="win-calendar-month-5"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-calendar-grid')) && (document.querySelector('[data-testid="win-calendar-title-btn"]')?.textContent || '').includes('2024年5月')`), 5000, 'select month 5 transitions back to 2024-05 days grid');
+
       await captureShot(main, screenshotDir, '06-usage-custom-datepicker.png');
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-custom-popover"]')`), 5000, 'custom range popover close');
 
       // Open UsagePage export menu and assert opaque surface
       const openedUsageExport = await main.evaluate(`(() => {
-        const btn = Array.from(document.querySelectorAll('.gb-usage-sticky-header button')).find(b => b.getAttribute('aria-haspopup') === 'menu');
+        const btn = document.querySelector('[data-testid="win-usage-export-btn"]');
         if (!btn) return false;
         btn.click();
         return true;
@@ -1383,11 +1686,243 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await assertViewHealthy(main, '价格基准弹窗', mainErrors);
       await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
       await waitUntil(async () => main.evaluate(`!document.querySelector('.gb-modal-overlay')`), 5000, 'pricing modal close');
+
+      // Verify inline Quota Equivalence & Request Log pill entries (shared style, no trailing ellipsis, AA contrast) & 2x2 comparison modal
+      const pillMetrics = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const pill = document.querySelector('[data-testid="win-usage-quota-est-btn"]');
+        const reqPill = document.querySelector('[data-testid="win-usage-request-details-btn"]');
+        const heading = document.querySelector('[data-testid="win-usage-trend-heading"]');
+        if (!pill || !reqPill || !heading) return null;
+        const pRect = pill.getBoundingClientRect();
+        const rRect = reqPill.getBoundingClientRect();
+        const hRect = heading.getBoundingClientRect();
+        const overlap =
+          pRect.left < hRect.right + 1 &&
+          pRect.right > hRect.left - 1 &&
+          pRect.top < hRect.bottom + 1 &&
+          pRect.bottom > hRect.top - 1;
+        return {
+          visible: pRect.width > 20 && pRect.height >= 18,
+          reqVisible: rRect.width > 20 && Math.abs(rRect.height - pRect.height) <= 1,
+          reqHasPillClass: reqPill.classList.contains('gb-usage-inline-pill'),
+          reqHasChevron: Boolean(reqPill.querySelector('.gb-usage-inline-pill-chevron')),
+          reqText: (reqPill.textContent || '').trim(),
+          reqContrast: contrastRatio(reqPill),
+          overlap,
+          contrast: contrastRatio(pill),
+          quotaCmdsBefore: window.__GB_SMOKE_STATE__.backendCommands.filter((c) => /^quota_refresh/.test(c)).length,
+        };
+      })()`);
+      assert.ok(pillMetrics && pillMetrics.visible, '用量页未渲染 Token 用量标题右侧「≈ 额度估算」微胶囊入口');
+      assert.ok(pillMetrics.reqVisible && pillMetrics.reqHasPillClass && pillMetrics.reqHasChevron, `请求明细按钮应共用 gb-usage-inline-pill 胶囊样式与右箭头 (${JSON.stringify(pillMetrics)})`);
+      assert.equal(pillMetrics.reqText, '请求明细', `请求明细按钮应去掉省略号，实际: ${pillMetrics.reqText}`);
+      assert.ok(pillMetrics.reqContrast >= 4.5, `「请求明细」微胶囊文字对比度不足 (${pillMetrics.reqContrast.toFixed(2)})`);
+      assert.equal(pillMetrics.overlap, false, '「≈ 额度估算」微胶囊与右上角趋势标题发生矩形碰撞');
+      assert.ok(pillMetrics.contrast >= 4.5, `「≈ 额度估算」微胶囊文字对比度不足 (${pillMetrics.contrast.toFixed(2)})`);
+
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-quota-est-btn"]')?.click()`);
+      await waitUntil(
+        async () =>
+          main.evaluate(
+            `Boolean(document.querySelector('[data-testid="win-quota-est-modal"]')) && document.querySelectorAll('.gb-quota-est-card').length === 4 && (document.querySelector('[data-testid="win-quota-est-modal"]')?.innerText || '').includes('$')`,
+          ),
+        5000,
+        'quota equivalence 2x2 modal loaded',
+      );
+      await assertViewHealthy(main, '官方额度估算弹窗', mainErrors);
+      const modalCheck = await main.evaluate(`(() => {
+        ${BROWSER_WCAG_HELPER}
+        const panel = document.querySelector('.gb-modal-panel');
+        const cards = Array.from(document.querySelectorAll('.gb-quota-est-card'));
+        const cardMetrics = cards.map((c) => {
+          const r = c.getBoundingClientRect();
+          const bg = parseColor(getComputedStyle(c).backgroundColor);
+          const hero = c.querySelector('.gb-quota-est-hero');
+          return {
+            w: r.width,
+            h: r.height,
+            bgAlpha: bg.a,
+            textLen: (c.innerText || '').trim().length,
+            heroContrast: hero ? contrastRatio(hero, c) : 0,
+          };
+        });
+        const quotaCmdsAfter = window.__GB_SMOKE_STATE__.backendCommands.filter((c) => /^quota_refresh/.test(c)).length;
+        return {
+          panelAlpha: panel ? parseColor(getComputedStyle(panel).backgroundColor).a : 0,
+          cardCount: cards.length,
+          allVisible: cardMetrics.every((m) => m.w > 180 && m.h > 80 && m.bgAlpha >= 0.85 && m.textLen > 12),
+          minHeroContrast: cardMetrics.length ? Math.min(...cardMetrics.map((m) => m.heroContrast)) : 0,
+          quotaCmdsAfter,
+        };
+      })()`);
+      assert.ok(modalCheck.panelAlpha >= 0.85, `官方额度估算弹窗面板背景透明 (alpha=${modalCheck.panelAlpha})`);
+      assert.equal(modalCheck.cardCount, 4, `官方额度估算弹窗应展示 4 张 2x2 卡片，实际 ${modalCheck.cardCount}`);
+      assert.equal(modalCheck.allVisible, true, '官方额度估算弹窗存在不可见或透明卡片');
+      assert.ok(modalCheck.minHeroContrast >= 4.5, `官方额度估算卡片主值对比度不足 (${modalCheck.minHeroContrast.toFixed(2)})`);
+      assert.equal(
+        modalCheck.quotaCmdsAfter,
+        pillMetrics.quotaCmdsBefore,
+        '打开官方额度估算弹窗时严禁触发任何后台配额刷新 RPC',
+      );
+
+      // Verify rules popover opens from info button, keeps tier pct labels unclipped, unifies formula copy, and first Escape dismisses only the popover
+      await main.evaluate(`document.querySelector('[data-testid="win-quota-est-info-btn"]')?.click()`);
+      await waitUntil(
+        async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-quota-est-rules-popover"]'))`),
+        3000,
+        'quota est rules popover opened',
+      );
+      const rulesCheck = await main.evaluate(`(() => {
+        const pctEls = Array.from(document.querySelectorAll('[data-testid="win-quota-est-rules-popover"] .gb-quota-est-popover-pct'));
+        const pctTexts = pctEls.map((el) => (el.textContent || '').trim());
+        const allPctUnclipped = pctEls.length === 4 && pctEls.every((el) => el.scrollWidth <= el.clientWidth + 1);
+        const footText = (document.querySelector('.gb-quota-est-footnote')?.textContent || '').trim();
+        return { pctTexts, allPctUnclipped, footText };
+      })()`);
+      assert.equal(rulesCheck.allPctUnclipped, true, `估算说明左列阈值发生挤压裁切: ${JSON.stringify(rulesCheck)}`);
+      assert.ok(rulesCheck.pctTexts.includes('5%–14%'), `估算说明缺少 5%–14% 档位: ${JSON.stringify(rulesCheck.pctTexts)}`);
+      assert.ok(rulesCheck.footText.includes('「已花费用 ÷ 已用比例」'), `底部注脚应统一包含「已花费用 ÷ 已用比例」，实际: ${rulesCheck.footText}`);
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(
+        async () => main.evaluate(`!document.querySelector('[data-testid="win-quota-est-rules-popover"]') && Boolean(document.querySelector('[data-testid="win-quota-est-modal"]'))`),
+        3000,
+        'first Escape closed rules popover without closing modal',
+      );
+
+      // Verify ≈ prefix on full USD & Tokens, plus inline quota refresh failure banner display
+      const estFormatOk = await main.evaluate(`(() => {
+        const heroes = Array.from(document.querySelectorAll('.gb-quota-est-hero:not(.is-placeholder)'));
+        const subs = Array.from(document.querySelectorAll('.gb-quota-est-submetric strong'));
+        return heroes.length > 0 && heroes.every((el) => /^[≈≥]\\s*\\$/.test((el.textContent || '').trim()))
+          && subs.length > 0 && subs.every((el) => /^≈\\s+/.test((el.textContent || '').trim()));
+      })()`);
+      assert.equal(estFormatOk, true, '官方额度估算卡片主值与满额 Token 必须展示 ≈ 前缀');
+      await main.evaluate(`window.__GB_SMOKE_STATE__.failNextQuotaRefresh = 'Simulated quota refresh failure'; document.querySelector('[data-testid="win-quota-est-refresh-btn"]')?.click();`);
+      await waitUntil(
+        async () => main.evaluate(`(document.querySelector('[data-testid="win-quota-est-error-banner"]')?.innerText || '').includes('Simulated quota refresh failure')`),
+        5000,
+        'quota est inline refresh error banner',
+      );
+
+      // Verify no redundant standalone privacy toggle inside modal, and live sync with global Ctrl+Shift+M shortcut
+      const hasStandaloneMaskBtn = await main.evaluate(`Boolean(document.querySelector('[data-testid="win-quota-est-mask-btn"]'))`);
+      assert.equal(hasStandaloneMaskBtn, false, '官方额度估算弹窗不应再渲染冗余的独立遮挡开关');
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true }))`);
+      await waitUntil(
+        async () =>
+          main.evaluate(
+            `!(document.querySelector('[data-testid="win-quota-est-modal"]')?.innerText || '').includes('alice@example.test')`,
+          ),
+        5000,
+        'quota est modal global privacy mask on',
+      );
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'M', ctrlKey: true, shiftKey: true, bubbles: true }))`);
+      await waitUntil(
+        async () =>
+          main.evaluate(
+            `(document.querySelector('[data-testid="win-quota-est-modal"]')?.innerText || '').includes('alice@example.test')`,
+          ),
+        5000,
+        'quota est modal global privacy mask off',
+      );
+
+      // Click Inspect Cycle inside modal and verify modal closes and UsagePage switches to official cycle
+      const clickedInspect = await main.evaluate(`(() => {
+        const btn = document.querySelector('[data-testid^="win-quota-est-inspect-"]');
+        if (!btn) return false;
+        btn.click();
+        return true;
+      })()`);
+      assert.equal(clickedInspect, true, '官方额度估算弹窗中未找到「查看该时段」按钮');
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-quota-est-modal"]')`), 5000, 'quota est modal closed after inspect');
+      await waitUntil(
+        async () =>
+          main.evaluate(
+            `(() => { const t = document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || ''; return /5h|5\\s*小时|Weekly|每周/i.test(t); })()`,
+          ),
+        5000,
+        'usage page switched to official quota cycle',
+      );
+      const postInspectCollision = await main.evaluate(`(() => {
+        const pill = document.querySelector('[data-testid="win-usage-quota-est-btn"]');
+        const heading = document.querySelector('[data-testid="win-usage-trend-heading"]');
+        if (!pill || !heading) return true;
+        const pRect = pill.getBoundingClientRect();
+        const hRect = heading.getBoundingClientRect();
+        return (
+          pRect.left < hRect.right + 1 &&
+          pRect.right > hRect.left - 1 &&
+          pRect.top < hRect.bottom + 1 &&
+          pRect.bottom > hRect.top - 1
+        );
+      })()`);
+      assert.equal(postInspectCollision, false, '切换至官方配额周期后，「≈ 额度估算」微胶囊与右上角趋势标题发生碰撞');
+      await assertViewHealthy(main, '用量页-官方周期联动', mainErrors);
+
+      // Verify UsageLogModal retains exact startSec/endExclusiveSec across refresh while on official quota cycle
+      await main.evaluate(`window.__GB_SMOKE_STATE__.usageEventsPayloads.length = 0;`);
+      await main.evaluate(`Array.from(document.querySelectorAll('button')).find(b => /请求明细|Request Log/i.test(b.textContent || ''))?.click();`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-modal-overlay')) && window.__GB_SMOKE_STATE__.usageEventsPayloads.length >= 1`), 5000, 'usage log modal opened on exact cycle');
+      await main.evaluate(`Array.from(document.querySelectorAll('.gb-modal-overlay button')).find(b => /刷新|Refresh/i.test(b.textContent || ''))?.click();`);
+      await waitUntil(async () => main.evaluate(`window.__GB_SMOKE_STATE__.usageEventsPayloads.length >= 2`), 5000, 'usage log modal refreshed on exact cycle');
+      const exactPayloads = await main.evaluate(`window.__GB_SMOKE_STATE__.usageEventsPayloads.slice(-2)`);
+      assert.ok(
+        exactPayloads.every((p) => p.period === 'custom' && typeof p.startSec === 'number' && typeof p.endExclusiveSec === 'number' && p.endExclusiveSec > p.startSec),
+        `官方周期下打开或刷新 UsageLogModal 必须持续携带 startSec/endExclusiveSec: ${JSON.stringify(exactPayloads)}`,
+      );
+      await main.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('.gb-modal-overlay')`), 5000, 'usage log modal exact cycle close');
+
+      // Switch to local environment, inspect cycle again -> verify automatic reset to all
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-env-local"]'))`), 5000, 'scope menu env local');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-env-local"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]') && /本机|Local/.test(document.querySelector('[data-testid="win-usage-scope-trigger"]')?.textContent || '')`), 5000, 'env set to local');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-quota-est-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid^="win-quota-est-inspect-"]'))`), 5000, 'quota est modal reopen for env reset check');
+      await main.evaluate(`document.querySelector('[data-testid^="win-quota-est-inspect-"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-quota-est-modal"]') && /全部|All/.test(document.querySelector('[data-testid="win-usage-scope-trigger"]')?.textContent || '')`), 5000, 'inspect cycle auto resets env from local to all');
+
+      // Reset to Today (handle both expanded period segment & folded common popover), verifying exit restores local env
+      const hasExpandedPeriodSeg = await main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-period-segment"] .gb-segmented-btn'))`);
+      if (hasExpandedPeriodSeg) {
+        await main.evaluate(`document.querySelector('[data-testid="win-usage-period-segment"] .gb-segmented-btn')?.click()`);
+      } else {
+        await main.evaluate(`document.querySelector('[data-testid="win-usage-custom-trigger"]')?.click()`);
+        await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-common-today"]'))`), 5000, 'folded common today button');
+        await main.evaluate(`document.querySelector('[data-testid="win-usage-common-today"]')?.click()`);
+      }
+      await waitUntil(async () => main.evaluate(`/本机|Local/.test(document.querySelector('[data-testid="win-usage-scope-trigger"]')?.textContent || '')`), 5000, 'exiting cycle restores local env');
+      await main.evaluate(`window.__GB_SMOKE_STATE__.failNextScopedUsage = 'Simulated scoped read error'; document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click();`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-env-all"]'))`), 5000, 'scope menu open before scoped error');
+      await main.evaluate(`(() => { const acc = Array.from(document.querySelectorAll('[data-testid^="win-usage-scope-acc-"]')).find((el) => el.getAttribute('data-testid') !== 'win-usage-scope-acc-all'); acc?.click(); })()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-read-error-banner"]'))`), 5000, 'scoped read error banner visible');
+      const uncachedErrText = await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-banner"]')?.innerText || ''`);
+      assert.ok(/读取失败|Read failed/.test(uncachedErrText) && uncachedErrText.includes('Simulated scoped read error'), `无缓存 scoped 报错应显示 read_failed: ${uncachedErrText}`);
+      assert.equal(/保留上次结果|showing previous|showing snapshot/i.test(uncachedErrText), false, `无缓存 scoped 报错不得误报「保留上次结果」: ${uncachedErrText}`);
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-retry-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 4.6')`), 5000, 'scoped read error recovered on retry');
+      await main.evaluate(`window.__GB_SMOKE_STATE__.failNextScopedUsage = 'Second scoped failure'; document.querySelector('[data-testid="win-usage-refresh-btn"]')?.click();`);
+      await waitUntil(async () => main.evaluate(`(document.querySelector('[data-testid="win-usage-read-error-banner"]')?.innerText || '').includes('Second scoped failure')`), 5000, 'cached scoped refresh error banner');
+      const cachedErrText = await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-banner"]')?.innerText || ''`);
+      assert.ok(/保留上次结果|showing (previous|snapshot)/i.test(cachedErrText), `已有该查询缓存后二次刷新失败应提示保留上次结果: ${cachedErrText}`);
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-read-error-retry-btn"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-read-error-banner"]') && document.body.innerText.includes('Claude Sonnet 4.6')`), 5000, 'second scoped read error recovered');
+      // Restore account & environment cleanly back to all
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-env-all"]'))`), 5000, 'restore env all');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-env-all"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]')`), 5000, 'scope menu closed after env all');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-acc-all"]'))`), 5000, 'restore acc all');
+      await main.evaluate(`document.querySelector('[data-testid="win-usage-scope-acc-all"]')?.click()`);
+      await waitUntil(async () => main.evaluate(`!document.querySelector('[data-testid="win-usage-scope-menu"]')`), 5000, 'scope restored to all');
     });
 
     await runCheck('主窗口-设置页、词典热同步交互与中英实时切换', async () => {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[3]?.click()`);
-      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('刷新与同步') && document.body.innerText.includes('2.36.0')`), 8000, 'settings loaded');
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('刷新与同步') && document.body.innerText.includes('2.38.0')`), 8000, 'settings loaded');
       await assertViewHealthy(main, '设置页-中文', mainErrors);
       await captureShot(main, screenshotDir, '07-settings-zh.png');
 
@@ -1489,7 +2024,7 @@ async function runSmoke({ screenshotDir = null } = {}) {
 
     await runCheck('主窗口-关于页与受控更新检查', async () => {
       await main.evaluate(`document.querySelectorAll('.gb-nav-item')[4]?.click()`);
-      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('v${version}') && document.body.innerText.includes('Antigravity 2.36.0')`), 8000, 'about loaded');
+      await waitUntil(async () => main.evaluate(`document.body.innerText.includes('v${version}') && document.body.innerText.includes('Antigravity 2.38.0')`), 8000, 'about loaded');
       await main.evaluate(`(() => {
         const btn = Array.from(document.querySelectorAll('button')).find(b => /检查更新|Check for Updates/i.test(b.textContent || ''));
         btn?.click();
@@ -1530,10 +2065,10 @@ async function runSmoke({ screenshotDir = null } = {}) {
       await waitUntil(async () => main.evaluate(`Boolean(document.querySelector('.gb-usage-sticky-header'))`), 5000, 'usage sticky header');
       await assertViewHealthy(main, '用量页-深色880x580', mainErrors);
       const stickyHeight = await main.evaluate(`document.querySelector('.gb-usage-sticky-header')?.getBoundingClientRect().height || 0`);
-      assert.ok(stickyHeight > 0 && stickyHeight <= 132, `880x580 多 SSH 用量页吸顶头过高 (${Math.round(stickyHeight)}px > 132px)`);
+      assert.ok(stickyHeight > 0 && stickyHeight <= 68, `880x580 多 SSH 用量页单行吸顶头过高 (${Math.round(stickyHeight)}px > 68px)`);
       await captureShot(main, screenshotDir, '10-usage-dark-880x580.png');
 
-      // Open English 880x580 UsageCustomRangePopover and verify zero left/right clipping & dark contrast
+      // Open English 880x580 UsageCustomRangePopover and verify zero left/right clipping & single-row header
       const { cdp: mainEn, errors: mainEnErrors } = await openMockedPage({ hash: '#main', width: 880, height: 580, initialTheme: 'light', initialLanguage: 'en' });
       await mainEn.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
       await waitUntil(async () => mainEn.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-custom-trigger"]'))`), 8000, 'en usage custom trigger');
@@ -1543,11 +2078,14 @@ async function runSmoke({ screenshotDir = null } = {}) {
         ${BROWSER_WCAG_HELPER}
         const pop = document.querySelector('[data-testid="win-usage-custom-popover"]');
         const r = pop.getBoundingClientRect();
+        const cardH = document.querySelector('[data-testid="win-usage-summary-card"]')?.getBoundingClientRect().height || 0;
         const stickyH = document.querySelector('.gb-usage-sticky-header')?.getBoundingClientRect().height || 0;
         return {
           left: r.left,
           right: r.right,
           width: r.width,
+          height: r.height,
+          cardH,
           innerWidth: window.innerWidth,
           alpha: parseColor(getComputedStyle(pop).backgroundColor).a,
           stickyH,
@@ -1556,10 +2094,23 @@ async function runSmoke({ screenshotDir = null } = {}) {
       assert.equal(mainEnErrors.length, 0, `英文 880x580 用量页出现错误:\n${mainEnErrors.join('\n')}`);
       assert.ok(enPopBounds.alpha >= 0.85, `英文 880x580 Popover 背景透明 (alpha=${enPopBounds.alpha})`);
       assert.ok(enPopBounds.left >= 0 && enPopBounds.right <= enPopBounds.innerWidth, `英文 880x580 Popover 越界裁切 (${enPopBounds.left}..${enPopBounds.right} / ${enPopBounds.innerWidth})`);
-      assert.ok(enPopBounds.stickyH <= 132, `英文 880x580 用量页吸顶头过高 (${Math.round(enPopBounds.stickyH)}px > 132px)`);
+      assert.ok(enPopBounds.cardH >= 40 && enPopBounds.cardH <= 68, `英文 880x580 Popover 摘要卡异常拉伸或缺失 (${Math.round(enPopBounds.cardH)}px)`);
+      assert.ok(enPopBounds.stickyH <= 68, `英文 880x580 用量页单行吸顶头过高 (${Math.round(enPopBounds.stickyH)}px > 68px)`);
 
-      // Also verify 880x580 English AccountsPage QuotaBar period suffixes never overflow
+      // Verify narrow-width adaptive fold: period segment folds into More trigger and popover shows Common section
       await mainEn.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+      await waitUntil(async () => mainEn.evaluate(`!document.querySelector('[data-testid="win-usage-custom-popover"]')`), 5000, 'en popover close before fold check');
+      await mainEn.send('Emulation.setDeviceMetricsOverride', { width: 680, height: 580, deviceScaleFactor: 2, mobile: false });
+      await waitUntil(async () => mainEn.evaluate(`!document.querySelector('[data-testid="win-usage-period-segment"]')`), 5000, 'en narrow adaptive fold');
+      await mainEn.evaluate(`document.querySelector('[data-testid="win-usage-custom-trigger"]')?.click()`);
+      await waitUntil(async () => mainEn.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-common-section"]'))`), 5000, 'folded popover common section');
+      await mainEn.evaluate(`document.querySelector('[data-testid="win-usage-common-7d"]')?.click()`);
+      await waitUntil(
+        async () => mainEn.evaluate(`!document.querySelector('[data-testid="win-usage-custom-popover"]') && /7 Days|近 7 天/.test(document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || '')`),
+        5000,
+        'folded common period select 7d',
+      );
+      await mainEn.send('Emulation.setDeviceMetricsOverride', { width: 880, height: 580, deviceScaleFactor: 2, mobile: false });
       await mainEn.evaluate(`document.querySelectorAll('.gb-nav-item')[1]?.click()`);
       await waitUntil(async () => mainEn.evaluate(`document.querySelectorAll('.gb-quota-period-suffix').length > 0`), 6000, 'en accounts quota suffixes');
       const enSuffixOverflow = await mainEn.evaluate(`Array.from(document.querySelectorAll('.gb-quota-period-suffix')).filter(el => el.scrollWidth > el.clientWidth + 0.5).length`);
@@ -1643,6 +2194,101 @@ async function runSmoke({ screenshotDir = null } = {}) {
         return pro ? contrastRatio(pro) : 0;
       })()`);
       assert.ok(trayDarkPro >= 4.5, `深色托盘 PRO 徽章对比度不足 (${trayDarkPro.toFixed(2)})`);
+    });
+
+    await runCheck('回归门禁-D3-1 未保存 SSH/本机实时账号周期下钻保持 + Win-P2-5 托盘 observedAt 与未知采样时间兜底', async () => {
+      // 1. D3-1: unsaved SSH account cycle drilldown must not be cleared by useEffect
+      const { cdp: sshUnsaved, errors: sshUnsavedErrs } = await openMockedPage({
+        hash: '#main',
+        width: 1000,
+        height: 700,
+        initialTheme: 'light',
+        initialLanguage: 'zh-Hans',
+        fixtureProfile: 'd3_1_unsaved',
+      });
+      await sshUnsaved.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
+      await waitUntil(async () => sshUnsaved.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-trigger"]'))`), 8000, 'unsaved ssh usage loaded');
+      await sshUnsaved.evaluate(`document.querySelector('[data-testid="win-usage-scope-trigger"]')?.click()`);
+      await waitUntil(async () => sshUnsaved.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-scope-env-ssh:unsaved-box.example.test"]'))`), 5000, 'unsaved ssh host in scope menu');
+      await sshUnsaved.evaluate(`document.querySelector('[data-testid="win-usage-scope-env-ssh:unsaved-box.example.test"]')?.click()`);
+      await waitUntil(
+        async () =>
+          sshUnsaved.evaluate(
+            `!document.querySelector('[data-testid="win-usage-scope-menu"]') && /unsaved-box/i.test(document.querySelector('[data-testid="win-usage-scope-trigger"]')?.textContent || '')`,
+          ),
+        5000,
+        'unsaved ssh scope selected',
+      );
+      await waitUntil(async () => sshUnsaved.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-quota-est-btn"]'))`), 5000, 'unsaved ssh quota est btn');
+      await sshUnsaved.evaluate(`document.querySelector('[data-testid="win-usage-quota-est-btn"]')?.click()`);
+      await waitUntil(async () => sshUnsaved.evaluate(`Boolean(document.querySelector('[data-testid^="win-quota-est-inspect-"]'))`), 5000, 'unsaved ssh inspect cycle btn');
+      await sshUnsaved.evaluate(`document.querySelector('[data-testid^="win-quota-est-inspect-"]')?.click()`);
+      await waitUntil(
+        async () =>
+          sshUnsaved.evaluate(
+            `!document.querySelector('[data-testid="win-quota-est-modal"]') && /5h|5\\s*小时/i.test(document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || '')`,
+          ),
+        5000,
+        'unsaved ssh cycle drilldown selected',
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      const sshCycleStillActive = await sshUnsaved.evaluate(
+        `/5h|5\\s*小时/i.test(document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || '') && window.__GB_SMOKE_STATE__.usageSummaryPayloads.some((p) => p.accountId === 'unsaved-ssh@example.test' && p.environmentId === 'all')`,
+      );
+      assert.equal(sshCycleStillActive, true, 'D3-1: 未保存 SSH 账号下钻周期后被错误清空或未传递 accountId');
+      await assertViewHealthy(sshUnsaved, 'D3-1-未保存SSH周期', sshUnsavedErrs);
+
+      // 2. D3-1: unsaved local live account (liveAccountEmail) cycle drilldown
+      const { cdp: localUnsaved, errors: localUnsavedErrs } = await openMockedPage({
+        hash: '#main',
+        width: 1000,
+        height: 700,
+        initialTheme: 'light',
+        initialLanguage: 'zh-Hans',
+        fixtureProfile: 'd3_1_local_unsaved',
+      });
+      await localUnsaved.evaluate(`document.querySelectorAll('.gb-nav-item')[2]?.click()`);
+      await waitUntil(async () => localUnsaved.evaluate(`Boolean(document.querySelector('[data-testid="win-usage-quota-est-btn"]'))`), 8000, 'unsaved local usage loaded');
+      await localUnsaved.evaluate(`document.querySelector('[data-testid="win-usage-quota-est-btn"]')?.click()`);
+      await waitUntil(async () => localUnsaved.evaluate(`Boolean(document.querySelector('[data-testid^="win-quota-est-inspect-"]'))`), 5000, 'unsaved local inspect cycle btn');
+      await localUnsaved.evaluate(`document.querySelector('[data-testid^="win-quota-est-inspect-"]')?.click()`);
+      await waitUntil(
+        async () =>
+          localUnsaved.evaluate(
+            `!document.querySelector('[data-testid="win-quota-est-modal"]') && /5h|5\\s*小时/i.test(document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || '')`,
+          ),
+        5000,
+        'unsaved local cycle drilldown selected',
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      const localCycleStillActive = await localUnsaved.evaluate(
+        `/5h|5\\s*小时/i.test(document.querySelector('[data-testid="win-usage-custom-trigger"]')?.textContent || '') && window.__GB_SMOKE_STATE__.usageSummaryPayloads.some((p) => p.accountId === 'local-live@example.test')`,
+      );
+      assert.equal(localCycleStillActive, true, 'D3-1: 未保存本机实时账号下钻周期后被错误清空');
+      await assertViewHealthy(localUnsaved, 'D3-1-未保存本机周期', localUnsavedErrs);
+
+      // 3. Win-P2-5: TrayWindow window-level observedAt recovery & menu_panel.quota.unknown_time fallback
+      const { cdp: trayObs, errors: trayObsErrs } = await openMockedPage({
+        hash: '#tray',
+        width: 424,
+        height: 535,
+        initialTheme: 'light',
+        initialLanguage: 'zh-Hans',
+        fixtureProfile: 'tray_observed_fallback',
+      });
+      await trayObs.evaluate(`(() => { const b = Array.from(document.querySelectorAll('button')).find((el) => /^(配额|Quota)$/i.test((el.textContent || '').trim())); b?.click(); })()`);
+      await waitUntil(async () => trayObs.evaluate(`document.body.innerText.includes('88%')`), 5000, 'tray obs quota tab');
+      const obsQuotaText = await trayObs.evaluate(`document.body.innerText`);
+      assert.ok(obsQuotaText.includes('更新于') && !obsQuotaText.includes('采样时间未知'), `窗口级 observedAt 应回退展示更新时间而非未知: ${obsQuotaText}`);
+      await trayObs.evaluate(`(() => { const b = Array.from(document.querySelectorAll('button')).find((el) => /^(账号|Accounts)$/i.test((el.textContent || '').trim())); b?.click(); })()`);
+      await waitUntil(async () => trayObs.evaluate(`document.body.innerText.includes('unknown-time@example.test')`), 5000, 'tray obs accounts tab');
+      await trayObs.evaluate(`(() => {
+        const cards = Array.from(document.querySelectorAll('.gb-tray-card'));
+        const target = cards.find((c) => (c.innerText || '').includes('unknown-time@example.test'));
+        target?.firstElementChild?.click();
+      })()`);
+      await waitUntil(async () => trayObs.evaluate(`document.body.innerText.includes('采样时间未知')`), 5000, 'tray unknown_time fallback visible');
+      await assertViewHealthy(trayObs, 'Win-P2-5-托盘采样时间兜底', trayObsErrs);
     });
 
     const invokedSummary = await main.evaluate(`({

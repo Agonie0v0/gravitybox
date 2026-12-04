@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
@@ -28,10 +28,11 @@ import { parseLocalDateRange } from '../dist/usage-speed.js';
 import { Controller } from '../dist/controller.js';
 import { AccountsManager } from '../dist/accounts.js';
 import { isManualOnlyQuotaRefreshConfiguredFor } from '../dist/main.js';
-import { SshRemoteRpcClient } from '../dist/ssh-remote-rpc.js';
+import { isStrictSubagentSummary, SshRemoteRpcClient } from '../dist/ssh-remote-rpc.js';
 import { dictionaryFromEntries } from '../dist/dictionary.js';
 import { CdpHudBridge } from '../dist/hud/hud-bridge.js';
 import { EnvironmentRegistry } from '../dist/ipc-projections.js';
+import { parseCssColor } from '../runtime/hud-instance.js';
 
 function shaKey(seed) {
   return createHash('sha256').update(String(seed)).digest('hex');
@@ -1280,7 +1281,7 @@ test('R2-5: 进程存活期间原地(同 inode)覆盖恢复旧 SQLite 备份后�
   await rm(ephemeralDbPath, { force: true });
   const inodeBefore = (await stat(ledgerPath)).ino;
   await mgr.ledger.count();
-  await mgr.ledger.close(5000);
+  await mgr.ledger.recycleWorker(5000);
   await rm(ledgerPath + '-wal', { force: true });
   await rm(ledgerPath + '-shm', { force: true });
   await writeFile(ledgerPath, olderBackupBytes);
@@ -2150,7 +2151,7 @@ test('status environment deltas reject a previous process instance with an ident
   assert.equal(restarted.matchesStatusRevision(rev + 1, restarted.instanceId), false);
 });
 
-test('bilingual release README carries current version, browser E2E prerequisite and export-masking guarantee without conflict markers', async () => {
+test('bilingual release README carries dynamic release badge, 2.38.0 support bound, browser E2E prerequisite and export-masking guarantee without conflict markers', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const version = pkg.version;
   assert.ok(typeof version === 'string' && version.length > 0);
@@ -2161,8 +2162,15 @@ test('bilingual release README carries current version, browser E2E prerequisite
   for (const [name, exportPattern] of expectations) {
     const content = await readFile(new URL(`../${name}`, import.meta.url), 'utf8');
     assert.doesNotMatch(content, /^(<<<<<<<|=======|>>>>>>>)/m);
-    assert.ok(content.includes(`**GravityBox v${version}**`), `${name} missing **GravityBox v${version}**`);
     assert.equal(content.includes('**GravityBox v1.3.0**'), false, `${name} still mentions **GravityBox v1.3.0**`);
+    for (const match of content.matchAll(/\*\*GravityBox\s+v?(\d+\.\d+\.\d+)\*\*/gi)) {
+      assert.equal(match[1], version, `${name} contains stale inline version **GravityBox v${match[1]}**`);
+    }
+    assert.ok(
+      content.includes('img.shields.io/github/v/release/Enzoo404/gravitybox'),
+      `${name} missing dynamic release badge`,
+    );
+    assert.ok(content.includes('2.38.0'), `${name} missing 2.38.0 supported bundle upper bound`);
     assert.ok(content.includes('node tools/setup-test-browser.mjs'), `${name} missing setup-test-browser prerequisite`);
     assert.match(content, exportPattern);
   }
@@ -2685,4 +2693,585 @@ test('[09] 收口回归：大账本缓存键复用 ledger.renew，配额签名�
   assert.equal(makeMockHud({ '--secondary-foreground': 'transparent' }).evaluateNativeThemeSync(true), false);
   assert.equal(makeMockHud({ '--muted-foreground': 'rgba(255,255,255,0)' }).evaluateNativeThemeSync(true), false);
   assert.equal(makeMockHud({ '--secondary-foreground': 'hsl(0 0% 80%)', '--muted-foreground': 'hsl(0 0% 70%)' }).evaluateNativeThemeSync(true), true);
+});
+
+test('v1.3.1 final audit regressions: cursor fallback trim, revalue journal protection, HUD estimated stepCacheRatio, NSIS rescue, and Windows cache invalidation', async t => {
+  // P1-4: idx cursor fallback to event_revisions must trim legacy account_email / account_id consistently
+  const dir1 = await createSandbox(t, 'gb-v131-final-cursor-');
+  const ledger1 = new UsageLedger(dir1);
+  t.after(() => ledger1.close());
+  const nowSec = Math.floor(Date.now() / 1000) - 600;
+  const prices = { 'gemini-3.8-flash': { input: 0.001, output: 0.002, cached: 0.0002 } };
+  await ledger1.save([
+    {
+      event_key: 'trim-ev-2',
+      model: 'gemini-3.8-flash',
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      total_tokens: 150,
+      timestamp_seconds: nowSec - 10,
+      account_id: 'acc-trim',
+      account_email: 'user@example.invalid',
+    },
+    {
+      event_key: 'trim-ev-1',
+      model: 'gemini-3.8-flash',
+      input_tokens: 100,
+      output_tokens: 50,
+      cached_tokens: 0,
+      total_tokens: 150,
+      timestamp_seconds: nowSec - 20,
+      account_id: '\u00a0acc-other\u000b',
+      account_email: '\u00a0ÄLICE@EXAMPLE.INVALID\u000c',
+    },
+    {
+      event_key: 'trim-ev-unattr',
+      model: 'gemini-3.8-flash',
+      input_tokens: 60,
+      output_tokens: 20,
+      cached_tokens: 0,
+      total_tokens: 80,
+      timestamp_seconds: nowSec - 30,
+      account_id: 12345,
+      account_email: '\u00a0\u000b',
+    },
+  ], { billingPrices: prices });
+  const db1 = new DatabaseSync(ledger1.path);
+  try {
+    ensureEventIndexSynced(db1);
+    const agg1 = aggregateLedger(db1, { prices, accountId: 'acc-trim', accounts: [{ id: 'acc-trim', email: 'älice@example.invalid' }], now: nowSec + 60, cacheKey: 'trim-snap' });
+    const page1 = ledgerEventPage(db1, {
+      snapshot: agg1.ledger_snapshot,
+      period: 'all',
+      query: 'gemini-3.8-flash',
+      accountId: 'acc-trim',
+      targetEmail: 'älice@example.invalid',
+      limit: 1,
+      offset: 0,
+    });
+    assert.equal(page1.total, 2);
+    assert.equal(page1.rows.length, 1);
+    assert.ok(page1.next_cursor, 'first page should emit idx keyset cursor');
+    // Append an unrelated event so snapshot revision falls behind current revision and triggers event_revisions fallback
+    await ledger1.save([
+      {
+        event_key: 'unrelated-ev-3',
+        model: 'claude-sonnet-4-6',
+        input_tokens: 50,
+        output_tokens: 10,
+        cached_tokens: 0,
+        total_tokens: 60,
+        timestamp_seconds: nowSec,
+        account_id: 'acc-someone-else',
+        account_email: 'other@example.invalid',
+      },
+    ], { billingPrices: prices });
+    const page2 = ledgerEventPage(db1, {
+      snapshot: agg1.ledger_snapshot,
+      period: 'all',
+      query: 'gemini-3.8-flash',
+      accountId: 'acc-trim',
+      targetEmail: 'älice@example.invalid',
+      limit: 1,
+      offset: 1,
+      cursor: page1.next_cursor,
+    });
+    assert.equal(page2.rows.length, 1, 'fallback event_revisions query must match NBSP/VT/FF and non-ASCII uppercase email');
+    assert.equal(page2.rows[0].timestamp_seconds, nowSec - 20);
+    assert.equal(page2.has_more, false);
+
+    // Also verify unattributed fallback with NBSP/VT whitespace & numeric account_id
+    const aggUnattr = aggregateLedger(db1, { prices, accountId: 'unattributed', accounts: [], now: nowSec + 60, cacheKey: 'unattr-snap' });
+    // Append another event so aggUnattr snapshot falls behind and forces event_revisions fallback
+    await ledger1.save([
+      {
+        event_key: 'unrelated-ev-4',
+        model: 'claude-sonnet-4-6',
+        input_tokens: 40,
+        output_tokens: 10,
+        cached_tokens: 0,
+        total_tokens: 50,
+        timestamp_seconds: nowSec + 5,
+        account_id: 'acc-someone-else',
+        account_email: 'other@example.invalid',
+      },
+    ], { billingPrices: prices });
+    const unattrPage = ledgerEventPage(db1, {
+      snapshot: aggUnattr.ledger_snapshot,
+      period: 'all',
+      query: 'gemini-3.8-flash',
+      accountId: 'unattributed',
+      limit: 10,
+      offset: 0,
+    });
+    assert.equal(unattrPage.total, 1);
+    assert.equal(unattrPage.rows.length, 1);
+    assert.equal(unattrPage.rows[0].timestamp_seconds, nowSec - 30);
+  } finally {
+    db1.close();
+  }
+
+  // P1-5: second revalue apply must refuse to overwrite an unfinished revalue_journal,
+  // but MUST allow subsequent revalue B after finished revalue A followed by normal ingestion updating rate mirror.
+  const dir2 = await createSandbox(t, 'gb-v131-final-revalue-');
+  const ledger2 = new UsageLedger(dir2);
+  t.after(() => ledger2.close());
+  const pricesA = { 'gemini-3.8-flash': { input: 0.002, output: 0.004, cached: 0.0005 } };
+  const pricesB = { 'gemini-3.8-flash': { input: 0.003, output: 0.006, cached: 0.0005 } };
+  await ledger2.save([
+    {
+      event_key: 'rev-ev-1',
+      model: 'gemini-3.8-flash',
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      cached_tokens: 0,
+      total_tokens: 1_000_000,
+      timestamp_seconds: nowSec - 100,
+    },
+  ], { billingPrices: { 'gemini-3.8-flash': { input: 0.001, output: 0.002, cached: 0.0002 } } });
+  const db2 = new DatabaseSync(ledger2.path);
+  try {
+    const prevA = revalueLedger(db2, ledger2.path, { action: 'preview', mode: 'force_all', prices: pricesA, accountId: 'all', accounts: [], now: nowSec });
+    const reviewsDir2 = join(dir2, 'ledger-reviews');
+    assert.throws(() => denyReceiptWrite(reviewsDir2, () => revalueLedger(db2, ledger2.path, {
+      action: 'apply', previewId: prevA.previewId, confirmed: true, prices: pricesA, accountId: 'all', accounts: [], now: nowSec,
+    })), { code: 'EACCES' });
+    const receiptAPath = join(reviewsDir2, `${prevA.previewId}.json`);
+    const receiptAObj = JSON.parse(await readFile(receiptAPath, 'utf8'));
+    assert.equal(receiptAObj.phase, undefined);
+
+    const prevBBlocked = revalueLedger(db2, ledger2.path, { action: 'preview', mode: 'force_all', prices: pricesB, accountId: 'all', accounts: [], now: nowSec });
+    assert.throws(
+      () => revalueLedger(db2, ledger2.path, { action: 'apply', previewId: prevBBlocked.previewId, confirmed: true, prices: pricesB, accountId: 'all', accounts: [], now: nowSec }),
+      /recovery|收口|恢复/i,
+      'must reject applying a second revaluation while previous revalue_journal is unfinished',
+    );
+    assert.throws(
+      () => revalueLedger(db2, ledger2.path, { action: 'restore', previewId: prevBBlocked.previewId, confirmed: true, prices: pricesB, accountId: 'all', accounts: [], now: nowSec }),
+      /recovery|收口|恢复/i,
+      'must reject restoring another previewId while previous revalue_journal is unfinished',
+    );
+    // Restore A, then cleanly apply A, delete completed receipt A (simulating rotated/missing old receipt), ingest a normal new event (updating external mirror), and verify B applies cleanly
+    const restored = revalueLedger(db2, ledger2.path, { action: 'restore', previewId: prevA.previewId, confirmed: true, prices: pricesA, accountId: 'all', accounts: [], now: nowSec });
+    assert.ok(Math.abs(restored.after - prevA.before) < 1e-9);
+    const prevA2 = revalueLedger(db2, ledger2.path, { action: 'preview', mode: 'force_all', prices: pricesA, accountId: 'all', accounts: [], now: nowSec });
+    revalueLedger(db2, ledger2.path, { action: 'apply', previewId: prevA2.previewId, confirmed: true, prices: pricesA, accountId: 'all', accounts: [], now: nowSec });
+    await unlink(join(reviewsDir2, `${prevA2.previewId}.json`));
+    // Normal ingestion appends a new locked event and updates usage-rate-locks.json
+    await ledger2.save([
+      {
+        event_key: 'rev-ev-2',
+        model: 'gemini-3.8-flash',
+        input_tokens: 500_000,
+        output_tokens: 0,
+        cached_tokens: 0,
+        total_tokens: 500_000,
+        timestamp_seconds: nowSec - 50,
+      },
+    ], { billingPrices: pricesA });
+    const prevBAllowed = revalueLedger(db2, ledger2.path, { action: 'preview', mode: 'force_all', prices: pricesB, accountId: 'all', accounts: [], now: nowSec });
+    const appliedB = revalueLedger(db2, ledger2.path, { action: 'apply', previewId: prevBAllowed.previewId, confirmed: true, prices: pricesB, accountId: 'all', accounts: [], now: nowSec });
+    assert.ok(Math.abs(appliedB.after - prevBAllowed.after) < 1e-9);
+    const receiptBObj = JSON.parse(await readFile(join(dir2, 'ledger-reviews', `${prevBAllowed.previewId}.json`), 'utf8'));
+    assert.equal(receiptBObj.phase, 'applied');
+  } finally {
+    db2.close();
+  }
+
+  // P2-2: HUD metrics builder must emit stepCacheRatio=null when latest step only has estimatedTokensUsed (no real usage)
+  const { buildConversationHudMetrics } = await import('../dist/hud/metrics-builder.js');
+  const estMetrics = buildConversationHudMetrics({
+    conversationId: 'conv-p2-2-est',
+    observedAt: Date.now(),
+    isStreaming: false,
+    activityPhase: 'idle',
+    isSubagentRunning: false,
+    steps: [
+      {
+        step_type: 15,
+        status: 3,
+        hasUsage: false,
+        generation: { model: 'gemini-3.8-flash', estimatedTokensUsed: 12000 },
+      },
+    ],
+  });
+  assert.equal(estMetrics.context.usedTokens, 12000);
+  assert.equal(estMetrics.context.stepCacheRatio, null);
+  assert.equal(estMetrics.context.stepCacheRatioFormatted, '');
+
+  // P0-1: NSIS partial upgrade recovery branch must guard recovery-required.txt, restore resources before APP_EXE, and rescue missing old files
+  const nsiText = await readFile(join(process.cwd(), 'tools/gravitybox-win.nsi'), 'utf8');
+  assert.match(nsiText, /\$\{AndIfNot\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-backup\\recovery-required\.txt"/);
+  assert.match(nsiText, /\$\{If\} \$R2 == "0"[\s\S]*?Rename "\$INSTDIR\\\$\{APP_EXE\}" "\$INSTDIR\\\.gb-upgrade-backup\\\$\{APP_EXE\}"/);
+  assert.match(nsiText, /Rollback branch 3: restore resources first[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-backup\\resources" "\$INSTDIR\\resources"[\s\S]*?\$\{If\} \$R4 == "0"\s*\$\{AndIf\} \$R2 == "1"/);
+
+  // P1-6: Windows UsageCacheCoordinator.invalidate must advance forceEpoch and clear inFlight
+  const cacheStateSrc = await readFile(join(process.cwd(), 'windows/app/src/lib/usage-cache-state.ts'), 'utf8');
+  assert.match(cacheStateSrc, /invalidate\(\): void \{\s*this\.forceEpoch \+= 1;\s*this\.cache\.clear\(\);\s*this\.inFlight\.clear\(\);\s*\}/);
+
+  // P1-8: Windows proxy redaction must strip query/path/fragment suffixes and Rust helper must match known protocol prefixes only
+  const winSshSrc = await readFile(join(process.cwd(), 'windows/app/src/lib/ssh.ts'), 'utf8');
+  assert.doesNotMatch(winSshSrc, /const suffix = slashIdx/);
+  const rustProcSrc = await readFile(join(process.cwd(), 'windows/win-helper/src/process.rs'), 'utf8');
+  assert.match(rustProcSrc, /fn is_chromium_proxy_rule_scheme\(/);
+  assert.match(rustProcSrc, /non_empty_segments\.iter\(\)\.all\(/);
+  assert.match(rustProcSrc, /\.trim_end_matches\('\/'\)\s*\.contains\(\|c\| matches!\(c, '\/' \| '\?' \| '#'\)\)/);
+  assert.match(rustProcSrc, /if has_ambiguous_suffix && idx \+ 1 < total_segments \{\s*return None;\s*\}/);
+  assert.doesNotMatch(rustProcSrc, /if trimmed\.contains\('='\)/);
+
+  // P1-7: main.ts background refresh & auto quota task must propagate shouldContinue guard into local refreshAllQuotas too
+  const mainSrc = await readFile(join(process.cwd(), 'src/main.ts'), 'utf8');
+  assert.match(mainSrc, /const isAllowedToProbeQuota = \(\) =>/);
+  assert.match(mainSrc, /startQuotaRefreshTask\(\{ shouldContinue: isAutoRefreshStillValid \}\)/);
+  assert.match(mainSrc, /refreshAllQuotas\(globalThis\.fetch,\s*\{\s*signal,\s*\.\.\.\(guard \? \{ shouldContinue: guard \} : \{\}\),/s);
+
+  // P1-7 behavioral test: switching to manual-only during outer loadIndex OR nested refreshQuota loadIndex must trigger 0 probes
+  const dirRace = await createSandbox(t, 'gb-v131-local-race-');
+  const raceMgr = new AccountsManager(dirRace);
+  let allowContinue = true;
+  let liveProbeCalls = 0;
+  let refreshQuotaCalls = 0;
+  raceMgr.loadIndex = async () => {
+    allowContinue = false; // Simulate switching refresh interval 5 -> 0 during outer loadIndex()
+    return {
+      schema: 1,
+      current_account_id: 'acc-race',
+      accounts: [{ id: 'acc-race', email: 'race@example.invalid', disabled: false }],
+    };
+  };
+  raceMgr.probeLiveLanguageServer = async () => {
+    liveProbeCalls += 1;
+    return null;
+  };
+  raceMgr.refreshQuota = async () => {
+    refreshQuotaCalls += 1;
+    throw new Error('must not call refreshQuota after shouldContinue turns false');
+  };
+  const raceRes = await raceMgr.refreshAllQuotas(globalThis.fetch, { shouldContinue: () => allowContinue });
+  assert.equal(liveProbeCalls, 0, 'refreshAllQuotas must not probe live LS after shouldContinue flips false during loadIndex');
+  assert.equal(refreshQuotaCalls, 0, 'refreshAllQuotas must not refresh any account after shouldContinue flips false');
+  assert.equal(raceRes.accounts.length, 0);
+
+  // Nested race: flip shouldContinue=false inside single-account refreshQuota()'s own loadIndex()
+  const nestedMgr = new AccountsManager(dirRace);
+  let nestedAllow = true;
+  let nestedLoadCalls = 0;
+  let nestedLiveProbes = 0;
+  nestedMgr.loadIndex = async () => {
+    nestedLoadCalls += 1;
+    if (nestedLoadCalls >= 2) {
+      nestedAllow = false; // Flip 5 -> 0 when nested refreshQuota() calls loadIndex()
+    }
+    return {
+      schema: 1,
+      current_account_id: 'acc-nested',
+      accounts: [{ id: 'acc-nested', email: 'nested@example.invalid', disabled: false }],
+    };
+  };
+  nestedMgr.getAccount = async () => ({
+    id: 'acc-nested',
+    email: 'nested@example.invalid',
+    token: { access_token: 'a', refresh_token: 'r', expiry_timestamp: 0 },
+    disabled: false,
+  });
+  nestedMgr.probeLiveLanguageServer = async () => {
+    nestedLiveProbes += 1;
+    return { email: 'nested@example.invalid', quota: { models: [], quota_groups: [], last_updated: 0, is_forbidden: false, model_forwarding_rules: {} } };
+  };
+  const nestedRes = await nestedMgr.refreshAllQuotas(globalThis.fetch, { shouldContinue: () => nestedAllow });
+  assert.equal(nestedLiveProbes, 1, 'only outer pre-check probe before flip should run; nested refreshQuota must abort before second probe');
+  assert.equal(nestedRes.accounts.length, 0);
+  assert.equal(nestedRes.failures.length, 0, 'auto_refresh_cancelled must not be recorded as a refresh failure');
+
+  // P2-3: MainWindow must reactively hide Star CTA in mounted modal when recordUpdateModalStarShown returns false
+  const mainWinSrc = await readFile(join(process.cwd(), 'windows/app/src/windows/MainWindow.tsx'), 'utf8');
+  assert.match(mainWinSrc, /const persisted = recordUpdateModalStarShown\(/);
+  assert.match(mainWinSrc, /if \(!persisted\) \{\s*setStarWriteFailed\(true\);\s*\}/);
+});
+
+test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller 去重与模式切换、半小时时区精确补桶、Ledger 终态与 HUD/NSIS 契约', async t => {
+  // 1) AccountsManager.refreshQuota: cancelled auto-refresh must not fail concurrent manual refresh, and detectCurrentAntigravityEmail uses identityOnly
+  const accDir = await createSandbox(t, 'gb-v131-acc-isolation-');
+  const mgr = new AccountsManager(accDir);
+  await mgr.init();
+  const sampleAcc = {
+    id: 'acc-iso-1',
+    email: 'iso1@example.invalid',
+    name: 'Iso User',
+    token: { access_token: 'a1', refresh_token: 'r1', expiry_timestamp: 0 },
+    disabled: false,
+  };
+  await mkdir(join(accDir, 'accounts'), { recursive: true });
+  await mgr.saveIndex({ schema: 1, current_account_id: 'acc-iso-1', accounts: [{ id: 'acc-iso-1', email: 'iso1@example.invalid', disabled: false }] });
+  await writeFile(join(accDir, 'accounts', 'acc-iso-1.json'), JSON.stringify(sampleAcc));
+
+  const probeCalls = [];
+  let releaseFirstProbe;
+  const firstProbeGate = new Promise(r => { releaseFirstProbe = r; });
+  mgr.probeLiveOnceOverride = async (_target, _fetchImpl, opts) => {
+    probeCalls.push({ identityOnly: Boolean(opts?.identityOnly), forceRefresh: Boolean(opts?.forceRefresh) });
+    if (probeCalls.length === 1) {
+      await firstProbeGate;
+    }
+    return {
+      email: 'iso1@example.invalid',
+      name: 'Iso User',
+      tier: 'PRO',
+      models: [{ name: 'gemini-3-pro-high', percentage: 90, reset_time: '' }],
+      groups: [],
+      quota: {
+        models: [{ name: 'gemini-3-pro-high', percentage: 90, reset_time: '' }],
+        quota_groups: [],
+        last_updated: Math.floor(Date.now() / 1000),
+        is_forbidden: false,
+        model_forwarding_rules: {},
+      },
+      observedAt: Date.now(),
+    };
+  };
+
+  let autoAllow = true;
+  const autoPromise = mgr.refreshQuota('acc-iso-1', globalThis.fetch, { shouldContinue: () => autoAllow });
+  const autoSettled = autoPromise.then(
+    acc => ({ ok: true, acc }),
+    err => ({ ok: false, err }),
+  );
+  await new Promise(r => setTimeout(r, 25));
+  // Concurrent manual refresh joins inFlightRefreshes without external cancellation
+  const manualPromise = mgr.refreshQuota('acc-iso-1', globalThis.fetch);
+  autoAllow = false;
+  releaseFirstProbe();
+
+  const [autoOut, manualAcc] = await Promise.all([autoSettled, manualPromise]);
+  assert.equal(autoOut.ok, false, 'cancelled auto-refresh must reject');
+  assert.match(String(autoOut.err?.message || autoOut.err?.name || autoOut.err), /cancelled|AutoRefreshCancelledError|已取消|手动/i);
+  assert.equal(manualAcc.id, 'acc-iso-1', 'manual refresh must retry independently and succeed when cancelled auto-refresh drops');
+  assert.equal(probeCalls.length, 2, 'manual refresh must re-probe live LS after cancelled auto-refresh cleared inFlightRefreshes');
+
+  probeCalls.length = 0;
+  mgr.liveProbeCache = null;
+  mgr.identityProbeCache = null;
+  const detected = await mgr.detectCurrentAntigravityEmail();
+  assert.equal(detected, 'iso1@example.invalid');
+  assert.equal(probeCalls.length, 1);
+  assert.equal(probeCalls[0].identityOnly, true, 'detectCurrentAntigravityEmail must invoke probeLiveLanguageServer with identityOnly: true');
+
+  const mainTsSrc = await readFile(join(process.cwd(), 'src/main.ts'), 'utf8');
+  assert.match(mainTsSrc, /const scheduledEpoch = autoQuotaRefreshEpoch;\s*const shouldContinue = \(\) => !stopping && isAutoQuotaRefreshEnabled\(\) && autoQuotaRefreshEpoch === scheduledEpoch;/);
+  assert.match(mainTsSrc, /const sshAutoRefreshIntervalMs = autoRefreshEnabled \? resolveSshAutoRefreshIntervalMs\(\) : 0/);
+  assert.match(mainTsSrc, /configFileWatcher\.on\('error'/);
+
+  // 2) Controller.probeRemoteSessions: custom cacheTtlMs + incomplete remoteProbeInFlight must not swallow concurrent force=true
+  const ctrlDir = await createSandbox(t, 'gb-v131-ctrl-probe-');
+  const controller = new Controller({
+    appPath: join(ctrlDir, 'fixture.app'),
+    profile: join(ctrlDir, 'profile'),
+    dictionary: dictionaryFromEntries({}),
+    hudEnabled: false,
+    onStatus: () => {},
+  });
+  let finishCtxUnavail;
+  const ctxUnavailGate = new Promise(r => { finishCtxUnavail = r; });
+  let rpcCallSeq = 0;
+  controller.pages.set('remote-1', {
+    targetId: 'remote-1',
+    sourceKind: 'remote',
+    remoteKey: 'ssh:host-1',
+    environmentId: 'ssh:host-1',
+    hostLabel: 'host-1',
+    origin: 'https://127.0.0.1:44199/',
+    url: 'https://127.0.0.1:44199/',
+    rpcClient: {
+      probeUserAndQuota: async ({ includeQuota }) => {
+        rpcCallSeq += 1;
+        if (rpcCallSeq === 1) {
+          await ctxUnavailGate;
+          return { ok: false, reason: 'context_unavailable' };
+        }
+        return {
+          ok: true,
+          data: {
+            email: 'ssh@example.invalid',
+            quota: includeQuota ? { quota_groups: [], last_updated: Math.floor(Date.now() / 1000) } : null,
+          },
+        };
+      },
+    },
+  });
+  const firstProbe = controller.probeRemoteSessions({ includeQuota: false, force: false });
+  await new Promise(r => setTimeout(r, 20));
+  const forcedProbe = controller.probeRemoteSessions({ includeQuota: true, force: true });
+  finishCtxUnavail();
+  await Promise.all([firstProbe, forcedProbe]);
+  assert.equal(rpcCallSeq, 2, 'incomplete or non-forced remoteProbeInFlight must not suppress a subsequent force+includeQuota probe');
+  const cachedRemote = controller.remoteSessions.get('ssh:host-1');
+  assert.ok(cachedRemote && cachedRemote.observedAt !== null);
+  cachedRemote.observedAt = Date.now() - 10_000;
+  await controller.probeRemoteSessions({ includeQuota: true, cacheTtlMs: 5_000 });
+  assert.equal(rpcCallSeq, 3, 'cacheTtlMs=5000 must treat 10s-old remote quota observation as expired');
+
+  // 3) hudOnly mode change in queueBootstrap & runtime/engine.js translationEnabled recovery guard
+  const ctrlSrc = await readFile(join(process.cwd(), 'src/controller.ts'), 'utf8');
+  assert.match(ctrlSrc, /const hudOnlyModeChanged = Boolean\(previous\?\.hudOnly\) !== this\.paused/);
+  assert.match(ctrlSrc, /hudTransitionTask = session\.updateChain\.catch\(\(\) => \{\}\)\.then/);
+  const engineSrc = await readFile(join(process.cwd(), 'runtime/engine.js'), 'utf8');
+  assert.match(engineSrc, /state\?\.\(\)\?\.hudOnly === true/);
+
+  // 4) Half-hour timezone exact-timestamp 900s hourly gap fill (TZ=Asia/Kolkata)
+  const tzSubDir = await createSandbox(t, 'gb-v131-halfhr-fill-');
+  const tzScript = join(tzSubDir, 'halfhr-fill.mjs');
+  await writeFile(tzScript, `
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { UsageLedger } from '${join(process.cwd(), 'dist/usage-ledger.js')}';
+import { aggregateLedger } from '${join(process.cwd(), 'dist/usage-aggregate.js')}';
+import { parseLocalDateRange } from '${join(process.cwd(), 'dist/usage-speed.js')}';
+
+const dir = process.argv[2];
+const ledger = new UsageLedger(dir);
+const startSec = Math.floor(Date.UTC(2026, 10, 10, 10, 30, 0) / 1000);
+const endExclusiveSec = startSec + 3 * 3600;
+await ledger.save([
+  {
+    event_key: 'halfhr-ev-1',
+    model: 'gemini-3.8-flash',
+    input_tokens: 100,
+    output_tokens: 20,
+    cached_tokens: 0,
+    total_tokens: 120,
+    timestamp_seconds: startSec + 1800,
+  },
+], { billingPrices: { 'gemini-3.8-flash': { input: 0.001, output: 0.002, cached: 0.0002 } } });
+await ledger.close(5000);
+const db = new DatabaseSync(join(dir, 'usage-ledger-v2.sqlite'));
+try {
+  const baseRange = parseLocalDateRange('2026-11-10', '2026-11-10');
+  const res = aggregateLedger(db, {
+    prices: { 'gemini-3.8-flash': { input: 0.001, output: 0.002, cached: 0.0002 } },
+    accountId: 'all',
+    accounts: [],
+    now: endExclusiveSec,
+    cacheKey: 'halfhr-fill-test',
+    customRange: {
+      ...baseRange,
+      startSec,
+      endExclusiveSec,
+      isExactTimestamp: true,
+      useHourly: true,
+    },
+  });
+  const hours = (res.custom_hourly || []).map(h => h.hour);
+  // Asia/Kolkata is UTC+05:30 -> 10:30 UTC is 16:00 IST, 13:30 UTC (exclusive) ends at 18:59 IST
+  assert.ok(hours.some(h => h.endsWith('16:00')), 'must include start half-hour slot 16:00 IST: ' + JSON.stringify(hours));
+  assert.ok(hours.some(h => h.endsWith('17:00')), 'must include middle hour slot 17:00 IST: ' + JSON.stringify(hours));
+  assert.ok(hours.some(h => h.endsWith('18:00')), 'must include final hour slot 18:00 IST: ' + JSON.stringify(hours));
+} finally {
+  db.close();
+}
+`);
+  await execFileAsync(process.execPath, [tzScript, tzSubDir], {
+    env: { ...process.env, TZ: 'Asia/Kolkata' },
+  });
+
+  // 5) UsageLedger.close() rejects subsequent requests instead of reviving worker
+  const closeDir = await createSandbox(t, 'gb-v131-ledger-close-');
+  const closeLedger = new UsageLedger(closeDir);
+  await closeLedger.save([
+    {
+      event_key: 'close-ev-1',
+      model: 'gemini-3.8-flash',
+      input_tokens: 10,
+      output_tokens: 5,
+      cached_tokens: 0,
+      total_tokens: 15,
+      timestamp_seconds: Math.floor(Date.now() / 1000) - 60,
+    },
+  ]);
+  await closeLedger.close(5000);
+  await assert.rejects(() => closeLedger.count(), /UsageLedger is closed/);
+
+  // 6) revalue_journal marks settled: true immediately after apply writes receipt
+  const revDir = await createSandbox(t, 'gb-v131-revalue-settled-');
+  const revLedger = new UsageLedger(revDir);
+  t.after(() => revLedger.close());
+  const revNow = Math.floor(Date.now() / 1000);
+  await revLedger.save([
+    {
+      event_key: 'settle-ev-1',
+      model: 'gemini-3.8-flash',
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      cached_tokens: 0,
+      total_tokens: 1_000_000,
+      timestamp_seconds: revNow - 120,
+    },
+  ], { billingPrices: { 'gemini-3.8-flash': { input: 0.001, output: 0.002, cached: 0.0002 } } });
+  const revDb = new DatabaseSync(revLedger.path);
+  try {
+    const revNewPrices = { 'gemini-3.8-flash': { input: 0.002, output: 0.004, cached: 0.0004 } };
+    const preview = revalueLedger(revDb, revLedger.path, {
+      action: 'preview', mode: 'force_all', prices: revNewPrices, accountId: 'all', accounts: [], now: revNow,
+    });
+    revalueLedger(revDb, revLedger.path, {
+      action: 'apply', previewId: preview.previewId, confirmed: true, prices: revNewPrices, accountId: 'all', accounts: [], now: revNow,
+    });
+    const metaRow = revDb.prepare("SELECT value FROM ledger_meta WHERE key='revalue_journal'").get();
+    const journalObj = JSON.parse(String(metaRow?.value || '{}'));
+    assert.equal(journalObj.previewId, preview.previewId);
+    assert.equal(journalObj.settled, true, 'completed revalue apply must record settled: true in ledger_meta');
+  } finally {
+    revDb.close();
+  }
+
+  // 7) isStrictSubagentSummary excludes Fork trajectories
+  assert.equal(
+    isStrictSubagentSummary('fork-conv', { parentConversationId: 'parent-conv', forkStepIndex: 3 }),
+    false,
+    'trajectory with forkStepIndex must be excluded from strict subagent status',
+  );
+  assert.equal(
+    isStrictSubagentSummary('fork-conv', { parentConversationId: 'parent-conv', forkParentCascadeId: 'other-cascade', trajectoryId: 'fork-conv' }),
+    false,
+    'trajectory with external forkParentCascadeId must be excluded from strict subagent status',
+  );
+  assert.equal(
+    isStrictSubagentSummary('fork-conv', { rootConversationId: 'parent-conv', parentReferences: [{ forkStepIndex: 2 }] }),
+    false,
+    'trajectory with parentReferences[].forkStepIndex must be excluded from strict subagent status',
+  );
+  assert.equal(
+    isStrictSubagentSummary('sub-conv', { parentConversationId: 'root-conv', rootConversationId: 'root-conv' }),
+    true,
+  );
+
+  // 8) HUD light probe CSS has no #FFFFFF fallback & parseCssColor supports unitless hsl() and none keyword
+  const hudStylesSrc = await readFile(join(process.cwd(), 'runtime/hud-styles.js'), 'utf8');
+  const lightProbeMatch = hudStylesSrc.match(/:host\(\[data-theme="light"\]\) \.hud-theme-probe \{[^}]+\}/);
+  assert.ok(lightProbeMatch, 'hud-theme-probe light rule must exist');
+  assert.ok(!/#ffffff/i.test(lightProbeMatch[0]), 'light .hud-theme-probe must not hardcode #FFFFFF fallback');
+
+  const hslUnitless = parseCssColor('hsl(210 50 40)');
+  assert.ok(hslUnitless && hslUnitless.a === 1 && hslUnitless.b > hslUnitless.r, `unitless hsl(210 50 40) must parse: ${JSON.stringify(hslUnitless)}`);
+  const hslNone = parseCssColor('hsl(none 50% 40% / none)');
+  assert.ok(hslNone && hslNone.r > hslNone.g && hslNone.a === 0, `hsl(none 50% 40% / none) must parse: ${JSON.stringify(hslNone)}`);
+  const oklchNone = parseCssColor('oklch(0.6 0.1 none)');
+  assert.ok(oklchNone && oklchNone.a === 1, `oklch(0.6 0.1 none) must parse: ${JSON.stringify(oklchNone)}`);
+
+  const hudInstSrc = await readFile(join(process.cwd(), 'runtime/hud-instance.js'), 'utf8');
+  assert.match(hudInstSrc, /stepCacheRatio:\s*null/);
+  assert.match(hudInstSrc, /stepCacheRatioFormatted:\s*''/);
+
+  // 9) NSIS SetOutPath "$INSTDIR" after STAGE_DIR & rollback MessageBox & Scoop single concurrency
+  const nsisSrc = await readFile(join(process.cwd(), 'tools/gravitybox-win.nsi'), 'utf8');
+  const stageCopyIdx = nsisSrc.indexOf('File /r "${STAGE_DIR}\\*"');
+  const setOutIdx = nsisSrc.indexOf('SetOutPath "$INSTDIR"', stageCopyIdx);
+  assert.ok(stageCopyIdx > 0 && setOutIdx > stageCopyIdx && setOutIdx - stageCopyIdx < 200, 'NSIS must restore SetOutPath "$INSTDIR" right after staging files');
+  const noBackupAborts = nsisSrc.match(/\$\{Else\}\s+RMDir \/r "\$INSTDIR\\\.gb-upgrade-stage"\s+MessageBox MB_OK\|MB_ICONSTOP "\$\(ERR_AppRunning\)" \/SD IDOK\s+Abort\s+\$\{EndIf\}/g) || [];
+  assert.ok(noBackupAborts.length >= 2, `NSIS outer no-backup rollback paths must display MessageBox before Abort (found ${noBackupAborts.length})`);
+
+  const scoopWfSrc = await readFile(join(process.cwd(), 'tools/scoop/sync-scoop-bucket.yml.example'), 'utf8');
+  assert.match(scoopWfSrc, /group:\s*sync-scoop-bucket\b/);
+  assert.doesNotMatch(scoopWfSrc, /group:\s*sync-scoop-bucket-\$\{\{/);
 });

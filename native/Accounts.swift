@@ -414,6 +414,7 @@ final class AccountsPage: NSObject {
         configButton.heightAnchor.constraint(equalToConstant: 24).isActive = true
         configButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         configButton.setContentHuggingPriority(.required, for: .horizontal)
+        configButton.setAccessibilityLabel(L10n.t("accounts.smart_switch.config_a11y"))
 
         autoSwitchToggle.controlSize = .small
         autoSwitchToggle.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -512,12 +513,14 @@ final class AccountsPage: NSObject {
             forName: Assistant.remoteSessionsDidChangeNotification,
             object: app,
             queue: nil
-        ) { [weak self] _ in
+        ) { [weak self, weak app] _ in
             if Thread.isMainThread {
-                self?.syncRemoteSessionsUI()
+                guard let self, app != nil else { return }
+                self.syncRemoteSessionsUI()
             } else {
-                DispatchQueue.main.async { [weak self] in
-                    self?.syncRemoteSessionsUI()
+                DispatchQueue.main.async { [weak self, weak app] in
+                    guard let self, app != nil else { return }
+                    self.syncRemoteSessionsUI()
                 }
             }
         }
@@ -2244,8 +2247,13 @@ final class AccountsPage: NSObject {
         let subLabel = text(shownEmail, size: 11.5, color: Design.secondary)
         subLabel.lineBreakMode = .byTruncatingMiddle
 
-        let field = NSTextField(string: oldName)
-        field.placeholderString = L10n.t("accounts.rename.placeholder")
+        let maskedPlaceholderForCurrent: () -> String = {
+            let maskedName = AccountIdentity.displayName(name: oldName, email: email, masked: true)
+            return maskedName.isEmpty ? L10n.t("accounts.rename.placeholder") : maskedName
+        }
+        let initiallyMasked = app.privacyMaskAccounts
+        let field = NSTextField(string: initiallyMasked ? "" : oldName)
+        field.placeholderString = initiallyMasked ? maskedPlaceholderForCurrent() : L10n.t("accounts.rename.placeholder")
         field.font = .systemFont(ofSize: 12.5)
         field.setAccessibilityLabel(L10n.t("accounts.rename.a11y"))
         Design.applyControls(field)
@@ -2255,11 +2263,13 @@ final class AccountsPage: NSObject {
             let parent: NSWindow
             let field: NSTextField
             let oldName: String
+            var isDirty: Bool = false
             var observer: NSObjectProtocol?
             init(sheet: NSWindow, parent: NSWindow, field: NSTextField, oldName: String) {
                 self.sheet = sheet; self.parent = parent; self.field = field; self.oldName = oldName
             }
             @objc func savePressed() {
+                guard isDirty || !AccountIdentity.isPrivacyMaskEnabled else { return }
                 let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard name.count <= 80 && name != oldName else { return }
                 parent.endSheet(sheet, returnCode: .OK)
@@ -2280,6 +2290,7 @@ final class AccountsPage: NSObject {
         let limitHint = text("", size: 11, color: accessibleWarningColor())
         limitHint.isHidden = true
         handler.observer = NotificationCenter.default.addObserver(forName: NSControl.textDidChangeNotification, object: field, queue: .main) { _ in
+            handler.isDirty = true
             let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let tooLong = name.count > 80
             limitHint.stringValue = tooLong ? "\(name.count) / 80" : ""
@@ -2292,7 +2303,13 @@ final class AccountsPage: NSObject {
             queue: .main
         ) { [weak app = self.app] _ in
             guard let app else { return }
-            subLabel.stringValue = AccountIdentity.displayEmail(email, masked: app.privacyMaskAccounts)
+            let maskedNow = app.privacyMaskAccounts
+            subLabel.stringValue = AccountIdentity.displayEmail(email, masked: maskedNow)
+            if !handler.isDirty {
+                field.stringValue = maskedNow ? "" : oldName
+                field.placeholderString = maskedNow ? maskedPlaceholderForCurrent() : L10n.t("accounts.rename.placeholder")
+                saveBtn.isEnabled = false
+            }
         }
 
         let sep = divider()

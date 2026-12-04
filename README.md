@@ -45,7 +45,7 @@
 
 > **100% local · Zero telemetry · Zero binary patches · No API proxy · Open source (MIT)**
 
-**GravityBox v1.3.1** brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
+**GravityBox** brings real-time observability, quota clarity, API cost analytics, and multi-account control to the official stable release of **Google Antigravity**. Across three surfaces—an **In-IDE HUD** beneath each chat composer, a **Menu Bar / System Tray Panel** (`⌘1/2/3`), and a **5-Page Desktop Console**—everything runs locally over loopback CDP and read-only SQLite without ever touching the official Antigravity application bundle.
 
 ### Why Zero-Patch?
 
@@ -59,11 +59,11 @@
 | :--- | :--- |
 | **In-IDE Telemetry HUD** | Embeds a native-themed 3-capsule toolbar below every chat composer (including BTW side panes) displaying turn duration, `tok/s`, total tokens, KV cache hit rate, compactions, and live context fill—with upward breakdown popovers. |
 | **5h &amp; Weekly Quota Clarity** | Reads real-time **5-Hour**, **Weekly**, and standalone high-tier pools directly from local or SSH `language_server` processes (zero cloud API polling), with **Manual Only** zero-background mode and **Standby Advisor**. |
-| **API Cost, Speed &amp; Effort Analytics** | Read-only SQLite ledger tracks **Est. API Cost** (plus optional live pricing sync), weighted **Output Speed** (`tok/s`), **By Model \| By Effort** breakdowns synced with the cost chart, custom date ranges, and exportable **Request Logs**. |
+| **API Cost, Speed &amp; Effort Analytics** | Read-only SQLite ledger tracks **Est. API Cost** (plus optional live pricing sync), weighted **Output Speed** (`tok/s`), **By Model \| By Effort** breakdowns synced with the cost chart, official **5h / Weekly Quota Cycle** filters, **100% Quota Value** estimates, natural calendar presets, and JSON/CSV exportable **Request Logs** (#35). |
 | **Safe Account Switching &amp; Masking** | Capture live sessions, batch-import/export JSON, sync `agy` CLI tokens, redact names and emails with one hotkey (`⇧⌘M` / `Ctrl+Shift+M`), and switch cleanly via 4-phase atomic rollback and graceful relaunch. |
 | **Proxy Forwarding (No TUN) &amp; Storage Trim** | Inject system or manual `http(s)://` proxies into Antigravity without TUN mode (plus shell-override alerts), and move allowlisted runtime caches safely to Trash or Recycle Bin with one-click undo. |
 | **SSH Remote &amp; Unified Ledger** | Extends the live HUD, read-only per-host quotas, and incremental usage sync to Antigravity `2.33.0+` SSH remote windows over local CDP—without spawning external `ssh` processes. |
-| **Optional Bilingual UI (English / 简体中文)** | Optional runtime switching between English and Simplified Chinese (`2.23.0`–`2.36.0` verified dictionaries + opt-in pure-data hot-sync) with zero binary changes—leaving prompts, code, diffs, and terminals untouched. |
+| **Optional Bilingual UI (English / 简体中文)** | Optional runtime switching between English and Simplified Chinese (`2.23.0`–`2.38.0` verified dictionaries + opt-in pure-data hot-sync) with zero binary changes—leaving prompts, code, diffs, and terminals untouched. |
 
 ---
 
@@ -124,7 +124,7 @@ Hover or click any capsule to inspect its upward breakdown (`Esc` or click outsi
 
 - **Session Stats**: Splits Model vs. Tool duration (concurrent tool intervals deduplicated), overall Avg TTFT/TPS, latest step TTFT/TPS, and subagent step counts.
 - **Token Usage**: Breaks down Uncached Input, Cached Read, Cache Write, and Output (`Reasoning / Reply` split when available), plus step-locked API dollar spend (`≥ $X` when an unpriced model is present) and Cache Saved.
-- **Current Context**: Single-line header with role pill (`Exec` / `Plan`), two-color fill bar (Cached vs. Uncached Input), latest step output, model peak context, and a unified **Prior Model Context** list preserving historical Orchestrator roles across truncation.
+- **Current Context**: Single-line header with role pill (`Exec` / `Plan`), two-color fill bar (Cached vs. Uncached Input), step cache reuse, compactions, latest step output, model peak context, and a unified **Prior Model Context** list preserving historical Orchestrator roles across truncation.
 
 </details>
 
@@ -300,7 +300,7 @@ gravitybox/
 ├── windows/      # Co-located Windows x64 client (win-helper Rust Win32 helper + Tauri 2 / React app)
 ├── runtime/      # CDP isolated-world scripts (Telemetry HUD, DOM localization, content guards)
 ├── dict/         # Layered bilingual dictionaries and custom overrides
-├── ui-strings/   # Official bundle extraction snapshots (2.23.0 – 2.36.0)
+├── ui-strings/   # Official bundle extraction snapshots (2.23.0 – 2.38.0)
 ├── assets/       # Icons, i18n JSON packs, model catalog, pricing feed, Retina screenshots
 ├── test/         # Unit, integration, headless Chromium E2E, cross-platform & Swift UI tests
 └── tools/        # Integrity, privacy/docs checks, packaging, smoke tests, installer scripts
@@ -329,7 +329,7 @@ No. Official binaries are never modified, and GravityBox defaults to your system
 <details>
 <summary><b>How does GravityBox survive Antigravity 2.0 updates without patching <code>app.asar</code>?</b></summary>
 
-GravityBox attaches at runtime via a loopback (`127.0.0.1`) CDP isolated world and read-only SQLite, leaving official binaries and `app.asar` completely untouched—so Antigravity updates never require re-patching or re-signing. The Telemetry HUD and optional bilingual UI (`2.23.0`–`2.36.0` verified) automatically fall back to adaptive compatibility mode on newer builds, with opt-in pure-data dictionary hot-sync under **Settings → Refresh &amp; Sync**.
+GravityBox attaches at runtime via a loopback (`127.0.0.1`) CDP isolated world and read-only SQLite, leaving official binaries and `app.asar` completely untouched—so Antigravity updates never require re-patching or re-signing. The Telemetry HUD and optional bilingual UI (`2.23.0`–`2.38.0` verified) automatically fall back to adaptive compatibility mode on newer builds, with opt-in pure-data dictionary hot-sync under **Settings → Refresh &amp; Sync**.
 
 </details>
 
@@ -367,7 +367,7 @@ Open-source builds are ad-hoc signed / unsigned rather than commercially notariz
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md), [`SECURITY.md`](./SECURITY.md), and [`CHANGELOG.md`](./CHANGELOG.md). Feedback is welcome via [GitHub Issues](https://github.com/Enzoo404/gravitybox/issues).
 
-**Acknowledgements**: Contributors `@Agonie0v0`, `@lvyandev`, and everyone in [`CHANGELOG.md`](./CHANGELOG.md) · Community support from [LINUX DO](https://linux.do/).
+**Acknowledgements**: Contributors `@Agonie0v0`, `@lvyandev`, `@dysonkai`, `@Allenbayern`, `@willingning-coder`, `@YangFuting`, `@MongoRolls`, and everyone in [`CHANGELOG.md`](./CHANGELOG.md) · Community support from [LINUX DO](https://linux.do/).
 
 <p align="center">
   <sub>Released under the <a href="./LICENSE">MIT License</a> · Third-party notices in <a href="./THIRD_PARTY_NOTICES.md">THIRD_PARTY_NOTICES.md</a> · Not affiliated with or endorsed by Google, Apple, or Microsoft.</sub>

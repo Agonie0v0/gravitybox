@@ -1518,9 +1518,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 preferencesController?.update()
             } else {
                 if let usagePage {
-                    usageSelectedPeriod = usagePage.periodSegment.selectedSegment
-                    usageSelectedEnvironment = usagePage.selectedEnvironmentId
-                    usageSelectedAccount = usagePage.selectedAccountId
+                    usageSelectedPeriod = usagePage.selectedPeriodIndex
+                    usageSelectedEnvironment = usagePage.environmentIdBeforeQuotaCycle ?? usagePage.selectedEnvironmentId
+                    usageSelectedAccount = usagePage.accountIdBeforeQuotaCycle ?? usagePage.selectedAccountId
                     if let scroll = usagePage.view as? NSScrollView {
                         usageScrollOrigin = scroll.contentView.bounds.origin
                     }
@@ -1575,9 +1575,9 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         if index == currentPage && hadContent && !force { return }
         let previousPage = currentPage
         if let usagePage {
-            usageSelectedPeriod = usagePage.periodSegment.selectedSegment
-            usageSelectedEnvironment = usagePage.selectedEnvironmentId
-            usageSelectedAccount = usagePage.selectedAccountId
+            usageSelectedPeriod = usagePage.selectedPeriodIndex
+            usageSelectedEnvironment = usagePage.environmentIdBeforeQuotaCycle ?? usagePage.selectedEnvironmentId
+            usageSelectedAccount = usagePage.accountIdBeforeQuotaCycle ?? usagePage.selectedAccountId
             if let scroll = usagePage.view as? NSScrollView { usageScrollOrigin = scroll.contentView.bounds.origin }
         }
         currentPage = index
@@ -2761,8 +2761,13 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         refreshRemoteQuota(remoteKey: nil, environmentId: nil)
     }
 
-    func refreshRemoteQuota(remoteKey: String? = nil, environmentId: String? = nil, completion: (() -> Void)? = nil) {
-        guard !remoteQuotaRefreshing, reachable else { completion?(); return }
+    func refreshRemoteQuota(remoteKey: String? = nil, environmentId: String? = nil, completion: (() -> Void)? = nil, onError: ((String?) -> Void)? = nil) {
+        guard !remoteQuotaRefreshing, reachable else {
+            let errMsg = reachable ? L10n.t("assistant_account.refresh_in_progress") : L10n.t("assistant_account.service_not_ready")
+            onError?(errMsg)
+            completion?()
+            return
+        }
         remoteQuotaRefreshing = true
         updateQuotaRefreshControls()
         menuPanelController?.syncHeaderRefreshState()
@@ -2781,7 +2786,11 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         bridge.send(payload) { [weak self] response in
             guard let self else { return }
             self.remoteQuotaRefreshing = false
-            if case .success(let value) = response {
+            var errMsg: String?
+            switch response {
+            case .failure(let error):
+                errMsg = error.localizedDescription
+            case .success(let value):
                 if let rev = value["remoteObservedVersion"] as? Int {
                     self.statusValue.remoteObservedVersion = rev
                 }
@@ -2789,9 +2798,14 @@ final class Assistant: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                     self.statusValue.focusedContextKey = focused
                 }
                 self.syncEnvironmentsFromPayload(value, notifyUI: true)
+                if value["ok"] as? Bool == false {
+                    let rawErr = (value["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    errMsg = rawErr.isEmpty ? L10n.t("accounts.err.refresh_failed_retry") : rawErr
+                }
             }
             self.updateQuotaRefreshControls()
             self.menuPanelController?.syncFromAssistant()
+            onError?(errMsg)
             completion?()
         }
     }

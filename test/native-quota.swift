@@ -665,6 +665,21 @@ import Cocoa
         check(standbyOverdueWin.effectiveResetText(at: nowRef, standbyMode: "snapshot_cooldown_elapsed", compact: false) == "Likely reset · Syncs on switch", "English wide overdue standby window shows Likely reset · Syncs on switch")
         L10n.shared.setLanguage("zh-Hans", notify: false)
 
+        // D3-3: quotaGroups 路径下统一过滤 availability == "disabled" 及 quotaState == "not_reported" && primaryPercentage == nil 的独立池
+        let d33Contract = QuotaPresentation.contract([
+            "subscription_tier": "PRO",
+            "quotaGroups": [
+                ["key": "gemini", "displayName": "Gemini", "brands": ["gemini"], "isStandalone": false, "availability": "available", "quotaState": "known", "windows": [["id": "5h", "period": "5h", "label": "5 小时", "known": true, "remaining": 0.8, "stale": false]]],
+                ["key": "claude", "displayName": "Claude/GPT", "brands": ["claude", "gpt"], "isStandalone": false, "availability": "disabled", "quotaState": "not_reported", "windows": []],
+                ["key": "argon", "displayName": "Gemini 4 Argon", "brands": ["gemini"], "isStandalone": true, "availability": "available", "quotaState": "known", "windows": [["id": "weekly", "period": "weekly", "label": "每周", "known": true, "remaining": 0.65, "stale": false]]],
+                ["key": "carbon", "displayName": "Gemini 4 Carbon", "brands": ["gemini"], "isStandalone": true, "availability": "disabled", "quotaState": "not_reported", "windows": []],
+                ["key": "nova-unknown", "displayName": "Nova Unknown", "brands": ["nova"], "isStandalone": true, "availability": "available", "quotaState": "not_reported", "windows": [["id": "weekly", "period": "weekly", "label": "每周", "known": false, "stale": false]]]
+            ]
+        ])
+        check(d33Contract.coreGroups.map(\.key) == ["gemini", "claude"], "D3-3: coreGroups must retain core pools regardless of availability")
+        check(d33Contract.standaloneGroups.map(\.key) == ["argon"], "D3-3: standaloneGroups must filter out disabled and unreported nil-percentage standalone groups")
+        check(d33Contract.displayGroups.map(\.key) == ["gemini", "claude", "argon"], "D3-3: displayGroups must match filtered core + standalone groups")
+
         print("\(assertionCount) native quota assertions passed")
     }
 }

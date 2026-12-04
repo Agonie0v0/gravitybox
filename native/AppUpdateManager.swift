@@ -190,6 +190,15 @@ final class AppUpdateManager {
         app.syncUpdatePromptControls()
         onStateChanged?()
     }
+
+    func simulateInstalling(_ release: AppReleaseInfo) {
+        availableRelease = release
+        downloadedDMGURL = nil
+        downloadProgressPercent = nil
+        state = .installing(release)
+        app.syncUpdatePromptControls()
+        onStateChanged?()
+    }
     #endif
 
     func checkForUpdates(silent: Bool = false) {
@@ -760,17 +769,11 @@ final class AppUpdateManager {
     }
 
     /// 显式下载并校验更新包，完成后停留在 .readyToInstall 由用户确认「重启并安装」。
+    /// 命中本地缓存时亦交由 preDownloadRelease 后台实用队列完成 SHA-256 校验，避免阻塞主线程。
     func downloadRelease(_ release: AppReleaseInfo) {
         guard !installationInFlight else { return }
         if downloadInFlight {
             transition(.downloading(release))
-            return
-        }
-        let cached = cachedDMGPath(for: release.version)
-        if FileManager.default.fileExists(atPath: cached.path),
-           (try? Self.verifyCachedDownload(cached)) != nil {
-            downloadedDMGURL = cached
-            transition(.readyToInstall(release, cached))
             return
         }
         pendingInstallAfterDownload = false
@@ -884,6 +887,47 @@ final class AppUpdateManager {
         return DispatchQueue.main.sync(execute: build)
     }
 
+    static func hasPendingOrUnresolvedUpdateTransactions(stateDir: URL, fileManager: FileManager = .default) -> Bool {
+        let txRoot = stateDir.appendingPathComponent("updates/transactions", isDirectory: true)
+        guard let txEntries = try? fileManager.contentsOfDirectory(
+            at: txRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        var confirmedCount = 0
+        for txURL in txEntries {
+            let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard txValues?.isSymbolicLink != true,
+                  txValues?.isDirectory == true,
+                  txURL.lastPathComponent.hasPrefix("install-") else {
+                continue
+            }
+            let receiptURL = txURL.appendingPathComponent(UpdateInstaller.receiptName)
+            guard fileManager.fileExists(atPath: receiptURL.path) else {
+                return true
+            }
+            guard let rData = try? Data(contentsOf: receiptURL),
+                  let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData) else {
+                continue
+            }
+            if receipt.phase == "prepared" || receipt.phase == "rolled-back" {
+                return true
+            }
+            if receipt.phase == "confirmed" {
+                confirmedCount += 1
+                if confirmedCount > 1 { return true }
+                for stagedName in ["GravityBox.app", "installer", "mount", "i18n"] {
+                    if fileManager.fileExists(atPath: txURL.appendingPathComponent(stagedName).path) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// Invoked only after a successful backend status reply, never merely because the app started.
     func cleanupAfterSuccessfulLaunch() {
         #if !NATIVE_UI_TEST
@@ -894,7 +938,9 @@ final class AppUpdateManager {
         guard !cleanupInFlight, !launchCleanupCompleted, !installationInFlight else { return }
         let arguments = CommandLine.arguments, version = currentVersion, bundle = Bundle.main.bundleURL, stateDir = app.state
         let hasReceipt = arguments.contains("--update-receipt")
-        if !hasReceipt && app.configuration.value.lastCleanedVersion == version {
+        if !hasReceipt
+            && app.configuration.value.lastCleanedVersion == version
+            && !Self.hasPendingOrUnresolvedUpdateTransactions(stateDir: stateDir) {
             launchCleanupCompleted = true
             return
         }
@@ -938,7 +984,8 @@ final class AppUpdateManager {
         restartedAfterUpdate: Bool = false,
         currentVersionOverride: String? = nil,
         downloadsDirectory: URL? = nil,
-        detachMountedVolumes: Bool = false
+        detachMountedVolumes: Bool = false,
+        currentAppBundleOverride: URL? = nil
     ) -> Int {
         guard successfulLaunchConfirmed else { return 0 }
         let snapshot = captureCleanupSnapshot(currentVersionOverride: currentVersionOverride)
@@ -966,7 +1013,8 @@ final class AppUpdateManager {
                 if isDir && name == "transactions" {
                     if snapshot.isInstalling { continue }
                     if let txEntries = try? fm.contentsOfDirectory(at: entryURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
-                        let currentBundlePath = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+                        let currentBundleURL = currentAppBundleOverride ?? Bundle.main.bundleURL
+                        let currentBundlePath = currentBundleURL.resolvingSymlinksInPath().standardizedFileURL.path
                         var confirmedTransactions: [(txURL: URL, receipt: UpdateInstallReceipt, modifiedAt: Date)] = []
                         for txURL in txEntries {
                             let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
@@ -995,6 +1043,35 @@ final class AppUpdateManager {
                                     let targetURL = URL(fileURLWithPath: receipt.targetPath)
                                     let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
                                     let backupIsSymlink = (try? backupURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                    var backupRemovalFailed = false
+                                    if !backupIsSymlink,
+                                       backupURL != targetURL,
+                                       backupResolved != currentBundlePath,
+                                       backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+                                       backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-"),
+                                       fm.fileExists(atPath: backupURL.path) {
+                                        if (try? fm.removeItem(at: backupURL)) != nil {
+                                            cleanedCount += 1
+                                        } else {
+                                            backupRemovalFailed = true
+                                        }
+                                    }
+                                    if !backupRemovalFailed, (try? fm.removeItem(at: txURL)) != nil {
+                                        cleanedCount += 1
+                                    }
+                                } else if receipt.phase == "prepared" {
+                                    // Pre-swap failed / aborted install: only evict when both running app & target still match oldAppHash.
+                                    let backupURL = URL(fileURLWithPath: receipt.backupPath)
+                                    let targetURL = URL(fileURLWithPath: receipt.targetPath)
+                                    let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
+                                    let backupIsSymlink = (try? backupURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                    let matchesOldApp: Bool = {
+                                        guard let oldHash = receipt.oldAppHash, !oldHash.isEmpty else { return false }
+                                        let runningHash = try? UpdatePackageIntegrity.appHash(currentBundleURL)
+                                        let targetHash = try? UpdatePackageIntegrity.appHash(targetURL)
+                                        return runningHash == oldHash && targetHash == oldHash
+                                    }()
+                                    guard matchesOldApp else { continue }
                                     var backupRemovalFailed = false
                                     if !backupIsSymlink,
                                        backupURL != targetURL,

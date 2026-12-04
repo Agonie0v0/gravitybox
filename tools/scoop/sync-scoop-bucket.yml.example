@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sync-scoop-bucket-${{ inputs.tag || github.event.release.tag_name }}
+  group: sync-scoop-bucket
   cancel-in-progress: false
 
 jobs:
@@ -82,22 +82,36 @@ jobs:
             --dir "$DL_DIR"
           node -e '
             const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const { execFileSync } = require("node:child_process");
+            const path = require("node:path");
             const rel = JSON.parse(process.argv[1]);
             const zipName = process.argv[2];
-            const sidecar = fs.readFileSync(process.argv[3], "utf8").trim().split(/\s+/)[0].toLowerCase();
+            const dlDir = process.argv[3];
+            const repo = process.argv[4];
+            const tag = process.argv[5];
+            const sidecar = fs.readFileSync(path.join(dlDir, zipName + ".sha256"), "utf8").trim().split(/\s+/)[0].toLowerCase();
             const zipAsset = (rel.assets || []).find(a => a.name === zipName);
             if (!zipAsset) {
               console.error("Release 缺少目标 ZIP 资产: " + zipName);
               process.exit(1);
             }
-            if (typeof zipAsset.digest === "string" && zipAsset.digest.startsWith("sha256:")) {
+            if (typeof zipAsset.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(zipAsset.digest)) {
               const apiHash = zipAsset.digest.slice(7).toLowerCase();
               if (apiHash !== sidecar) {
                 console.error(`SHA-256 与 Release 资产摘要不一致: sidecar=${sidecar}, api=${apiHash}`);
                 process.exit(1);
               }
+            } else {
+              // 远端 API 缺失有效 sha256 摘要时绝不静默跳过，下载真实 ZIP 复算字节摘要。
+              execFileSync("gh", ["release", "download", tag, "--repo", repo, "--pattern", zipName, "--dir", dlDir], { stdio: "inherit" });
+              const actualHash = crypto.createHash("sha256").update(fs.readFileSync(path.join(dlDir, zipName))).digest("hex");
+              if (actualHash !== sidecar) {
+                console.error(`下载 ZIP 实测 SHA-256 与 sidecar 不一致: sidecar=${sidecar}, actual=${actualHash}`);
+                process.exit(1);
+              }
             }
-          ' "$REL_JSON" "$ZIP_NAME" "$DL_DIR/${ZIP_NAME}.sha256"
+          ' "$REL_JSON" "$ZIP_NAME" "$DL_DIR" "${{ github.repository }}" "$RELEASE_TAG"
           echo "DL_DIR=$DL_DIR" >> "$GITHUB_ENV"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
 
