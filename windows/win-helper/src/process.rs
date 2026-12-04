@@ -901,7 +901,8 @@ pub fn read_peb_cmdline_and_csrf(handle: HANDLE, scan_env_for_csrf: bool) -> (St
     let mut csrf = extract_csrf_token_from_cmdline(&cmd_line);
     if csrf.is_none() && scan_env_for_csrf && head.environment != 0 {
         let hint_env_size = read_hint_env_size(handle, params_addr, &head);
-        csrf = read_remote_env_csrf(handle, head.environment, hint_env_size).csrf_token;
+        let mut scan = read_remote_env_csrf(handle, head.environment, hint_env_size);
+        csrf = scan.csrf_token.take();
     }
 
     (cmd_line, csrf)
@@ -962,13 +963,13 @@ pub fn resolve_descendant_csrf_token(
             if let Some((params_addr, head)) = read_peb_process_params(handle.as_raw()) {
                 if head.environment != 0 {
                     let hint = read_hint_env_size(handle.as_raw(), params_addr, &head);
-                    let scan = read_remote_env_csrf(handle.as_raw(), head.environment, hint);
-                    if let Some(token) = scan.csrf_token {
-                        let port_ok = match (scan.ls_port, ls_ports.is_empty()) {
-                            (Some(p), false) => ls_ports.contains(&p),
-                            _ => true,
-                        };
-                        if port_ok {
+                    let mut scan = read_remote_env_csrf(handle.as_raw(), head.environment, hint);
+                    let port_ok = match (scan.ls_port, ls_ports.is_empty()) {
+                        (Some(p), false) => ls_ports.contains(&p),
+                        _ => true,
+                    };
+                    if port_ok {
+                        if let Some(token) = scan.csrf_token.take() {
                             return Some(token);
                         }
                     }
@@ -3112,7 +3113,7 @@ mod tests {
 
         let self_handle = OwnedHandle::new(unsafe {
             OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                windows_sys::Win32::System::Threading::PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
                 0,
                 std::process::id(),
             )
@@ -3130,5 +3131,17 @@ mod tests {
         )
         .expect("read_remote_env_utf16_with over 32 KiB");
         assert_eq!(scan.csrf_token.as_deref(), Some("tok_over_32k"));
+    }
+
+    #[test]
+    fn env_csrf_scan_allows_port_check_before_take_and_drop() {
+        let env_words: Vec<u16> = "ANTIGRAVITY_SERVER_CSRF_TOKEN=tok_drop_check\0\0"
+            .encode_utf16()
+            .collect();
+        let mut scan = scan_env_utf16_for_csrf(&env_words);
+        assert_eq!(scan.ls_port, None);
+        assert_eq!(scan.csrf_token.take().as_deref(), Some("tok_drop_check"));
+        assert!(scan.csrf_token.is_none());
+        drop(scan);
     }
 }
