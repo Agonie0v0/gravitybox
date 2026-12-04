@@ -1,7 +1,7 @@
 import { applicationTarget, type ApplicationTarget } from './application-target.js';
 import { bt } from './i18n.js';
 import { resolveOutboundFetch } from './proxy.js';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { lstat, mkdir, readFile, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
@@ -200,7 +200,7 @@ export class AccountsManager {
   private inFlightForceProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private probeLiveOnceOverride?: typeof probeLiveLanguageServerOnce;
   private indexCache: { mtimeMs: number; size: number; index: AccountIndex } | null = null;
-  private configStaleCache: { mtimeNs: bigint; ctimeNs: bigint; size: bigint; ino: bigint; refreshMinutes: number; staleSeconds: number } | null = null;
+  private configStaleCache: { raw: string; refreshMinutes: number; staleSeconds: number } | null = null;
   private accountCache = new Map<string, { mtimeMs: number; size: number; account: Account; digest: string; revision: string }>();
   private accountFileDigests = new WeakMap<Account, string>();
   private refreshSaveMeta = new WeakMap<Account, { expectedRefreshToken: string; isRefreshUpdate: boolean }>();
@@ -245,22 +245,16 @@ export class AccountsManager {
   private readConfiguredQuotaRefreshSettings(): { refreshMinutes: number; staleSeconds: number } {
     const configPath = join(this.stateDir, 'config.json');
     try {
-      const st = statSync(configPath, { bigint: true });
-      if (
-        this.configStaleCache &&
-        this.configStaleCache.mtimeNs === st.mtimeNs &&
-        this.configStaleCache.ctimeNs === st.ctimeNs &&
-        this.configStaleCache.size === st.size &&
-        this.configStaleCache.ino === st.ino
-      ) {
+      const raw = readFileSync(configPath, 'utf8');
+      if (this.configStaleCache && this.configStaleCache.raw === raw) {
         return this.configStaleCache;
       }
-      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      const parsed = JSON.parse(raw);
       const rawMins = typeof parsed?.quotaRefreshMinutes === 'number' && Number.isFinite(parsed.quotaRefreshMinutes)
         ? Math.floor(parsed.quotaRefreshMinutes)
         : 0;
       const staleSeconds = resolveQuotaStaleSeconds(rawMins);
-      const next = { mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size, ino: st.ino, refreshMinutes: rawMins, staleSeconds };
+      const next = { raw, refreshMinutes: rawMins, staleSeconds };
       this.configStaleCache = next;
       return next;
     } catch {

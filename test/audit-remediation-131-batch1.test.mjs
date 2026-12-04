@@ -3,9 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 
 import { AccountSwitchService } from '../dist/account-switch.js';
 import { AccountsManager, decodeKeychainOauthPayload } from '../dist/accounts.js';
@@ -13,21 +12,25 @@ import { CDP } from '../dist/cdp.js';
 import { Controller } from '../dist/controller.js';
 import { IdempotencyStore } from '../dist/ipc-idempotency.js';
 
-const execFileAsync = promisify(execFile);
-
 async function initStateDb(dbPath) {
-  await execFileAsync('/usr/bin/sqlite3', [
-    dbPath,
-    `CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);`,
-  ]);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);`);
+  } finally {
+    db.close();
+  }
 }
 
 async function readDbOauthRow(dbPath) {
-  const { stdout } = await execFileAsync('/usr/bin/sqlite3', [
-    dbPath,
-    `SELECT value FROM ItemTable WHERE key='antigravityUnifiedStateSync.oauthToken';`,
-  ]);
-  return stdout.trim();
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const row = db
+      .prepare(`SELECT value FROM ItemTable WHERE key='antigravityUnifiedStateSync.oauthToken';`)
+      .get();
+    return typeof row?.value === 'string' ? row.value.trim() : '';
+  } finally {
+    db.close();
+  }
 }
 
 test('2-01: 切号 SQLite 已提交但 finish(true) 回执丢失时，不回滚索引与钥匙串且保留一致状态', async () => {

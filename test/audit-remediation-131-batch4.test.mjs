@@ -204,15 +204,23 @@ test('10-02: 隐私扫描流式读取超 16 MiB 暂存文本不漏检，且读�
     // 工作区存在不可读文本文件时，必须报告 UNREADABLE_WORKSPACE_FILE 而非静默忽略
     const unreadable = join(repo, 'locked.txt');
     await writeFile(unreadable, 'normal content');
-    await chmod(unreadable, 0o000);
     try {
+      if (process.platform === 'win32') {
+        await execFileAsync('icacls', [unreadable, '/deny', '*S-1-1-0:(R)']);
+      } else {
+        await chmod(unreadable, 0o000);
+      }
       const wsRes = await runPrivacyCheck({ repoRoot: repo, staged: false });
       assert.ok(
         wsRes.issues.some(i => i.code === 'UNREADABLE_WORKSPACE_FILE'),
         '不可读文本文件必须显式计入扫描问题',
       );
     } finally {
-      await chmod(unreadable, 0o600).catch(() => {});
+      if (process.platform === 'win32') {
+        await execFileAsync('icacls', [unreadable, '/remove:d', '*S-1-1-0']).catch(() => {});
+      } else {
+        await chmod(unreadable, 0o600).catch(() => {});
+      }
     }
   } finally {
     await rm(repo, { recursive: true, force: true });

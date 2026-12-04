@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { UsageLedger } from '../dist/usage-ledger.js';
@@ -49,6 +50,28 @@ async function createSandbox(t, prefix = 'gb-v131-audit-') {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   });
   return dir;
+}
+
+async function withReadOnlyLedgerDb(dbPath, fn, maxRetryMs = 3000) {
+  const retryDeadline = Date.now() + maxRetryMs;
+  let delayMs = 25;
+  while (true) {
+    let db;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+      return await fn(db);
+    } catch (err) {
+      const text = `${err?.code ?? ''} ${err?.errstr ?? ''} ${err?.message ?? err ?? ''}`;
+      const isBusy = /SQLITE_BUSY|database is locked/i.test(text);
+      if (!isBusy || Date.now() >= retryDeadline) {
+        throw err;
+      }
+    } finally {
+      try { db?.close(); } catch {}
+    }
+    await new Promise(r => setTimeout(r, delayMs));
+    delayMs = Math.min(delayMs * 2, 160);
+  }
 }
 
 function encodeVarint(n) {
@@ -1326,15 +1349,13 @@ test('R2-6: 后台补建在插入 version() / events() 等前景查询后仍继�
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 80));
-    const checkDb = new DatabaseSync(join(dir, 'usage-ledger-v2.sqlite'), { readOnly: true });
-    try {
+    const ready = await withReadOnlyLedgerDb(join(dir, 'usage-ledger-v2.sqlite'), (checkDb) => {
       const rev = Number(checkDb.prepare('SELECT MAX(seq) AS n FROM event_revisions').get().n);
-      if (isEventIndexCurrent(checkDb, rev)) {
-        synced = true;
-        break;
-      }
-    } finally {
-      checkDb.close();
+      return isEventIndexCurrent(checkDb, rev);
+    });
+    if (ready) {
+      synced = true;
+      break;
     }
   }
   assert.equal(synced, true, '穿插前景请求后，空闲补建仍须重排并最终就绪');
@@ -1923,13 +1944,10 @@ test('R4-2: 无间隙连续前景请求超过饥饿阈值时，队列直接预�
   }
 
   // 在无间隙循环刚结束、甚至无需额外等待空闲定时器前，补建就已在队列中推进了进度
-  const checkDuring = new DatabaseSync(join(dir, 'usage-ledger-v2.sqlite'), { readOnly: true });
-  let indexedCountDuring = 0;
-  try {
-    indexedCountDuring = Number(checkDuring.prepare('SELECT COUNT(*) AS n FROM event_index').get()?.n ?? 0);
-  } finally {
-    checkDuring.close();
-  }
+  const indexedCountDuring = await withReadOnlyLedgerDb(
+    join(dir, 'usage-ledger-v2.sqlite'),
+    (checkDuring) => Number(checkDuring.prepare('SELECT COUNT(*) AS n FROM event_index').get()?.n ?? 0),
+  );
   assert.ok(indexedCountDuring > 0, `持续无间隙前景请求超过 1.8s 后必须推进补建，实测 ${indexedCountDuring}`);
 
   // 空闲后自动完成至 800/800
@@ -1937,15 +1955,13 @@ test('R4-2: 无间隙连续前景请求超过饥饿阈值时，队列直接预�
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     await new Promise(r => setTimeout(r, 80));
-    const checkDb = new DatabaseSync(join(dir, 'usage-ledger-v2.sqlite'), { readOnly: true });
-    try {
+    const ready = await withReadOnlyLedgerDb(join(dir, 'usage-ledger-v2.sqlite'), (checkDb) => {
       const rev = Number(checkDb.prepare('SELECT MAX(seq) AS n FROM event_revisions').get().n);
-      if (isEventIndexCurrent(checkDb, rev)) {
-        synced = true;
-        break;
-      }
-    } finally {
-      checkDb.close();
+      return isEventIndexCurrent(checkDb, rev);
+    });
+    if (ready) {
+      synced = true;
+      break;
     }
   }
   assert.equal(synced, true);
@@ -3125,9 +3141,9 @@ test('v1.3.1 全量审计收口回归：并发刷新取消隔离、Controller �
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { UsageLedger } from '${join(process.cwd(), 'dist/usage-ledger.js')}';
-import { aggregateLedger } from '${join(process.cwd(), 'dist/usage-aggregate.js')}';
-import { parseLocalDateRange } from '${join(process.cwd(), 'dist/usage-speed.js')}';
+import { UsageLedger } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/usage-ledger.js')).href)};
+import { aggregateLedger } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/usage-aggregate.js')).href)};
+import { parseLocalDateRange } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/usage-speed.js')).href)};
 
 const dir = process.argv[2];
 const ledger = new UsageLedger(dir);

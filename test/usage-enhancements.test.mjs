@@ -726,23 +726,34 @@ test('UsageStatsManager.getUsageEvents & main.ts IPC support custom period and e
         env: { ...process.env, GRAVITYBOX_PROBE_LS: 'false' },
       }
     );
+    let stderr = '';
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk) => {
+      if (stderr.length < 16_384) stderr += chunk;
+    });
     t.after(() => stopBackendChild(child));
 
-    const deadline = Date.now() + 10000;
+    let ready = false;
+    const deadline = Date.now() + 25_000;
     while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) break;
       try {
-        const st = await sendBackendRpc(dir, { command: 'status' }, { timeoutMs: 2000 });
-        if (st.ok) break;
+        const st = await sendBackendRpc(dir, { command: 'status', includeTasks: false }, { timeoutMs: 3000 });
+        if (st.ok) {
+          ready = true;
+          break;
+        }
       } catch {}
       await new Promise(r => setTimeout(r, 40));
     }
+    assert.equal(ready, true, `backend did not become ready within 25s (exitCode=${child.exitCode}, signal=${child.signalCode}): ${stderr}`);
 
     const customSum = await sendBackendRpc(dir, {
       command: 'usage_summary',
       period: 'custom',
       startDate: '2026-11-05',
       endDate: '2026-11-05',
-    });
+    }, { timeoutMs: 20_000 });
     assert.equal(customSum.ok, true);
     assert.equal(customSum.period, 'custom');
     assert.equal(customSum.summary.totalTokens, 400);
@@ -759,7 +770,7 @@ test('UsageStatsManager.getUsageEvents & main.ts IPC support custom period and e
       period: 'custom',
       startDate: '2026-11-05',
       endDate: '2026-11-05',
-    });
+    }, { timeoutMs: 20_000 });
     assert.equal(customEvents.ok, true);
     assert.equal(customEvents.total, 1);
     assert.equal(customEvents.rows[0].thinking_effort, 'high');
@@ -772,7 +783,7 @@ test('UsageStatsManager.getUsageEvents & main.ts IPC support custom period and e
       period: 'custom',
       startDate: '2026-11-10',
       endDate: '2026-11-05',
-    });
+    }, { timeoutMs: 20_000 });
     assert.equal(invalidCustom.ok, false);
   });
 });

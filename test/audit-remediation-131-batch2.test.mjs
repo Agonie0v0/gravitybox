@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 import { acquireProcessLease } from '../dist/process-lock.js';
 import { AccountsManager } from '../dist/accounts.js';
@@ -24,7 +28,12 @@ test('1-01: 陈旧锁无法删除时必须遵守 deadline 超时返回，不得�
   // 写入一个肯定不存在的 PID 作为陈旧锁
   await writeFile(lockPath, JSON.stringify({ pid: 99999999, nonce: 'stale-nonce' }));
   // 将目录设为只读（无写权限无法 unlink 陈旧锁也无法创建 .reclaim，或保留 .reclaim 场景）
-  await chmod(lockedDir, 0o555);
+  if (process.platform === 'win32') {
+    await execFileAsync('icacls', [lockedDir, '/deny', '*S-1-1-0:(WD,AD,DC)']);
+    await execFileAsync('icacls', [lockPath, '/deny', '*S-1-1-0:(D)']);
+  } else {
+    await chmod(lockedDir, 0o555);
+  }
   try {
     const start = Date.now();
     await assert.rejects(
@@ -34,7 +43,12 @@ test('1-01: 陈旧锁无法删除时必须遵守 deadline 超时返回，不得�
     const elapsed = Date.now() - start;
     assert.ok(elapsed < 1000, `陈旧锁删除失败应在 deadline 附近结束，实际耗时 ${elapsed}ms`);
   } finally {
-    await chmod(lockedDir, 0o755).catch(() => {});
+    if (process.platform === 'win32') {
+      await execFileAsync('icacls', [lockPath, '/remove:d', '*S-1-1-0']).catch(() => {});
+      await execFileAsync('icacls', [lockedDir, '/remove:d', '*S-1-1-0']).catch(() => {});
+    } else {
+      await chmod(lockedDir, 0o755).catch(() => {});
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });
