@@ -1,6 +1,7 @@
 import { type ApplicationChannel, type ApplicationTarget, applicationTarget } from './application-target.js';
 import { sampleAntigravityProcesses, type AntigravityProcessClassification } from './antigravity-processes.js';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { readFile, mkdir, lstat, unlink, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
@@ -100,6 +101,7 @@ interface DatabaseTransactionBackend {
 // stdin, so neither tokens nor database values appear in command arguments or diagnostics.
 class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
   private child;
+  private readonly stdoutDecoder = new StringDecoder('utf8');
   private output = '';
   private pending?: { marker: string; resolve: (s: string) => void; reject: (e: Error) => void };
   private failed = false;
@@ -112,7 +114,7 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
     this.child.on('error', () => this.fail());
     this.child.on('exit', () => this.fail());
     this.child.stdout.on('data', chunk => {
-      this.output += chunk.toString();
+      this.output += Buffer.isBuffer(chunk) ? this.stdoutDecoder.write(chunk) : String(chunk);
       if (this.output.length > 4_000_000) return this.fail();
       const marker = this.pending?.marker;
       if (marker && this.output.includes(marker)) {
@@ -120,6 +122,10 @@ class PosixSqliteCliTransaction implements DatabaseTransactionBackend {
         this.output = this.output.slice(this.output.indexOf(marker) + marker.length).trimStart();
         const pending = this.pending!; this.pending = undefined; pending.resolve(reply);
       }
+    });
+    this.child.stdout.on('end', () => {
+      const tail = this.stdoutDecoder.end();
+      if (tail) this.output += tail;
     });
   }
   private fail() { this.failed = true; this.pending?.reject(new Error(bt('switch.err.db_tx_failed'))); this.pending = undefined; }
@@ -653,11 +659,40 @@ export class AccountSwitchService {
     snapshots: CliSnapshot[] | undefined,
     fallbackJournal?: Journal
   ): Promise<{ syncedPaths: string[]; warnings: string[] }> {
-    if (!snapshots || snapshots.length === 0) {
-      if (fallbackJournal) {
-        const fallbackPayload = await this.resolveRollbackCliPayload(fallbackJournal);
-        return await this.syncExistingCliCredentials(fallbackPayload);
+    if (Array.isArray(snapshots)) {
+      if (snapshots.length === 0) {
+        return { syncedPaths: [], warnings: [] };
       }
+    } else if (fallbackJournal) {
+      const fallbackPayload = await this.resolveRollbackCliPayload(fallbackJournal);
+      if (!fallbackPayload) return { syncedPaths: [], warnings: [] };
+      const indexSnap = (fallbackJournal.files || []).find(f => isNonSensitiveIndexFile(f.path));
+      const afterIndex = indexSnap?.after ? tryParseJsonRecord(indexSnap.after) : null;
+      const afterAcc = Array.isArray(afterIndex?.accounts)
+        ? afterIndex.accounts.find((a: any) => a?.id === afterIndex.current_account_id)
+        : null;
+      const switchedToEmail = typeof afterAcc?.email === 'string' ? afterAcc.email.trim().toLowerCase() : '';
+      if (!switchedToEmail) return { syncedPaths: [], warnings: [] };
+      const syncedPaths: string[] = [];
+      const warnings: string[] = [];
+      for (const cliPath of this.getCliCredentialPaths()) {
+        try {
+          const info = await lstat(cliPath).catch((err: NodeJS.ErrnoException) => (err?.code === 'ENOENT' ? null : Promise.reject(err)));
+          if (!info || !info.isFile() || info.isSymbolicLink() || !isOwnedByCurrentUser(info)) continue;
+          const cur = tryParseJsonRecord(await readFile(cliPath, 'utf8'));
+          const curEmail = String(cur?.token?.email ?? cur?.id_token_email ?? '').trim().toLowerCase();
+          if (curEmail !== switchedToEmail) {
+            warnings.push(`${cliPath}: skipped restore due to external CLI credential change`);
+            continue;
+          }
+          await atomicText(cliPath, fallbackPayload.endsWith('\n') ? fallbackPayload : `${fallbackPayload}\n`);
+          syncedPaths.push(cliPath);
+        } catch (error) {
+          warnings.push(sanitizeError((error as Error)?.message ?? String(error)));
+        }
+      }
+      return { syncedPaths, warnings };
+    } else {
       return { syncedPaths: [], warnings: [] };
     }
     const syncedPaths: string[] = [];
@@ -897,11 +932,13 @@ export class AccountSwitchService {
         if (firstError === null) firstError = error;
       }
     }
-    try {
-      if (keychainBefore === null) await this.keychain.deletePassword('gemini', 'antigravity');
-      else await this.keychain.writePassword('gemini', 'antigravity', keychainBefore);
-    } catch (error) {
-      if (firstError === null) firstError = error;
+    if (!matchesKeychainBefore) {
+      try {
+        if (keychainBefore === null) await this.keychain.deletePassword('gemini', 'antigravity');
+        else await this.keychain.writePassword('gemini', 'antigravity', keychainBefore);
+      } catch (error) {
+        if (firstError === null) firstError = error;
+      }
     }
     if (firstError !== null) throw firstError;
   }
@@ -929,7 +966,33 @@ export class AccountSwitchService {
       const db = join(this.options.profile, 'User', 'globalStorage', 'state.vscdb');
       const hasDb = await this.optionalRegular(db);
       const transaction = hasDb ? this.database(db) : undefined;
-      let journal: Journal | undefined, committed = false;
+      let journal: Journal | undefined, committed = false, commitAttempted = false, transactionClosed = false;
+      const finalizeCommittedSwitch = async (activeJournal: Journal, activeAfter: Rows, activeFilesWithDigest: SavedFile[], activeCliPayload: ReturnType<typeof buildGoOauthPayload>) => {
+        this.manager.invalidateRuntimeCaches?.();
+        await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
+        await atomicJson(this.journalPath, {
+          ...activeJournal,
+          status: 'complete',
+          after: sanitizeJournalRows(activeAfter),
+          keychainAfter: '[REDACTED]',
+          files: activeFilesWithDigest.map(f => ({
+            path: f.path,
+            before: f.before,
+            after: !isNonSensitiveIndexFile(f.path) ? '[REDACTED_ACCOUNT]' : f.after,
+            afterDigest: f.afterDigest,
+          })),
+        });
+        const cliSync = await this.syncExistingCliCredentials(activeCliPayload);
+        return {
+          switchedTo: acc.email,
+          message: bt('switch.msg.switched'),
+          ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
+          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
+        };
+      };
+      let switchAfter: Rows = {};
+      let switchFilesWithDigest: SavedFile[] = [];
+      let switchCliPayload: ReturnType<typeof buildGoOauthPayload> | undefined;
       try {
         let before: Rows = {}, after: Rows = {};
         if (transaction) {
@@ -937,6 +1000,7 @@ export class AccountSwitchService {
           before = await transaction.rows();
           after = nextRows(before, acc);
         }
+        switchAfter = after;
         const index = await this.manager.loadIndex();
         const stamp = Math.floor(Date.now() / 1000);
         const accountNext = { ...acc, last_used: stamp };
@@ -952,11 +1016,14 @@ export class AccountSwitchService {
         const afterDigest = rowsDigest(after);
         const keychainAfterDigest = sha256(keychainAfter);
         const filesWithDigest: SavedFile[] = files.map(f => ({ ...f, afterDigest: sha256(f.after) }));
+        switchFilesWithDigest = filesWithDigest;
         const cliPayload = buildGoOauthPayload(acc);
+        switchCliPayload = cliPayload;
         const cliSnapshots = await this.snapshotExistingCliCredentials(cliPayload, acc);
-        journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, ...(cliSnapshots.length ? { cliSnapshots } : {}), keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
+        const preparedJournal: Journal = { version: 1, status: 'pending', before, after, afterDigest, files: filesWithDigest, cliSnapshots, keychainBefore, keychainAfter, keychainAfterDigest, at: new Date().toISOString() };
         if (previous) await this.archivePreviousJournal(previous);
-        await atomicJson(this.journalPath, journal);
+        await atomicJson(this.journalPath, preparedJournal);
+        journal = preparedJournal;
         await this.guardStopped();
         if (transaction) await transaction.replace(after);
         await this.keychain.writePassword('gemini', 'antigravity', keychainAfter);
@@ -965,32 +1032,55 @@ export class AccountSwitchService {
           await atomicText(file.path, file.after);
         }
         await this.guardStopped();
-        if (transaction) await transaction.finish(true);
+        if (transaction) {
+          commitAttempted = true;
+          await transaction.finish(true);
+        }
         committed = true;
-        this.manager.invalidateRuntimeCaches?.();
-        await this.manager.recordAutoSwitchChoice(acc.id).catch(() => {});
-        await atomicJson(this.journalPath, {
-          ...journal,
-          status: 'complete',
-          after: sanitizeJournalRows(after),
-          keychainAfter: '[REDACTED]',
-          files: filesWithDigest.map(f => ({
-            path: f.path,
-            before: f.before,
-            after: !isNonSensitiveIndexFile(f.path) ? '[REDACTED_ACCOUNT]' : f.after,
-            afterDigest: f.afterDigest,
-          })),
-        });
-        const cliSync = await this.syncExistingCliCredentials(cliPayload);
-        return {
-          switchedTo: acc.email,
-          message: bt('switch.msg.switched'),
-          ...(cliSync.syncedPaths.length ? { cliSynced: cliSync.syncedPaths.length } : {}),
-          ...(cliSync.warnings.length ? { cliWarnings: cliSync.warnings } : {}),
-        };
+        return await finalizeCommittedSwitch(journal, after, filesWithDigest, cliPayload);
       } catch (error) {
         if (!committed) {
-          await transaction?.finish(false).catch(() => {});
+          if (commitAttempted && transaction && journal) {
+            await transaction.close().catch(() => {});
+            transactionClosed = true;
+            let outcome: 'committed' | 'uncommitted' | 'ambiguous' = 'ambiguous';
+            let verifyTx: DatabaseTransactionBackend | undefined;
+            try {
+              verifyTx = this.database(db);
+              await verifyTx.begin();
+              const observedRows = await verifyTx.rows();
+              await verifyTx.finish(false).catch(() => {});
+              const observedDigest = rowsDigest(observedRows);
+              const beforeDigest = rowsDigest(journal.before);
+              const targetAfterDigest = journal.afterDigest ?? rowsDigest(journal.after);
+              if (observedDigest === targetAfterDigest && observedDigest !== beforeDigest) {
+                outcome = 'committed';
+              } else if (observedDigest === beforeDigest && observedDigest !== targetAfterDigest) {
+                outcome = 'uncommitted';
+              } else if (observedDigest === targetAfterDigest && observedDigest === beforeDigest) {
+                // Database rows were identical before/after switch; files and keychain are already on after.
+                outcome = 'committed';
+              }
+            } catch {
+              outcome = 'ambiguous';
+            } finally {
+              await verifyTx?.close().catch(() => {});
+            }
+            if (outcome === 'committed') {
+              committed = true;
+              try {
+                return await finalizeCommittedSwitch(journal, switchAfter, switchFilesWithDigest, switchCliPayload!);
+              } catch {
+                throw new Error(bt('switch.err.committed_journal_unsaved'));
+              }
+            }
+            if (outcome === 'ambiguous') {
+              // Preserve pending journal and recovery material without rolling back files/keychain blindly.
+              throw new Error(bt('switch.err.restore_blocked'));
+            }
+          } else {
+            await transaction?.finish(false).catch(() => {});
+          }
           if (journal) {
             try { await this.restoreFiles(journal.files, journal.keychainBefore, journal.keychainAfter, journal.keychainAfterDigest); await atomicJson(this.journalPath, this.completedRollback(journal)); }
             catch { throw new Error(bt('switch.err.restore_blocked')); }
@@ -998,7 +1088,7 @@ export class AccountSwitchService {
           throw new Error(error instanceof Error ? error.message : bt('switch.err.switch_failed_restored'));
         }
         throw new Error(bt('switch.err.committed_journal_unsaved'));
-      } finally { await transaction?.close(); }
+      } finally { if (!transactionClosed) await transaction?.close(); }
     });
   }
   async recoveryInfo() {

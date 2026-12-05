@@ -1845,3 +1845,241 @@ test('P0-04: SSH 长会话在第二页 403/503、重复页及超过 40 页中断
   });
   assert.equal(thirdRun.events.length, 0);
 });
+
+test('远端用量同步在 includeQuotaInIdentityProbe=false 时仅验证身份不拉取配额', async () => {
+  const probeCalls = [];
+  const observedCallbacks = [];
+  const coordinator = new RemoteUsageSyncCoordinator({
+    includeQuotaInIdentityProbe: false,
+    getTargets: () => [
+      {
+        remoteKey: 'rk-manual-ssh',
+        hostLabel: 'manual-ssh',
+        email: 'manual@example.invalid',
+        lastIdentityVerifiedAt: 0,
+        rpcClient: {
+          async probeUserAndQuota(opts) {
+            probeCalls.push(opts);
+            return {
+              ok: true,
+              data: {
+                email: 'manual@example.invalid',
+                tier: 'PRO',
+                accountType: 'consumer',
+                quota: null,
+              },
+            };
+          },
+          async getAllCascadeTrajectories() {
+            return { ok: true, data: [] };
+          },
+          async getGeneratorMetadata() {
+            return { ok: true, data: [] };
+          },
+          async getTrajectorySteps() {
+            return { ok: true, data: [] };
+          },
+        },
+      },
+    ],
+    onIdentityObserved: info => {
+      observedCallbacks.push(info);
+    },
+  });
+
+  const round = await coordinator.syncNow({ nowMs: Date.UTC(2026, 10, 30, 10, 0, 0) });
+  assert.equal(round.ok, true);
+  assert.equal(probeCalls.length, 1);
+  assert.deepEqual(probeCalls[0], { includeQuota: false }, '仅身份复核必须显式传递 includeQuota: false');
+  assert.equal(observedCallbacks.length, 1);
+  assert.equal(observedCallbacks[0].quotaIncluded, false, 'onIdentityObserved 必须标明 quotaIncluded: false 防止覆写已有配额');
+});
+
+test('[7-01] SSH 轨迹缩短后自动从 0 重扫并更新水位（防永久漏计、防死循环 RPC，后续增长增量衔接）', async () => {
+  const baseSec = Math.floor(Date.UTC(2026, 11, 1, 10, 0, 0) / 1000);
+  const envId = buildRemoteEnvironmentId('ssh-shorten-host');
+  const sourceId = buildRemoteTrajectorySourceId('traj-shorten-1');
+
+  const shortenedGens = [
+    {
+      stepIndices: [2],
+      executionId: 'exec-short-0',
+      responseModel: 'gemini-4-neon',
+      createdAt: new Date((baseSec + 10) * 1000).toISOString(),
+      usage: { inputTokens: '100', outputTokens: '20' },
+    },
+    {
+      stepIndices: [10],
+      executionId: 'exec-short-1',
+      responseModel: 'gemini-4-neon',
+      createdAt: new Date((baseSec + 20) * 1000).toISOString(),
+      usage: { inputTokens: '200', outputTokens: '40' },
+    },
+    {
+      stepIndices: [18],
+      executionId: 'exec-short-2',
+      responseModel: 'gemini-4-neon',
+      createdAt: new Date((baseSec + 30) * 1000).toISOString(),
+      usage: { inputTokens: '300', outputTokens: '60' },
+    },
+  ];
+  const grownGens = [
+    ...shortenedGens,
+    {
+      stepIndices: [22],
+      executionId: 'exec-short-3',
+      responseModel: 'gemini-4-neon',
+      createdAt: new Date((baseSec + 40) * 1000).toISOString(),
+      usage: { inputTokens: '400', outputTokens: '80' },
+    },
+    {
+      stepIndices: [24],
+      executionId: 'exec-short-4',
+      responseModel: 'gemini-4-neon',
+      createdAt: new Date((baseSec + 50) * 1000).toISOString(),
+      usage: { inputTokens: '500', outputTokens: '100' },
+    },
+  ];
+
+  let currentStepCount = 20;
+  let currentLastModified = new Date((baseSec + 30) * 1000).toISOString();
+  let currentGens = shortenedGens;
+  let forceIncomplete = false;
+  const genCalls = [];
+  const stepCalls = [];
+
+  const target = {
+    remoteKey: 'rk-shorten-701',
+    hostLabel: 'ssh-shorten-host',
+    email: 'shorten@example.invalid',
+    accountType: 'consumer',
+    lastIdentityVerifiedAt: (baseSec + 30) * 1000,
+    rpcClient: {
+      async getAllCascadeTrajectories() {
+        return {
+          ok: true,
+          data: [
+            {
+              cascadeId: 'conv-shorten-1',
+              trajectoryId: 'traj-shorten-1',
+              trajectoryType: 2,
+              stepCount: currentStepCount,
+              lastModifiedTime: currentLastModified,
+            },
+          ],
+        };
+      },
+      async getGeneratorMetadata(_cid, offset = 0) {
+        genCalls.push(offset);
+        if (forceIncomplete) {
+          return {
+            ok: true,
+            data: currentGens.slice(offset, offset + 1),
+            complete: false,
+            nextOffset: offset + 1,
+            partialReason: 'http_error',
+          };
+        }
+        return {
+          ok: true,
+          data: currentGens.slice(offset),
+          complete: true,
+          nextOffset: Math.max(offset, currentGens.length),
+        };
+      },
+      async getTrajectorySteps(_cid, offset = 0) {
+        stepCalls.push(offset);
+        return { ok: true, data: [], complete: true };
+      },
+    },
+  };
+
+  // 原高水位：step_count=100, cursor_offset=100, step_offset=100
+  const initialReceipt = {
+    source_id: sourceId,
+    environment_id: envId,
+    cursor_offset: 100,
+    step_offset: 100,
+    last_modified_sec: baseSec,
+    step_count: 100,
+    committed_at: baseSec,
+  };
+
+  // 0) 若从 0 重扫中途失败 (!isComplete)，仍保持原有高水位不回退保护并标 incomplete
+  forceIncomplete = true;
+  const incompleteRun = await syncRemoteSessionUsage({
+    target,
+    receipts: { [sourceId]: initialReceipt },
+    nowMs: (baseSec + 35) * 1000,
+  });
+  assert.equal(incompleteRun.receipts[0].incomplete, true);
+  assert.equal(incompleteRun.receipts[0].cursor_offset, 100, '未完整重扫不得回退 cursor_offset');
+  assert.equal(incompleteRun.receipts[0].step_count, 100, '未完整重扫不得回退 step_count');
+
+  // 1) 首轮完整重扫：从 offset=0 拉取全部 3 条新 generation，并覆写水位为 step_count=20, cursor_offset=3
+  forceIncomplete = false;
+  genCalls.length = 0;
+  stepCalls.length = 0;
+  const round1 = await syncRemoteSessionUsage({
+    target,
+    receipts: { [sourceId]: initialReceipt },
+    nowMs: (baseSec + 35) * 1000,
+  });
+  assert.equal(round1.ok, true);
+  assert.deepEqual(genCalls, [0], '缩短轨迹必须从 offset=0 重扫');
+  assert.deepEqual(stepCalls, [0], '从 0 重扫时 steps 也应从 0 拉取');
+  assert.deepEqual(round1.events.map(e => e.execution), ['exec-short-0', 'exec-short-1', 'exec-short-2']);
+  assert.equal(round1.receipts[0].step_count, 20, '完整重扫后 step_count 必须降为新水位 20');
+  assert.equal(round1.receipts[0].cursor_offset, 3, '完整重扫后 cursor_offset 必须降为新水位 3');
+  assert.equal(round1.receipts[0].step_offset, 20);
+  assert.equal(round1.receipts[0].incomplete, undefined);
+
+  // 2) 下一轮无新变更：不再触发无效 RPC（打破每轮死循环）
+  genCalls.length = 0;
+  const round2 = await syncRemoteSessionUsage({
+    target,
+    receipts: { [sourceId]: round1.receipts[0] },
+    nowMs: (baseSec + 40) * 1000,
+  });
+  assert.equal(round2.ok, true);
+  assert.equal(round2.events.length, 0);
+  assert.deepEqual(genCalls, [], '更新水位后无新变更绝不得再发起无效 RPC');
+
+  // 3) 轨迹增长至 step_count=25 并新增 2 条 generation：增量同步从 cursor_offset-1=2 正常衔接
+  currentStepCount = 25;
+  currentLastModified = new Date((baseSec + 50) * 1000).toISOString();
+  currentGens = grownGens;
+  genCalls.length = 0;
+  const round3 = await syncRemoteSessionUsage({
+    target,
+    receipts: { [sourceId]: round1.receipts[0] },
+    nowMs: (baseSec + 55) * 1000,
+  });
+  assert.equal(round3.ok, true);
+  assert.deepEqual(genCalls, [2], '增长后增量同步应从 cursor_offset-1=2 衔接');
+  assert.deepEqual(round3.events.map(e => e.execution), ['exec-short-2', 'exec-short-3', 'exec-short-4']);
+  assert.equal(round3.receipts[0].cursor_offset, 5);
+  assert.equal(round3.receipts[0].step_count, 25);
+
+  // 4) 即使 step_count 未减少但 lastModifiedSec 增大且 genFetchOffset > 0 返回空数组：也应自动降级从 0 重扫并更新水位
+  const fallbackReceipt = {
+    source_id: sourceId,
+    environment_id: envId,
+    cursor_offset: 50,
+    step_offset: 25,
+    last_modified_sec: baseSec + 50,
+    step_count: 25,
+    committed_at: baseSec + 50,
+  };
+  currentLastModified = new Date((baseSec + 90) * 1000).toISOString();
+  genCalls.length = 0;
+  const round4 = await syncRemoteSessionUsage({
+    target,
+    receipts: { [sourceId]: fallbackReceipt },
+    nowMs: (baseSec + 95) * 1000,
+  });
+  assert.equal(round4.ok, true);
+  assert.deepEqual(genCalls, [49, 0], '高水位 offset=49 返回空数组且 lastModifiedSec 增大时应自动降级从 0 重扫');
+  assert.equal(round4.events.length, 5);
+  assert.equal(round4.receipts[0].cursor_offset, 5);
+});

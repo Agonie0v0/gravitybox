@@ -38,6 +38,16 @@ class DesignButton: NSButton {
             invalidateIntrinsicContentSize()
         }
     }
+    var softAccentTint: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
+    var softAccentForeground: NSColor? = nil {
+        didSet {
+            needsDisplay = true
+        }
+    }
 
     var isActivitySpinning: Bool { false }
 
@@ -261,6 +271,15 @@ class DesignButton: NSButton {
             if isEnabled {
                 Design.drawSpecularBevel(in: rect, cornerRadius: cornerR, isDark: isDark)
             }
+        } else if let accentTint = softAccentTint {
+            let enableScale: CGFloat = isEnabled ? 1.0 : 0.45
+            let fillAlpha: CGFloat = (isDark ? (0.14 + 0.07 * hp - 0.03 * pp) : (0.10 + 0.06 * hp - 0.02 * pp)) * enableScale
+            let strokeAlpha: CGFloat = (isDark ? (0.34 + 0.10 * hp) : (0.32 + 0.10 * hp)) * enableScale
+            accentTint.withAlphaComponent(max(0, fillAlpha)).setFill()
+            path.fill()
+            accentTint.withAlphaComponent(max(0, strokeAlpha)).setStroke()
+            path.lineWidth = 0.85
+            path.stroke()
         } else {
             // 主窗口轻玻璃立体胶囊按钮（与左侧毛玻璃导航栏和菜单栏质感拉齐）
             let enableScale: CGFloat = isEnabled ? 1.0 : (isActivitySpinning ? 0.88 : 0.45)
@@ -327,6 +346,8 @@ class DesignButton: NSButton {
             } else {
                 baseFg = hp > 0.25 ? Design.primary : Design.secondary
             }
+        } else if let accentFg = softAccentForeground ?? softAccentTint {
+            baseFg = accentFg
         } else {
             baseFg = Design.primary
         }
@@ -377,9 +398,14 @@ class DesignButton: NSButton {
                 iconH = maxBox
             }
             let gap: CGFloat = title.isEmpty ? 0 : 5
-            let totalW = iconW + gap + textSize.width
+            let isTrailingIcon = !title.isEmpty && (imagePosition == .imageTrailing || imagePosition == .imageRight)
+            let maxTextW = max(0, bounds.width - 16 - iconW - gap)
+            let clampedTextW = min(textSize.width, maxTextW)
+            let totalW = iconW + gap + clampedTextW
             let startX = title.isEmpty ? (bounds.width - iconW) / 2 : max(8, (bounds.width - totalW) / 2)
-            let iconRect = NSRect(x: startX, y: (bounds.height - iconH) / 2, width: iconW, height: iconH)
+            let textX = isTrailingIcon ? startX : (startX + iconW + gap)
+            let iconX = isTrailingIcon ? (textX + clampedTextW + gap) : startX
+            let iconRect = NSRect(x: iconX, y: (bounds.height - iconH) / 2, width: iconW, height: iconH)
             let signedRotation = isFlipped ? iconRotationRadians : -iconRotationRadians
             let rotatedCG = (abs(signedRotation) > 0.0001) ? gctx?.cgContext : nil
             if let cg = rotatedCG {
@@ -435,8 +461,6 @@ class DesignButton: NSButton {
                 cg.restoreGState()
             }
             if !title.isEmpty {
-                let textX = startX + iconW + gap
-                let maxTextW = max(0, bounds.width - textX - 8)
                 let style = NSMutableParagraphStyle(); style.alignment = .left; style.lineBreakMode = .byTruncatingTail
                 var imageTextAttrs = attrs; imageTextAttrs[.paragraphStyle] = style
                 (title as NSString).draw(
@@ -839,13 +863,14 @@ final class DesignTextCell: NSTextFieldCell {
     override func draw(withFrame rect: NSRect, in view: NSView) {
         let focused = (view as? NSTextField)?.currentEditor() != nil
         drawInput(rect, focused: focused)
-        guard !focused else { return }
+        let currentText = ((view as? NSTextField)?.currentEditor()?.string) ?? stringValue
+        if focused && !currentText.isEmpty { return }
         let style = NSMutableParagraphStyle()
         style.alignment = alignment
         style.lineBreakMode = .byTruncatingTail
-        let display = stringValue.isEmpty ? (placeholderString ?? "") : stringValue
+        let display = currentText.isEmpty ? (placeholderString ?? "") : currentText
         guard !display.isEmpty else { return }
-        let color: NSColor = stringValue.isEmpty ? Design.secondary : (isEnabled ? NSColor.labelColor : Design.secondary)
+        let color: NSColor = currentText.isEmpty ? Design.secondary : (isEnabled ? NSColor.labelColor : Design.secondary)
         (display as NSString).draw(in: drawingRect(forBounds: rect), withAttributes: [
             .font: font ?? .systemFont(ofSize: 12),
             .foregroundColor: color,
@@ -891,10 +916,12 @@ final class QuotaRefreshButton: DesignButton {
         }
     }
     override var intrinsicContentSize: NSSize {
-        let textW = ceil((title as NSString).size(withAttributes: [
-            .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
-        ]).width)
-        return NSSize(width: max(84, textW + 42), height: 28)
+        let isSmall = controlSize == .small
+        let resolvedFont = font ?? NSFont.systemFont(ofSize: isSmall ? 11.5 : 12, weight: .medium)
+        let textW = ceil((title as NSString).size(withAttributes: [.font: resolvedFont]).width)
+        let pad: CGFloat = isSmall ? 32 : 42
+        let minW: CGFloat = isSmall ? 86 : 84
+        return NSSize(width: max(minW, textW + pad), height: isSmall ? 24 : 28)
     }
     init(target: AnyObject?, action: Selector) {
         super.init(frame: .zero); title = L10n.t("common.refresh_quota", fallback: "刷新配额"); self.target = target; self.action = action
@@ -945,10 +972,11 @@ final class QuotaRefreshButton: DesignButton {
     }
     private func applyDisplayState(busy: Bool, available: Bool, error: String?) {
         let normalizedError = error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let prev = appliedDisplayState, prev.busy == busy && prev.available == available && prev.error == normalizedError {
+        let safeError = AccountIdentity.maskEmailsInText(normalizedError, masked: AccountIdentity.isPrivacyMaskEnabled)
+        if let prev = appliedDisplayState, prev.busy == busy && prev.available == available && prev.error == safeError {
             return
         }
-        appliedDisplayState = (busy: busy, available: available, error: normalizedError)
+        appliedDisplayState = (busy: busy, available: available, error: safeError)
         isEnabled = available && !busy
         if spinner.isHidden != !busy {
             spinner.isHidden = !busy
@@ -956,7 +984,7 @@ final class QuotaRefreshButton: DesignButton {
             needsLayout = true
         }
         toolTip = nil
-        setAccessibilityHelp(!normalizedError.isEmpty ? L10n.t("design.quota_refresh.incomplete", ["error": normalizedError], fallback: "刷新未完成：\(normalizedError)") : (busy ? L10n.t("design.quota_refresh.busy", fallback: "正在刷新配额") : L10n.t("design.quota_refresh.idle", fallback: "刷新账号配额")))
+        setAccessibilityHelp(!safeError.isEmpty ? L10n.t("design.quota_refresh.incomplete", ["error": safeError], fallback: "刷新未完成：\(safeError)") : (busy ? L10n.t("design.quota_refresh.busy", fallback: "正在刷新配额") : L10n.t("design.quota_refresh.idle", fallback: "刷新账号配额")))
         needsDisplay = true
     }
 }
@@ -1099,15 +1127,16 @@ final class InlineRefreshButton: DesignButton {
 
     func setBusy(_ busy: Bool, available: Bool = true, error: String? = nil) {
         let normalizedError = error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let safeError = AccountIdentity.maskEmailsInText(normalizedError, masked: AccountIdentity.isPrivacyMaskEnabled)
         let targetEnabled = available && !busy
-        if let prev = appliedBusyState, prev.busy == busy && prev.available == available && prev.error == normalizedError {
+        if let prev = appliedBusyState, prev.busy == busy && prev.available == available && prev.error == safeError {
             if isEnabled != targetEnabled {
                 isEnabled = targetEnabled
                 needsDisplay = true
             }
             return
         }
-        appliedBusyState = (busy: busy, available: available, error: normalizedError)
+        appliedBusyState = (busy: busy, available: available, error: safeError)
         isBusy = busy
         isEnabled = targetEnabled
         if iconOnly {
@@ -1127,8 +1156,8 @@ final class InlineRefreshButton: DesignButton {
         isUpdatingA11yLabel = true
         super.setAccessibilityLabel(busy ? L10n.t("design.inline_refresh.busy", ["title": labelSource], fallback: "\(labelSource)，刷新中") : labelSource)
         isUpdatingA11yLabel = false
-        if !normalizedError.isEmpty {
-            setAccessibilityHelp(L10n.t("design.quota_refresh.incomplete", ["error": normalizedError], fallback: "刷新未完成：\(normalizedError)"))
+        if !safeError.isEmpty {
+            setAccessibilityHelp(L10n.t("design.quota_refresh.incomplete", ["error": safeError], fallback: "刷新未完成：\(safeError)"))
         } else if iconOnly {
             setAccessibilityHelp(busy ? L10n.t("design.inline_refresh.busy", ["title": labelSource], fallback: "\(labelSource)，刷新中") : labelSource)
         } else {
@@ -1216,11 +1245,14 @@ final class DesignSegmentedControl: NSControl {
     private var segmentButtons: [SegmentButton] = []
     private let segmentStack = NSStackView()
     private var _selectedSegment: Int = 0
+    var allowsNoSelection: Bool = false
     private var slidePosition: CGFloat = 0
     private let slideMotion = DesignMotion()
     private let compact: Bool
     private let equalWidthSegments: Bool
     private let maxSegmentWidth: CGFloat?
+    private let segmentHorizontalPadding: CGFloat?
+    private let minSegmentWidth: CGFloat?
 
     var segmentCount: Int { segmentButtons.count }
 
@@ -1230,7 +1262,7 @@ final class DesignSegmentedControl: NSControl {
         let btn = segmentButtons[segment]
         btn.title = label
         btn.setAccessibilityLabel(label)
-        btn.updateWidthConstraints(maxWidth: maxSegmentWidth)
+        btn.updateWidthConstraints(maxWidth: maxSegmentWidth, horizontalPadding: segmentHorizontalPadding, minWidth: minSegmentWidth)
         btn.needsDisplay = true
         invalidateIntrinsicContentSize()
         needsLayout = true
@@ -1270,11 +1302,13 @@ final class DesignSegmentedControl: NSControl {
         var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
         private var minWidthConstraint: NSLayoutConstraint?
         private var maxWidthConstraint: NSLayoutConstraint?
+        private var customHorizontalPadding: CGFloat?
+        private var customMinWidth: CGFloat?
 
         var preferredSegmentWidth: CGFloat {
             let fontSize: CGFloat = compact ? 11.5 : 12
-            let hPad: CGFloat = compact ? 18 : 22
-            let minW: CGFloat = compact ? 44 : 54
+            let hPad: CGFloat = customHorizontalPadding ?? (compact ? 18 : 22)
+            let minW: CGFloat = customMinWidth ?? (compact ? 44 : 54)
             let textW = ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]).width) + hPad
             let bounded = max(minW, textW)
             if let maxW = maxWidthConstraint?.constant {
@@ -1283,9 +1317,11 @@ final class DesignSegmentedControl: NSControl {
             return bounded
         }
 
-        init(title: String, index: Int, compact: Bool, maxWidth: CGFloat?, owner: DesignSegmentedControl, action: Selector) {
+        init(title: String, index: Int, compact: Bool, maxWidth: CGFloat?, horizontalPadding: CGFloat? = nil, minWidth: CGFloat? = nil, owner: DesignSegmentedControl, action: Selector) {
             self.index = index
             self.compact = compact
+            self.customHorizontalPadding = horizontalPadding
+            self.customMinWidth = minWidth
             self.owner = owner
             super.init(frame: .zero)
             self.title = title
@@ -1299,7 +1335,7 @@ final class DesignSegmentedControl: NSControl {
             setAccessibilityRole(.radioButton)
             setAccessibilityLabel(title)
             translatesAutoresizingMaskIntoConstraints = false
-            let widthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: 44)
+            let widthConstraint = widthAnchor.constraint(greaterThanOrEqualToConstant: minWidth ?? 44)
             widthConstraint.isActive = true
             self.minWidthConstraint = widthConstraint
             if let maxWidth {
@@ -1307,14 +1343,16 @@ final class DesignSegmentedControl: NSControl {
                 maxC.isActive = true
                 self.maxWidthConstraint = maxC
             }
-            updateWidthConstraints(maxWidth: maxWidth)
+            updateWidthConstraints(maxWidth: maxWidth, horizontalPadding: horizontalPadding, minWidth: minWidth)
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        func updateWidthConstraints(maxWidth: CGFloat?) {
+        func updateWidthConstraints(maxWidth: CGFloat?, horizontalPadding: CGFloat? = nil, minWidth: CGFloat? = nil) {
+            if let horizontalPadding { self.customHorizontalPadding = horizontalPadding }
+            if let minWidth { self.customMinWidth = minWidth }
             let fontSize: CGFloat = compact ? 11.5 : 12
-            let hPad: CGFloat = compact ? 18 : 22
-            let minW: CGFloat = compact ? 44 : 54
+            let hPad: CGFloat = self.customHorizontalPadding ?? (compact ? 18 : 22)
+            let minW: CGFloat = self.customMinWidth ?? (compact ? 44 : 54)
             let w = ceil((title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: fontSize, weight: .semibold)]).width) + hPad
             let resolvedMin = max(minW, w)
             minWidthConstraint?.constant = maxWidth.map { min($0, resolvedMin) } ?? resolvedMin
@@ -1378,13 +1416,17 @@ final class DesignSegmentedControl: NSControl {
         action: Selector? = nil,
         compact: Bool = false,
         equalWidthSegments: Bool = true,
-        maxSegmentWidth: CGFloat? = nil
+        maxSegmentWidth: CGFloat? = nil,
+        segmentHorizontalPadding: CGFloat? = nil,
+        minSegmentWidth: CGFloat? = nil
     ) {
         _ = trackingMode // Retained for NSSegmentedControl drop-in compatibility; single-selection is fixed.
         self.labels = labels
         self.compact = compact
         self.equalWidthSegments = equalWidthSegments
         self.maxSegmentWidth = maxSegmentWidth
+        self.segmentHorizontalPadding = segmentHorizontalPadding
+        self.minSegmentWidth = minSegmentWidth
         super.init(frame: .zero)
         self.target = target
         self.action = action
@@ -1402,10 +1444,14 @@ final class DesignSegmentedControl: NSControl {
             segmentStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3)
         ])
         rebuildSegments(tooltips: nil, selectedIndex: 0)
-        setAccessibilityElement(true)
+        setAccessibilityElement(false)
         setAccessibilityRole(.tabGroup)
     }
     required init?(coder: NSCoder) { fatalError() }
+
+    override func accessibilityChildren() -> [Any]? {
+        segmentButtons
+    }
 
     private func rebuildSegments(tooltips: [String?]?, selectedIndex: Int) {
         slideMotion.cancel()
@@ -1419,7 +1465,7 @@ final class DesignSegmentedControl: NSControl {
         slidePosition = CGFloat(clamped)
         let btnHeight: CGFloat = compact ? 18 : 22
         for (idx, item) in labels.enumerated() {
-            let btn = SegmentButton(title: item, index: idx, compact: compact, maxWidth: maxSegmentWidth, owner: self, action: #selector(segmentClicked(_:)))
+            let btn = SegmentButton(title: item, index: idx, compact: compact, maxWidth: maxSegmentWidth, horizontalPadding: segmentHorizontalPadding, minWidth: minSegmentWidth, owner: self, action: #selector(segmentClicked(_:)))
             btn.isSelectedSegment = (idx == clamped)
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
             if let tooltips, tooltips.indices.contains(idx) {
@@ -1453,6 +1499,17 @@ final class DesignSegmentedControl: NSControl {
 
     private func setSelected(_ index: Int, animated: Bool) {
         guard !labels.isEmpty else { return }
+        if allowsNoSelection && index < 0 {
+            _selectedSegment = -1
+            slideMotion.cancel()
+            for btn in segmentButtons {
+                btn.isSelectedSegment = false
+                btn.setAccessibilityValue(0)
+            }
+            needsDisplay = true
+            return
+        }
+        let wasDeselected = _selectedSegment < 0
         let clamped = max(0, min(labels.count - 1, index))
         _selectedSegment = clamped
         for (idx, btn) in segmentButtons.enumerated() {
@@ -1460,7 +1517,7 @@ final class DesignSegmentedControl: NSControl {
             btn.setAccessibilityValue(idx == clamped ? 1 : 0)
         }
         let targetPos = CGFloat(clamped)
-        if animated {
+        if animated && !wasDeselected {
             slideMotion.animate(in: self, from: slidePosition, to: targetPos, curve: .spring, threshold: 0.01) { [weak self] pos in
                 self?.slidePosition = pos
                 self?.needsDisplay = true
@@ -1527,12 +1584,13 @@ final class DesignSegmentedControl: NSControl {
         let thumbRadius: CGFloat = compact ? 5.5 : 6
         let outerRect = bounds.insetBy(dx: 0.5, dy: 0.5)
         let outerPath = NSBezierPath(roundedRect: outerRect, xRadius: outerRadius, yRadius: outerRadius)
-        (isDark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.045)).setFill()
+        (isDark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.058)).setFill()
         outerPath.fill()
-        (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.06)).setStroke()
+        (isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(0.075)).setStroke()
         outerPath.lineWidth = 0.5
         outerPath.stroke()
 
+        if _selectedSegment < 0 { return }
         let thumbRect = interpolatedThumbRect().insetBy(dx: 0.5, dy: 0.5)
         guard thumbRect.width > 1 && thumbRect.height > 1 else { return }
         let thumbPath = NSBezierPath(roundedRect: thumbRect, xRadius: thumbRadius, yRadius: thumbRadius)
@@ -1541,17 +1599,17 @@ final class DesignSegmentedControl: NSControl {
         let thumbShadow = NSShadow()
         thumbShadow.shadowColor = isDark
             ? NSColor.black.withAlphaComponent(0.38)
-            : NSColor.black.withAlphaComponent(0.10)
+            : NSColor.black.withAlphaComponent(0.14)
         thumbShadow.shadowOffset = NSSize(width: 0, height: -1.0)
         thumbShadow.shadowBlurRadius = 2.5
         thumbShadow.set()
 
-        let fill = isDark ? NSColor.white.withAlphaComponent(0.13) : NSColor.white.withAlphaComponent(0.95)
+        let fill = isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.99)
         fill.setFill()
         thumbPath.fill()
         NSGraphicsContext.restoreGraphicsState()
 
-        (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.07)).setStroke()
+        (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12)).setStroke()
         thumbPath.lineWidth = 0.6
         thumbPath.stroke()
         Design.drawSpecularBevel(in: thumbRect, cornerRadius: thumbRadius, isDark: isDark)

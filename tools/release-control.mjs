@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { fileSha256, parseSha256Sidecar, sourceDigest, verifySha256Sidecar } from './release-integrity.mjs';
+import { fileSha256, parseSha256Sidecar, sourceDigest, verifySha256Sidecar, windowsSourceDigest } from './release-integrity.mjs';
 
 const run = promisify(execFile);
 
@@ -24,10 +25,12 @@ export function releaseAssetNames(version) {
   return [dmg, `${dmg}.sha256`, 'release-manifest.json'];
 }
 
+const WINDOWS_RELEASE_MANIFEST = 'release-manifest-win.json';
+
 export function optionalReleaseAssetNames(version) {
   const zip = `GravityBox-${version}-win-x64.zip`;
   const installer = `GravityBox-${version}-win-x64-setup.exe`;
-  return [zip, `${zip}.sha256`, installer, `${installer}.sha256`];
+  return [zip, `${zip}.sha256`, installer, `${installer}.sha256`, WINDOWS_RELEASE_MANIFEST];
 }
 
 export function assertNewRelease(release) {
@@ -50,7 +53,7 @@ export async function findReleaseByTag(api, tag) {
   throw Error('Release 列表超出查询上限，已中止而非假定版本不存在');
 }
 
-export function validateDraft(release, tag) {
+export function validateDraft(release, tag, { requireAllPlatforms = false } = {}) {
   if (!release || release.draft !== true || release.prerelease || release.tag_name !== tag || !Number.isSafeInteger(release.id)) throw Error('只允许发布指定标签的正式版本草稿；已公开版本不可重发');
   const version = tag.slice(1);
   const required = releaseAssetNames(version);
@@ -59,17 +62,91 @@ export function validateDraft(release, tag) {
   const assets = release.assets ?? [];
   const names = assets.map(a => a.name);
   const nameSet = new Set(names);
-  const missingRequired = required.some(name => !nameSet.has(name));
+  const missingRequired = (requireAllPlatforms ? [...allowed] : required).some(name => !nameSet.has(name));
   const hasDuplicates = nameSet.size !== names.length;
   const hasUnexpected = names.some(name => !allowed.has(name));
   const hasOrphanSidecar = optional.some(name => name.endsWith('.sha256') && nameSet.has(name) && !nameSet.has(name.slice(0, -'.sha256'.length)));
-  if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复或包含非预期文件');
+  const winPackages = optional.filter(name => /\.(zip|exe)$/.test(name));
+  const hasMissingOptionalSidecar = winPackages.some(name => nameSet.has(name) && !nameSet.has(`${name}.sha256`));
+  if (missingRequired || hasDuplicates || hasUnexpected || hasOrphanSidecar || hasMissingOptionalSidecar || assets.some(a => a.state !== 'uploaded' || !(a.size > 0))) throw Error('草稿附件不完整、重复、缺少 sha256 校验文件或包含非预期文件');
+  if (requireAllPlatforms && assets.some(a => !/^sha256:[0-9a-f]{64}$/.test(a.digest ?? ''))) {
+    throw Error('草稿附件缺少有效的 SHA-256 摘要');
+  }
   return release;
 }
 
-export function requireAcceptance(confirmed, expectedHash) {
+export function requireAcceptance(confirmed, expectedHash, expectedWinInstallerHash = '') {
   if (confirmed !== 'true' || expectedHash?.length !== 64 || !/^[0-9a-f]{64}$/i.test(expectedHash)) throw Error('需要明确确认实际验收，并提供所验收 DMG 的完整 SHA-256');
+  const trimmedWin = String(expectedWinInstallerHash ?? '').trim();
+  if (trimmedWin && !/^[0-9a-f]{64}$/i.test(trimmedWin)) {
+    throw Error('所提供的 Windows 安装器验收 SHA-256 格式无效（需为 64 位十六进制）');
+  }
   return expectedHash.toLowerCase();
+}
+
+export const REQUIRED_RELEASE_CI_WORKFLOWS = [
+  '.github/workflows/ci.yml',
+  '.github/workflows/ci-windows.yml',
+];
+
+/**
+ * 11-01: Verify that both macOS/core CI and Windows CI succeeded on the exact release tag commit.
+ */
+export async function verifyDualPlatformCiSuccess(api, commit) {
+  if (!/^[0-9a-f]{40}$/.test(commit ?? '')) {
+    throw Error('发布提交 SHA 无效，无法核验双端 CI 结论');
+  }
+  const payload = await api(`actions/runs?head_sha=${encodeURIComponent(commit)}&status=completed&per_page=100`);
+  const runs = Array.isArray(payload?.workflow_runs) ? payload.workflow_runs : [];
+  const missing = [];
+  for (const wfPath of REQUIRED_RELEASE_CI_WORKFLOWS) {
+    const matched = runs.some(
+      run => run?.head_sha === commit && run?.path === wfPath && run?.conclusion === 'success'
+    );
+    if (!matched) missing.push(wfPath);
+  }
+  if (missing.length > 0) {
+    throw Error(`标签提交 ${commit.slice(0, 12)} 缺少同提交双端 CI 成功结论：${missing.join(', ')}`);
+  }
+  return { commit, verifiedWorkflows: [...REQUIRED_RELEASE_CI_WORKFLOWS] };
+}
+
+/**
+ * 11-02: Materialize the exact clean git tree of `commit` into a temporary directory and recompute
+ * both macOS/core `sourceDigest` and Windows `windowsSourceDigest`.
+ */
+export async function computeTagSourceDigests(root, commit) {
+  const snapshotDir = await mkdtemp(join(tmpdir(), 'gravitybox-tag-tree-'));
+  try {
+    await new Promise((resolveDone, rejectDone) => {
+      const archive = spawn('git', ['archive', '--format=tar', commit], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] });
+      const extract = spawn('tar', ['-xf', '-', '-C', snapshotDir], { stdio: ['pipe', 'ignore', 'pipe'] });
+      let archiveErr = '';
+      let extractErr = '';
+      archive.stderr.on('data', chunk => { archiveErr += String(chunk); });
+      extract.stderr.on('data', chunk => { extractErr += String(chunk); });
+      archive.stdout.pipe(extract.stdin);
+      let archiveCode = null;
+      let extractCode = null;
+      const finish = () => {
+        if (archiveCode === null || extractCode === null) return;
+        if (archiveCode !== 0 || extractCode !== 0) {
+          rejectDone(Error(`无法导出标签提交 ${commit.slice(0, 12)} 的干净源码快照：${(archiveErr || extractErr).trim() || `git=${archiveCode}, tar=${extractCode}`}`));
+        } else {
+          resolveDone();
+        }
+      };
+      archive.on('error', rejectDone);
+      extract.on('error', rejectDone);
+      archive.on('close', code => { archiveCode = code ?? 1; finish(); });
+      extract.on('close', code => { extractCode = code ?? 1; finish(); });
+    });
+    const macSourceDigest = await sourceDigest(snapshotDir);
+    const winSourceDigest = await windowsSourceDigest(snapshotDir);
+    return { sourceDigest: macSourceDigest, windowsDigest: winSourceDigest };
+  } finally {
+    await rm(snapshotDir, { recursive: true, force: true });
+  }
 }
 
 // Only GitHub's API receives the token. HTTP/network/authentication failures never mean "no release".
@@ -119,20 +196,65 @@ export async function writeReleaseManifest(root, context) {
   return manifest;
 }
 
-export async function verifyAcceptedFiles(directory, context, expectedHash) {
+export async function verifyAcceptedFiles(
+  directory,
+  context,
+  expectedHash,
+  {
+    expectedSourceDigests = null,
+    requireWindowsSmoke = false,
+    expectedWinInstallerHash = '',
+  } = {}
+) {
   const [dmgName, sidecarName, manifestName] = releaseAssetNames(context.version);
   const manifest = JSON.parse(await readFile(join(directory, manifestName)));
   if (manifest.schema !== 1 || manifest.tag !== context.tag || manifest.version !== context.version || manifest.commit !== context.commit || !/^[0-9a-f]{64}$/.test(manifest.sourceDigest ?? '') || manifest.dmg?.name !== dmgName) throw Error('发布清单与版本标签或提交不一致');
+  if (expectedSourceDigests && manifest.sourceDigest !== expectedSourceDigests.sourceDigest) {
+    throw Error('发布清单 sourceDigest 与标签干净源码快照摘要不一致');
+  }
   const sidecar = parseSha256Sidecar(await readFile(join(directory, sidecarName), 'utf8'), dmgName);
   const actual = await fileSha256(join(directory, dmgName));
   if (actual !== expectedHash || actual !== manifest.dmg.sha256 || actual !== sidecar.hash) throw Error('实际 DMG、校验文件、发布清单或人工验收的 SHA-256 不一致');
-  for (const optionalPkg of optionalReleaseAssetNames(context.version).filter(name => !name.endsWith('.sha256'))) {
-    const pkgPath = join(directory, optionalPkg);
-    const sidecarPath = join(directory, `${optionalPkg}.sha256`);
+  const [zipName, , installerName] = optionalReleaseAssetNames(context.version);
+  const present = {};
+  for (const [role, name] of [['zip', zipName], ['installer', installerName]]) {
+    const pkgPath = join(directory, name);
+    const sidecarPath = `${pkgPath}.sha256`;
     const hasPkg = await fileExists(pkgPath);
     const hasSidecar = await fileExists(sidecarPath);
-    if (hasSidecar && !hasPkg) throw Error(`缺少 ${optionalPkg}，无法匹配其 sha256 校验文件`);
-    if (hasPkg && hasSidecar) await verifySha256Sidecar(pkgPath, { sidecarPath });
+    if (hasSidecar && !hasPkg) throw Error(`缺少 ${name}，无法匹配其 sha256 校验文件`);
+    if (hasPkg && !hasSidecar) throw Error(`缺少 ${name}.sha256 校验文件，禁止发布不可校验的 Windows 发行包`);
+    if (hasPkg) present[role] = { name, sha256: (await verifySha256Sidecar(pkgPath, { sidecarPath })).hash };
+  }
+  const winManifestPath = join(directory, WINDOWS_RELEASE_MANIFEST);
+  const hasWinManifest = await fileExists(winManifestPath);
+  if (present.zip || present.installer || hasWinManifest) {
+    if (!hasWinManifest) throw Error(`缺少 Windows 构建来源清单 ${WINDOWS_RELEASE_MANIFEST}`);
+    const winManifest = JSON.parse(await readFile(winManifestPath, 'utf8'));
+    if (winManifest?.schema !== 1 || winManifest.version !== context.version ||
+        !/^[0-9a-f]{64}$/.test(winManifest.windowsDigest ?? '') || !present.zip) {
+      throw Error('Windows 构建来源清单或附件格式无效');
+    }
+    if (winManifest.commit !== context.commit) throw Error('Windows 构建提交与标签提交不一致');
+    if (expectedSourceDigests && winManifest.windowsDigest !== expectedSourceDigests.windowsDigest) {
+      throw Error('Windows 构建来源清单 windowsDigest 与标签干净源码快照摘要不一致');
+    }
+    if (requireWindowsSmoke && winManifest.smokeTest?.installerSmokePassed !== true) {
+      throw Error('Windows 构建来源清单未记录安装器冒烟通过（installerSmokePassed !== true），禁止公开');
+    }
+    for (const role of ['zip', 'installer']) {
+      const expected = present[role];
+      const recorded = winManifest.assets?.[role];
+      if (expected ? recorded?.name !== expected.name || recorded.sha256 !== expected.sha256 : recorded !== undefined) {
+        throw Error(`Windows 构建来源清单的 ${role} 与实际附件 SHA-256 不一致`);
+      }
+    }
+    const normalizedWinHash = String(expectedWinInstallerHash ?? '').trim().toLowerCase();
+    if (normalizedWinHash) {
+      if (!present.installer || present.installer.sha256 !== normalizedWinHash) {
+        throw Error('人工录入的 Windows 安装器 SHA-256 与实际附件不一致');
+      }
+    }
   }
   return actual;
 }
@@ -141,14 +263,34 @@ function assetSnapshot(release) {
   return JSON.stringify({ id: release.id, tag: release.tag_name, assets: release.assets.map(a => ({ id: a.id, name: a.name, size: a.size, digest: a.digest, updated_at: a.updated_at })).sort((a, b) => a.name.localeCompare(b.name)) });
 }
 
-export async function publishAcceptedDraft({ api, directory, context, expectedHash }) {
-  const draft = validateDraft(await findReleaseByTag(api, context.tag), context.tag);
-  const hash = await verifyAcceptedFiles(directory, context, expectedHash);
+async function verifyDraftAssetDigests(draft, directory) {
   for (const asset of draft.assets) {
     if (asset.digest !== `sha256:${await fileSha256(join(directory, asset.name))}`) throw Error('GitHub 草稿附件与下载验收文件的摘要不一致或缺失');
   }
+}
+
+export async function publishAcceptedDraft({
+  api,
+  directory,
+  context,
+  expectedHash,
+  expectedSourceDigests = null,
+  requireCiChecks = false,
+  requireWindowsSmoke = false,
+  expectedWinInstallerHash = '',
+}) {
+  const draft = validateDraft(await findReleaseByTag(api, context.tag), context.tag, { requireAllPlatforms: true });
+  if (requireCiChecks) {
+    await verifyDualPlatformCiSuccess(api, context.commit);
+  }
+  const hash = await verifyAcceptedFiles(directory, context, expectedHash, {
+    expectedSourceDigests,
+    requireWindowsSmoke,
+    expectedWinInstallerHash,
+  });
+  await verifyDraftAssetDigests(draft, directory);
   // Detect replacement/removal while the downloaded files were being verified.
-  const current = validateDraft(await api(`releases/${draft.id}`), context.tag);
+  const current = validateDraft(await api(`releases/${draft.id}`), context.tag, { requireAllPlatforms: true });
   if (assetSnapshot(current) !== assetSnapshot(draft)) throw Error('草稿附件在验收校验期间发生变化，已中止发布');
   const remote = await api(`commits/${encodeURIComponent(context.tag)}`);
   if (remote.sha !== context.commit) throw Error('远端标签提交发生变化，已中止');
@@ -160,9 +302,13 @@ export async function publishAcceptedDraft({ api, directory, context, expectedHa
 async function main() {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const mode = process.argv[2], tag = process.env.RELEASE_TAG ?? '';
+  const requireAllPlatforms = process.argv.slice(3).includes('--require-all-platforms');
   const api = githubClient(process.env.GITHUB_REPOSITORY ?? '', process.env.GH_TOKEN);
   if (!['preflight', 'manifest', 'inspect', 'prepublish', 'publish'].includes(mode)) throw Error('使用 preflight / manifest / inspect / prepublish / publish');
-  const expectedHash = ['prepublish', 'publish'].includes(mode) ? requireAcceptance(process.env.ACCEPTANCE_CONFIRMED, process.env.EXPECTED_DMG_SHA256) : undefined;
+  const expectedWinInstallerHash = (process.env.EXPECTED_WIN_INSTALLER_SHA256 ?? '').trim().toLowerCase();
+  const expectedHash = ['prepublish', 'publish'].includes(mode)
+    ? requireAcceptance(process.env.ACCEPTANCE_CONFIRMED, process.env.EXPECTED_DMG_SHA256, expectedWinInstallerHash)
+    : undefined;
   const context = await releaseContext(root, tag, api, { requireHead: ['preflight', 'manifest'].includes(mode) });
   if (mode === 'preflight') {
     assertNewRelease(await findReleaseByTag(api, tag));
@@ -170,14 +316,41 @@ async function main() {
   } else if (mode === 'manifest') {
     console.log(JSON.stringify(await writeReleaseManifest(root, context)));
   } else if (mode === 'inspect') {
-    const draft = validateDraft(await findReleaseByTag(api, tag), tag);
+    const draft = validateDraft(await findReleaseByTag(api, tag), tag, { requireAllPlatforms });
+    if (requireAllPlatforms) {
+      const expectedSourceDigests = await computeTagSourceDigests(root, context.commit);
+      const directory = await mkdtemp(join(tmpdir(), 'gravitybox-inspect-'));
+      try {
+        await run('gh', ['release', 'download', tag, '--repo', process.env.GITHUB_REPOSITORY, '--dir', directory]);
+        const [dmgName, sidecarName] = releaseAssetNames(context.version);
+        const sidecar = parseSha256Sidecar(await readFile(join(directory, sidecarName), 'utf8'), dmgName);
+        await verifyAcceptedFiles(directory, context, sidecar.hash, {
+          expectedSourceDigests,
+          requireWindowsSmoke: true,
+        });
+        await verifyDraftAssetDigests(draft, directory);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
     console.log(JSON.stringify({ releaseId: draft.id, tag, commit: context.commit, draft: true, assets: draft.assets.map(a => ({ name: a.name, digest: a.digest })) }));
   } else if (mode === 'prepublish') {
-    validateDraft(await findReleaseByTag(api, tag), tag);
-    console.log(`草稿检查通过：${tag}；仍需校验实际下载的附件`);
+    validateDraft(await findReleaseByTag(api, tag), tag, { requireAllPlatforms: true });
+    await verifyDualPlatformCiSuccess(api, context.commit);
+    console.log(`草稿与双端 CI 检查通过：${tag}；仍需校验实际下载的附件`);
   } else {
     if (!process.env.RELEASE_DOWNLOAD_DIR) throw Error('缺少草稿附件下载目录');
-    console.log(JSON.stringify(await publishAcceptedDraft({ api, directory: resolve(process.env.RELEASE_DOWNLOAD_DIR), context, expectedHash })));
+    const expectedSourceDigests = await computeTagSourceDigests(root, context.commit);
+    console.log(JSON.stringify(await publishAcceptedDraft({
+      api,
+      directory: resolve(process.env.RELEASE_DOWNLOAD_DIR),
+      context,
+      expectedHash,
+      expectedSourceDigests,
+      requireCiChecks: true,
+      requireWindowsSmoke: true,
+      expectedWinInstallerHash,
+    })));
   }
 }
 

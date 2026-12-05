@@ -24,7 +24,7 @@ export async function restartBackend(): Promise<void> {
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
-      version: '1.2.1',
+      version: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.0',
       stateDir: 'C:\\Users\\demo\\AppData\\Roaming\\GravityBox',
       pipeName: '\\\\.\\pipe\\gravitybox-dev',
       osLabel: 'Windows x86_64',
@@ -62,11 +62,13 @@ export async function safeRelaunchAntigravity(confirmBackgroundExit = false): Pr
 export async function quitAntigravityAndWait(
   timeoutMs = 18_000,
   confirmBackgroundExit = false,
+  includeDetachedDaemons = false,
 ): Promise<GracefulCloseOutcome> {
   if (!isTauriRuntime()) return { closed: true, reason: 'clean_exit' };
   return invoke<GracefulCloseOutcome>('quit_antigravity_and_wait_cmd', {
     timeoutMs,
     confirmBackgroundExit,
+    includeDetachedDaemons,
   });
 }
 
@@ -80,6 +82,7 @@ const ALLOWED_EXTERNAL_HOSTS = new Set([
   'raw.githubusercontent.com',
   'cdn.jsdelivr.net',
   'accounts.google.com',
+  'aistudio.google.com',
   'cloud.google.com',
   'platform.claude.com',
   'developers.openai.com',
@@ -124,9 +127,12 @@ export async function openRecycleBin(): Promise<void> {
   await invoke('open_recycle_bin');
 }
 
-export async function setTrayAutohideSuppressed(suppressed: boolean): Promise<void> {
+export async function setTrayAutohideSuppressed(
+  suppressed: boolean,
+  ensureVisible = false,
+): Promise<void> {
   if (!isTauriRuntime()) return;
-  await invoke('set_tray_autohide_suppressed', { suppressed });
+  await invoke('set_tray_autohide_suppressed', { suppressed, ensureVisible });
 }
 
 export async function getAutostart(): Promise<boolean> {
@@ -147,6 +153,7 @@ export async function loadUiConfig(): Promise<UiConfig> {
       quotaRefreshMinutes: 0,
       hudEnabled: true,
       autoPricingSyncEnabled: false,
+      autoDictionarySyncEnabled: false,
       launchAntigravityOnStart: false,
       syncAntigravityLifecycle: false,
       autoUpdateEnabled: false,
@@ -166,9 +173,10 @@ export async function loadUiConfig(): Promise<UiConfig> {
   return invoke<UiConfig>('load_ui_config');
 }
 
-export async function saveUiConfig(config: UiConfig): Promise<void> {
-  if (!isTauriRuntime()) return;
-  await invoke('save_ui_config', { config });
+export async function saveUiConfig(config: Partial<UiConfig>): Promise<UiConfig | null> {
+  if (!isTauriRuntime()) return null;
+  const res = await invoke<UiConfig | null | undefined>('save_ui_config', { config });
+  return res && typeof res === 'object' ? res : null;
 }
 
 export async function showMainWindow(page?: string): Promise<void> {
@@ -196,6 +204,33 @@ export async function saveJsonFile(path: string, content: unknown): Promise<void
   await invoke('save_json_file', { path, content });
 }
 
+export async function saveCsvFile(path: string, content: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('save_csv_file', { path, content });
+}
+
+export async function openExportStream(path: string, format: 'json' | 'csv'): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error('Not running inside GravityBox desktop runtime');
+  }
+  return invoke<string>('export_stream_open', { path, format });
+}
+
+export async function writeExportStream(sessionId: string, chunk: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_write', { sessionId, chunk });
+}
+
+export async function commitExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_commit', { sessionId });
+}
+
+export async function abortExportStream(sessionId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('export_stream_abort', { sessionId });
+}
+
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('quit_app');
@@ -219,6 +254,16 @@ export async function pickSaveJsonPath(title: string, defaultPath: string): Prom
     title,
     defaultPath,
     filters: [{ name: 'JSON', extensions: ['json'] }],
+  });
+  return result ?? null;
+}
+
+export async function pickSaveCsvPath(title: string, defaultPath: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const result = await dialogSave({
+    title,
+    defaultPath,
+    filters: [{ name: 'CSV', extensions: ['csv'] }],
   });
   return result ?? null;
 }

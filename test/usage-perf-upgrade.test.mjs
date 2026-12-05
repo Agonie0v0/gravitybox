@@ -1,0 +1,537 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { UsageLedger } from '../dist/usage-ledger.js';
+import { UsageStatsManager } from '../dist/usage.js';
+import {
+  aggregateLedger,
+  ensureEventIndexSynced,
+  invalidateAggregateIndexCache,
+  ledgerEventPage,
+} from '../dist/usage-aggregate.js';
+import { parseLocalDateRange } from '../dist/usage-speed.js';
+
+function shaKey(seed) {
+  return createHash('sha256').update(String(seed)).digest('hex');
+}
+
+function fmtLocalDay(sec) {
+  const d = new Date(sec * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+async function createSandbox(t, prefix = 'gb-usage-perf-') {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+  return dir;
+}
+
+test('Stage1B+2A: customRange 二分切片快路径与全量聚合 100% 数值对账，且 event_index 原生列化与明细分页精确一致', async t => {
+  const dir = await createSandbox(t, 'gb-perf-bsearch-');
+  const ledger = new UsageLedger(dir);
+  t.after(() => ledger.close());
+
+  const now = Math.floor(Date.now() / 1000);
+  const todayMidnight = (() => {
+    const d = new Date(now * 1000);
+    d.setHours(0, 0, 0, 0);
+    return Math.floor(d.getTime() / 1000);
+  })();
+
+  const events = [];
+  for (let dayOffset = 0; dayOffset < 45; dayOffset++) {
+    const dayStart = todayMidnight - dayOffset * 86400;
+    for (let i = 0; i < 4; i++) {
+      const isSsh = i % 2 === 1;
+      const isAccB = (dayOffset + i) % 3 === 0;
+      const model = i % 2 === 0 ? 'gemini-4-neon' : 'claude-sonnet-4-6';
+      const effort = i === 0 ? 'high' : (i === 1 ? 'low' : undefined);
+      const input = 1000 * (i + 1);
+      const output = 400 * (i + 1);
+      const cached = 500 * (i + 1);
+      events.push({
+        event_key: shaKey(`ev-${dayOffset}-${i}`),
+        source_id: `src-${dayOffset}`,
+        generation_index: i,
+        model,
+        ...(effort ? { thinking_effort: effort } : {}),
+        input_tokens: input,
+        output_tokens: output,
+        cached_tokens: cached,
+        total_tokens: input + output + cached,
+        timestamp_seconds: dayStart + 3600 * (i + 2) + 123,
+        streaming_duration_seconds: 2.0 + i * 0.5,
+        ttft_seconds: 0.4,
+        account_id: isAccB ? 'acc-b' : 'acc-a',
+        account_email: isAccB ? 'b@example.invalid' : 'a@example.invalid',
+        account_confidence: 'observed',
+        environment_kind: isSsh ? 'ssh' : 'local',
+        environment_id: isSsh ? 'ssh:gpu-01' : 'local',
+        environment_label: isSsh ? 'gpu-01' : '',
+      });
+    }
+  }
+
+  const prices = {
+    'gemini-4-neon': { model: 'gemini-4-neon', input: 2, output: 12, cached: 0.2 },
+    'claude-sonnet-4-6': { model: 'claude-sonnet-4-6', input: 3, output: 15, cached: 0.3 },
+  };
+  await ledger.save(events, { billingPrices: prices });
+
+  const db = new DatabaseSync(ledger.path);
+  t.after(() => db.close());
+
+  const rev = Number(db.prepare('SELECT MAX(seq) AS n FROM event_revisions').get().n);
+  assert.equal(ensureEventIndexSynced(db, rev), true, 'event_index 应成功构建并同步');
+  const idxCount = Number(db.prepare('SELECT COUNT(*) AS n FROM event_index').get().n);
+  assert.equal(idxCount, events.length, 'event_index 行数必须与活跃事件完全一致');
+
+  const accounts = [
+    { id: 'acc-a', email: 'a@example.invalid', name: 'A' },
+    { id: 'acc-b', email: 'b@example.invalid', name: 'B' },
+  ];
+  const ranges = [
+    parseLocalDateRange(fmtLocalDay(todayMidnight - 10 * 86400), fmtLocalDay(todayMidnight - 5 * 86400)),
+    parseLocalDateRange(fmtLocalDay(todayMidnight - 2 * 86400), fmtLocalDay(todayMidnight - 2 * 86400)), // 单日
+    parseLocalDateRange(fmtLocalDay(todayMidnight - 40 * 86400), fmtLocalDay(todayMidnight - 20 * 86400)),
+  ];
+
+  // 先预热 baseSummaryCache（不传 customRange）
+  invalidateAggregateIndexCache();
+  const baseAll = aggregateLedger(db, { prices, accountId: 'all', environmentId: 'all', accounts, now, cacheKey: 'reconcile-db' });
+  assert.equal(baseAll.all_time.totals.request_count, events.length);
+
+  for (const customRange of ranges) {
+    // 命中 baseSummaryCache -> 走二分快路径
+    const fast = aggregateLedger(db, { prices, accountId: 'all', environmentId: 'all', accounts, now, customRange, cacheKey: 'reconcile-db' });
+    // 清缓存 -> 走完整单遍路径作为黄金基准
+    invalidateAggregateIndexCache();
+    const baseline = aggregateLedger(db, { prices, accountId: 'all', environmentId: 'all', accounts, now, customRange, cacheKey: 'reconcile-db' });
+    // 再次调用重新预热 baseSummaryCache 给下一轮
+    assert.deepEqual(fast.custom, baseline.custom, `customRange ${customRange.startDate}..${customRange.endDate} 二分结果必须与全量基准逐字段一致`);
+    assert.deepEqual(fast.custom_daily_trends, baseline.custom_daily_trends);
+    assert.deepEqual(fast.custom_hourly ?? [], baseline.custom_hourly ?? []);
+    assert.equal(fast.snapshot_id, baseline.snapshot_id);
+    assert.deepEqual(fast.historical_amount_receipts, baseline.historical_amount_receipts);
+
+    // 验证 ledgerEventPage (event_index 快路径) 对齐自定义日期 + 思考档搜索 + 账号/环境筛选
+    const pageAll = ledgerEventPage(db, {
+      snapshot: fast.ledger_snapshot,
+      period: 'custom',
+      query: '',
+      offset: 0,
+      limit: 500,
+      customRange,
+    });
+    assert.equal(pageAll.total, fast.custom.totals.request_count, '明细总数必须与聚合 custom 请求数一致');
+
+    const pageHigh = ledgerEventPage(db, {
+      snapshot: fast.ledger_snapshot,
+      period: 'custom',
+      query: 'high',
+      offset: 0,
+      limit: 500,
+      customRange,
+    });
+    assert.ok(pageHigh.rows.every(r => r.thinking_effort === 'high'));
+  }
+
+  // 验证指定账号 + 指定环境下的二分快路径同样 100% 一致
+  invalidateAggregateIndexCache();
+  aggregateLedger(db, { prices, accountId: 'acc-b', environmentId: 'ssh:gpu-01', accounts, now, cacheKey: 'reconcile-scoped' });
+  const scopedRange = ranges[0];
+  const fastScoped = aggregateLedger(db, { prices, accountId: 'acc-b', environmentId: 'ssh:gpu-01', accounts, now, customRange: scopedRange, cacheKey: 'reconcile-scoped' });
+  invalidateAggregateIndexCache();
+  const baseScoped = aggregateLedger(db, { prices, accountId: 'acc-b', environmentId: 'ssh:gpu-01', accounts, now, customRange: scopedRange, cacheKey: 'reconcile-scoped' });
+  assert.deepEqual(fastScoped.custom, baseScoped.custom);
+  assert.deepEqual(fastScoped.custom_daily_trends, baseScoped.custom_daily_trends);
+});
+
+test('Stage2C: prune 安全清理已被 alias 取代的冗余死行后，费率锁、别名映射与全周期聚合 100% 无损一致', async t => {
+  const dir = await createSandbox(t, 'gb-perf-prune-');
+  const ledger = new UsageLedger(dir);
+  t.after(() => ledger.close());
+
+  const now = Math.floor(Date.now() / 1000) - 60;
+  const legacyKey = shaKey('legacy-dead-row');
+  const canonKey = shaKey('canonical-live-row');
+  const sharedLegacySig = shaKey('shared-legacy-sig');
+  const prices = {
+    'gemini-4-carbon': { model: 'gemini-4-carbon', input: 2, output: 10, cached: 0.2 },
+  };
+
+  // 先写入旧键（带初始费率锁）
+  await ledger.save(
+    [
+      {
+        event_key: legacyKey,
+        legacy_event_key: sharedLegacySig,
+        db_file: 'conv-1.db',
+        model: 'gemini-4-carbon',
+        input_tokens: 1_000_000,
+        output_tokens: 500_000,
+        cached_tokens: 0,
+        total_tokens: 1_500_000,
+        timestamp_seconds: now - 300,
+        source_observed_at: 1000,
+      },
+    ],
+    { billingPrices: prices }
+  );
+
+  // 再以新 source_id/event_key 写入同一事件，产生 event_aliases(legacyKey -> canonKey)
+  await ledger.save(
+    [
+      {
+        event_key: canonKey,
+        source_id: 'new-src-1',
+        legacy_event_key: sharedLegacySig,
+        db_file: 'conv-1.db',
+        model: 'gemini-4-carbon',
+        input_tokens: 1_000_000,
+        output_tokens: 500_000,
+        cached_tokens: 0,
+        total_tokens: 1_500_000,
+        timestamp_seconds: now - 300,
+        source_observed_at: 2000,
+      },
+    ],
+    { billingPrices: prices }
+  );
+
+  const beforeAgg = await ledger.aggregate({ prices, accountId: 'all', accounts: [], now });
+  assert.equal(beforeAgg.all_time.totals.request_count, 1);
+  assert.equal(beforeAgg.all_time.totals.total_tokens, 1_500_000);
+  assert.equal(beforeAgg.all_time.estimated_usd, 7);
+
+  // 清空 snapshot_pins 模拟无活跃历史快照，执行 prune
+  const dbCheck = new DatabaseSync(ledger.path);
+  dbCheck.exec('DELETE FROM snapshot_pins');
+  const rawEventsBefore = Number(dbCheck.prepare('SELECT COUNT(*) AS n FROM events').get().n);
+  assert.equal(rawEventsBefore, 2, 'prune 前 events 表包含 1 条活跃行 + 1 条已被 alias 淘汰的死行');
+  dbCheck.close();
+
+  await ledger.prune();
+
+  const dbAfter = new DatabaseSync(ledger.path, { readOnly: true });
+  const rawEventsAfter = Number(dbAfter.prepare('SELECT COUNT(*) AS n FROM events').get().n);
+  const aliasStillExists = Boolean(dbAfter.prepare('SELECT 1 AS ok FROM event_aliases WHERE legacy_key=? AND event_key=?').get(legacyKey, canonKey)?.ok);
+  const canonLockStillExists = Boolean(dbAfter.prepare('SELECT 1 AS ok FROM rate_locks WHERE event_key=?').get(canonKey)?.ok);
+  dbAfter.close();
+
+  assert.equal(rawEventsAfter, 1, 'prune 必须安全清理已被 alias 淘汰的旧 events 死行');
+  assert.equal(aliasStillExists, true, 'prune 绝不可删除 event_aliases 映射');
+  assert.equal(canonLockStillExists, true, '规范键上的历史 rate_locks 必须完好保留');
+
+  const afterAgg = await ledger.aggregate({ prices: {}, accountId: 'all', accounts: [], now });
+  assert.equal(afterAgg.all_time.totals.request_count, beforeAgg.all_time.totals.request_count);
+  assert.equal(afterAgg.all_time.totals.total_tokens, beforeAgg.all_time.totals.total_tokens);
+  assert.equal(afterAgg.all_time.estimated_usd, beforeAgg.all_time.estimated_usd);
+});
+
+test('Stage1A+1B+2B: largeLedger 归档不重复写库、Worker 重启免重导 rate-locks、fileCache 瘦身为轻量指纹且多区间并发零串行阻塞', async t => {
+  const dir = await createSandbox(t, 'gb-perf-mgr-');
+  const stateDir = join(dir, 'state');
+  const geminiDir = join(dir, 'gemini');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(join(geminiDir, 'antigravity', 'conversations'), { recursive: true });
+
+  const now = Math.floor(Date.now() / 1000) - 120;
+  const archivedEvent = {
+    event_key: shaKey('arch-ev-1'),
+    source_id: 'arch-src-1',
+    model: 'gemini-4-neon',
+    input_tokens: 500_000,
+    output_tokens: 100_000,
+    cached_tokens: 0,
+    total_tokens: 600_000,
+    timestamp_seconds: now - 86400 * 3,
+  };
+  await writeFile(
+    join(stateDir, 'usage-archived-events.json'),
+    JSON.stringify({
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      databases: {
+        'antigravity/old-archived.db': {
+          archivedAt: '2026-10-01T00:00:00.000Z',
+          generationsScanned: 1,
+          skippedLargeRecords: 0,
+          events: [archivedEvent],
+        },
+      },
+    })
+  );
+
+  // 预写一份合法的 usage-rate-locks.json，验证 Worker 重启后通过 ledger_meta 跳过重复导入
+  const preLockKey = shaKey('pre-lock-1');
+  await writeFile(
+    join(stateDir, 'usage-rate-locks.json'),
+    JSON.stringify({
+      version: 1,
+      profiles: [{ model: 'gemini-4-neon', input: 2, output: 12, cached: 0.2 }],
+      entries: { [preLockKey]: { usd: 1.5, p: 0 } },
+    })
+  );
+
+  const mgr = new UsageStatsManager({ stateDir, geminiDir });
+  const persistCachePath = join(dir, 'persist-file-cache.json');
+  mgr.persistCachePath = persistCachePath;
+  t.after(() => mgr.shutdown());
+
+  // 切入 largeLedger 模式并记录 ledger.save 调用次数
+  mgr.largeLedger = true;
+  mgr.largeLedgerBaselinePresent = true;
+  let saveCalls = 0;
+  const origSave = mgr.ledger.save.bind(mgr.ledger);
+  mgr.ledger.save = async (...args) => {
+    saveCalls++;
+    return origSave(...args);
+  };
+
+  // 第一次扫描：归档事件安全入库一次
+  const s1 = await mgr.getUsageSummary(false);
+  assert.equal(s1.all_time.totals.total_tokens, 600_000);
+  const savesAfterFirst = saveCalls;
+  assert.equal(savesAfterFirst, 1, '首次扫描应将归档事件写入一次总账');
+
+  // 模拟超过 30s 扫描复用窗口：强制过期 lastLargeLedgerScanAtMs，但归档文件未变
+  mgr.lastLargeLedgerScanAtMs = 0;
+  mgr.cachedSummariesByAccount.clear();
+
+  const d1 = fmtLocalDay(now - 86400 * 4);
+  const d2 = fmtLocalDay(now - 86400 * 2);
+  const d3 = fmtLocalDay(now - 86400 * 1);
+
+  // 并发查询 3 个不同的自定义日期范围
+  const [rA, rB, rC] = await Promise.all([
+    mgr.getUsageSummary(false, 'all', 'all', parseLocalDateRange(d1, d2)),
+    mgr.getUsageSummary(false, 'all', 'all', parseLocalDateRange(d2, d3)),
+    mgr.getUsageSummary(false, 'all', 'all', parseLocalDateRange(d1, d3)),
+  ]);
+
+  assert.equal(saveCalls, savesAfterFirst, '再次扫描切换自定义日期时绝不可重复把归档事件写入 SQLite');
+  assert.equal(rA.custom.totals.total_tokens, 600_000);
+  assert.equal(rB.custom.totals.total_tokens, 0);
+  assert.equal(rC.custom.totals.total_tokens, 600_000);
+
+  // 验证 Worker 重启后 imported_rates_stamp 已落盘至 ledger_meta
+  await mgr.ledger.recycleWorker();
+  const dbMeta = new DatabaseSync(mgr.ledger.path, { readOnly: true });
+  const stampRow = dbMeta.prepare("SELECT value FROM ledger_meta WHERE key='imported_rates_stamp'").get();
+  dbMeta.close();
+  assert.ok(stampRow && typeof stampRow.value === 'string' && stampRow.value.length > 0, 'imported_rates_stamp 应持久化到 ledger_meta');
+
+  // 验证关闭并重启 Worker 后仍能正常聚合且不报错
+  const afterRestart = await mgr.getUsageSummary(false, 'all', 'all', parseLocalDateRange(d1, d2));
+  assert.equal(afterRestart.custom.totals.total_tokens, 600_000);
+});
+
+test('Stage2B: largeLedger 下 fileCache 瘦身为轻量指纹壳且重启后仍 100% 命中 cacheHit', async t => {
+  const dir = await createSandbox(t, 'gb-perf-fc-');
+  const stateDir = join(dir, 'state');
+  const geminiDir = join(dir, 'gemini');
+  const convDir = join(geminiDir, 'antigravity', 'conversations');
+  await mkdir(stateDir, { recursive: true });
+  await mkdir(convDir, { recursive: true });
+
+  // 构造一个最小合法会话 .db（含 1 条有效 gen_metadata）
+  const { ProtobufWriter: W } = await import('./helpers/protobuf-writer.mjs').catch(() => ({ ProtobufWriter: null }));
+  const dbPath = join(convDir, 'conv-compact-test.db');
+  const now = Math.floor(Date.now() / 1000) - 60;
+  const encodeVarint = (n) => {
+    const out = [];
+    let v = BigInt(n);
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
+    }
+    out.push(Number(v));
+    return Buffer.from(out);
+  };
+  const encodeLD = (fieldNum, buf) => Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(buf.length), buf]);
+  const encodeVF = (fieldNum, val) => Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(val)]);
+  const usageBuf = Buffer.concat([encodeVF(2, 1200), encodeVF(3, 300), encodeVF(5, 500)]);
+  const timingBuf = encodeLD(4, encodeVF(1, now));
+  const wrapped = Buffer.concat([
+    encodeLD(19, Buffer.from('gemini-4-neon')),
+    encodeLD(4, usageBuf),
+    encodeLD(9, timingBuf),
+  ]);
+  const genBlob = encodeLD(1, wrapped);
+  const sdb = new DatabaseSync(dbPath);
+  sdb.exec('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB);');
+  sdb.prepare('INSERT INTO gen_metadata VALUES(0, ?)').run(genBlob);
+  sdb.close();
+
+  const persistCachePath = join(dir, 'persist-cache.json');
+  const mgr1 = new UsageStatsManager({ stateDir, geminiDir });
+  mgr1.persistCachePath = persistCachePath;
+  mgr1.largeLedger = true;
+  t.after(() => mgr1.shutdown());
+
+  const s1 = await mgr1.getUsageSummary(true);
+  assert.equal(s1.all_time.totals.total_tokens, 2000);
+  await mgr1.shutdown();
+
+  const persisted = JSON.parse(await readFile(persistCachePath, 'utf8'));
+  const entry = persisted?.entries?.[dbPath];
+  assert.ok(entry, '持久化 fileCache 应保留该 DB 的指纹条目');
+  assert.equal(entry.ledgerFlushed, true, 'largeLedger 落盘后条目应标记为 ledgerFlushed');
+  assert.equal(entry.events.length, 0, '瘦身后不应在 fileCache 中重复保存冗长 events 数组');
+  assert.ok(typeof entry.sourceId === 'string' && entry.sourceId.length > 0, '瘦身指纹必须保留 sourceId');
+
+  // 重启新的 UsageStatsManager 实例加载瘦身后的 fileCache：验证命中 cacheHit 且零重新解析
+  const mgr2 = new UsageStatsManager({ stateDir, geminiDir });
+  mgr2.persistCachePath = persistCachePath;
+  mgr2.largeLedger = true;
+  mgr2.largeLedgerBaselinePresent = true;
+  t.after(() => mgr2.shutdown());
+
+  let hitCount = 0;
+  const origScan = mgr2.scanDatabaseEvents.bind(mgr2);
+  mgr2.scanDatabaseEvents = async (...args) => {
+    const res = await origScan(...args);
+    if (res.cacheHit) hitCount++;
+    return res;
+  };
+  const s2 = await mgr2.getUsageSummary(false);
+  assert.equal(hitCount, 1, '重启加载瘦身后的轻量指纹缓存必须 100% 命中 cacheHit');
+  assert.equal(s2.all_time.totals.total_tokens, 2000, '瘦身命中后 SQLite 总账统计结果必须完全一致');
+});
+
+test('1.3.1 效率优化: 裁剪 supported_mime_types、IPC 投影瘦身与 CdpHudBridge 按需调度', async () => {
+  const { normalizeCloudModels, normalizeLiveModels } = await import('../dist/quota.js');
+  const { normalizedModelFromStored, localizeStoredQuotaForIpc } = await import('../dist/account-quota.js');
+  const { projectDatabaseDiagnostics, projectUsagePeriodSummary } = await import('../dist/ipc-projections.js');
+  const { CdpHudBridge } = await import('../dist/hud/hud-bridge.js');
+
+  // 1) supported_mime_types 裁剪且保留 supports_images
+  const mimeMap = { 'image/png': true, 'image/jpeg': true, 'application/pdf': true };
+  const cloudModels = normalizeCloudModels({
+    models: {
+      'gemini-3-pro': {
+        displayName: 'Gemini 3 Pro',
+        supportsImages: true,
+        supportsThinking: true,
+        supportedMimeTypes: mimeMap,
+        quotaInfo: { remainingFraction: 0.8 },
+      },
+    },
+  }, 1700000000);
+  assert.equal(cloudModels.length, 1);
+  assert.equal(cloudModels[0].supports_images, true);
+  assert.equal('supported_mime_types' in cloudModels[0], false);
+
+  const liveModels = normalizeLiveModels([
+    {
+      modelId: 'gemini-3-pro',
+      label: 'Gemini 3 Pro',
+      supportsImages: true,
+      supportedMimeTypes: mimeMap,
+      quotaInfo: { remainingFraction: 0.75 },
+    },
+  ], 1700000000);
+  assert.equal(liveModels.length, 1);
+  assert.equal(liveModels[0].supports_images, true);
+  assert.equal('supported_mime_types' in liveModels[0], false);
+
+  const normalizedStored = normalizedModelFromStored({ ...liveModels[0], supported_mime_types: mimeMap }, 'live', []);
+  assert.equal(normalizedStored.supports_images, true);
+  assert.equal('supported_mime_types' in normalizedStored, false);
+
+  const ipcQuota = localizeStoredQuotaForIpc({
+    models: [{ ...liveModels[0], supported_mime_types: mimeMap }],
+    last_updated: 1700000000,
+    is_forbidden: false,
+  });
+  assert.equal(ipcQuota.models.length, 1);
+  assert.equal(ipcQuota.models[0].supports_images, true);
+  assert.equal('supported_mime_types' in ipcQuota.models[0], false, '历史 accounts.json 残留的 supported_mime_types 在 IPC 投影时也必须剥离');
+
+  // 2) projectDatabaseDiagnostics 与 projectUsagePeriodSummary 瘦身
+  const manyDiags = [
+    ...Array.from({ length: 120 }, (_, i) => ({ id: `ok-${i}`, state: 'read', category: 'ok', lastSuccessAt: 1700000000 })),
+    ...Array.from({ length: 60 }, (_, i) => ({ id: `err-${i}`, state: 'failed', category: 'corrupt' })),
+  ];
+  const projectedDiags = projectDatabaseDiagnostics(manyDiags);
+  assert.equal(projectedDiags.length, 50, '非健康诊断应保留且封顶 50 条');
+  assert.equal(projectedDiags.every(d => d.state === 'failed'), true, '健康 state=read 诊断必须被过滤');
+
+  const emptyPeriod = {
+    totals: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, cache_write_tokens: 0, total_tokens: 0, request_count: 0 },
+    estimated_usd: 0,
+    by_model: [],
+    by_model_effort: [],
+  };
+  const fakeSummary = {
+    snapshot_id: 'snap-1',
+    today: emptyPeriod,
+    last_7_days: emptyPeriod,
+    last_30_days: emptyPeriod,
+    all_time: emptyPeriod,
+    daily_trends: [],
+    today_hourly: [],
+    databases_scanned: 120,
+    databases_discovered: 180,
+    failed_databases_count: 60,
+    skipped_large_records: 0,
+    scan_scope_description: 'test',
+    last_scanned_at: 1700000000,
+    availability: 'partial',
+    database_diagnostics: manyDiags,
+    ledger_snapshot: { revision: 9, rateRevision: 2, liveFiles: ['a.db', 'b.db'] },
+  };
+  const envSnap = {
+    environments: [{ environmentId: 'local', kind: 'local', hostLabel: '本机', lifecycleState: 'online' }],
+    environmentsRevision: 3,
+    remoteSyncRevision: 1,
+    focusedEnvironmentId: 'local',
+  };
+  const projected = projectUsagePeriodSummary(fakeSummary, 'today', {
+    includeAllPeriods: true,
+    environmentsSnapshot: envSnap,
+  });
+  assert.equal('ledger_snapshot' in projected.summary, false, 'IPC 投影不得泄露 ledger_snapshot');
+  assert.equal('environments' in projected.summary, false, 'summary 内不得重复拷贝 environments');
+  assert.equal(Array.isArray(projected.environments), true, '顶层 environments 必须保留');
+  assert.equal(projected.summary.databaseDiagnostics.length, 50);
+  assert.equal(projected.summary.database_diagnostics.length, 50);
+  assert.equal('ledger_snapshot' in projected.periods.all.summary, false);
+
+  // 3) CdpHudBridge 按需调度：无分栏 0 唤醒，附着后激活，卸载后停表
+  const bridge = new CdpHudBridge({ pollIntervalMs: 250 });
+  try {
+    assert.equal(bridge.isPollTimerScheduled(), false, '无活跃分栏时不应挂起后台定时器');
+    const mockCdp = { send: async () => ({}) };
+    await bridge.attachToTarget('t1', mockCdp, () => 1, 'GRAVITYBOX-localization-v1', { sourceKind: 'local' });
+    assert.equal(bridge.isPollTimerScheduled(), false, '仅附着窗口尚无会话分栏时仍不应挂起轮询');
+
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      type: 'SESSION_ATTACHED',
+      cascadeId: 'c1',
+      paneSlotId: 'slot1',
+      conversationId: 'conv-1',
+      sessionRevision: 1,
+      isStreaming: false,
+    }));
+    assert.equal(bridge.isPollTimerScheduled(), true, '会话分栏注册后应启动按需轮询定时器');
+
+    bridge.handleRawBindingPayload('t1', JSON.stringify({
+      type: 'SESSION_DETACHED',
+      cascadeId: 'c1',
+      paneSlotId: 'slot1',
+      conversationId: 'conv-1',
+      sessionRevision: 1,
+    }));
+    assert.equal(bridge.isPollTimerScheduled(), false, '最后一个分栏卸载后应立即停掉定时器');
+  } finally {
+    bridge.dispose();
+  }
+});

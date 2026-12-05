@@ -1,6 +1,6 @@
 # Conversation Status HUD 指标与展示合同
 
-适用分支：main / 1.2.1（兼容 1.2.0+）。更新日期：2026-11-24。
+适用分支：main / 1.3.1（兼容 1.2.0+）。更新日期：2026-12-04。
 
 ## 统计范围
 
@@ -45,7 +45,7 @@ Token 账本仅从步骤用量累计一次。生成记录用于匹配计时和�
 - 上下文压缩徽章：不改变常驻状态栏尺寸（高 24px，上下文胶囊常规最小宽度 124px），在上下文常驻胶囊左侧展示 Zenith Blue 圆标微徽章；当压缩次数为 0 时隐藏，达到 1 次及以上时显示紧凑数字读数。
 - 展开详情：模型用时与工具调用用时按整数秒显示，首 token 平均（TTFT）与输出速度（TPS）最多保留两位小数并去除尾零（度量值，如 `15.50` 显示为 `15.5`、`0.00` 显示为 `0`）。
 - 展开详情中的各类计数与 Token 数值统一采用紧凑数字表示法：固定 3 位有效数字并始终去除尾零（达 1B 显示 `B`，达 1M 显示 `M`，不足 1M 且达 1K 显示 `K`，不足 1K 显示整数；如 `103.9M` 显示为 `104M`、`92.10K` 显示为 `92.1K`、`2.66K` 保持不变）。各类百分比遵循 `src/metric-format.ts` 的国际简明规则（`>=99.95%` 取整、`>=1%` 最多保留 1 位小数去尾零、`(0, 1)%` 最多保留 2 位小数或 2 位有效数字去尾零；如 `42.00%` 显示为 `42%`、`94.15%` 显示为 `94.2%`、`0.25%` 保持不变），此约定优先于「百分比保留两位小数」。
-- 当前上下文胶囊展开前常规最小宽度 124px（配合横向进度条与自适应压缩徽章充分利用输入框底部空间，窄屏分级收敛保单行）；三张展开详情卡片宽度统一协调为 296px / 296px / 344px（`session` / `tokens` / `context`），并受视口边界约束。
+- 当前上下文胶囊展开前常规最小宽度 124px（配合横向进度条与自适应压缩徽章充分利用输入框底部空间，窄屏分级收敛保单行）；三张展开详情卡片采用统一协调宽度：`session` 与 `tokens` 固定 `296px`，`context` 按状态两档自适应（常规单模型模式 `296px` 与前两张卡片严格对齐；启用 Orchestrator 或存在多模型阶段列表时自动扩展至 `344px` 保障顶部单行不折行），并均受视口边界约束。
 - 保留向上展开、Top Layer 防遮挡、键盘与焦点保护及中英文展示；没有增加或删除统计行。
 
 ## 数据读取与验证边界
@@ -78,3 +78,12 @@ Token 账本仅从步骤用量累计一次。生成记录用于匹配计时和�
 - **SSH 远程窗口观测与降级态**：面向 Antigravity `2.33.0+` SSH 远程窗口，全程经本机 CDP 通道与同源 RPC 获取远端指标（`sourceKind: 'remote'` 与脱敏 `remoteHostLabel`），严禁拉起外部 `ssh` 进程；`HudDataAvailability` 显式区分 `remote_unbridged`（未建立远端桥接）与 `remote_stale`（远端快照陈旧），不以本机数据冒充远端会话。
 - **统一 `CortexStepStatus` 枚举真源**：前后端及本机/远端路径统一经 `src/hud/cortex-status.ts` 归一化 `CortexStepStatus`（含 `11=QUEUED`、`12=INTERRUPTED`），未知枚举值显式降级为 `UNSPECIFIED(0)`，绝不静默伪装为 `DONE(3)` 或活跃态。
 - **`executor_metadata` 增量扫描与历史编排器角色保留（`v1.2.1`）**：当长对话触发回退、步骤截断或切换回普通模型时，通过增量扫描 `executor_metadata` 保留历史上曾参与 Orchestrator 的模型及其 `planner` / `executor` 角色标识，防止重扫或上下文裁剪后丢失历史角色胶囊。
+
+## v1.3.0 自适应主题、HR-01~HR-14 加固与 2.36.0 浮动宿主隔离合同
+
+- **自适应宿主浅/深色主题表面与极性保护**：HUD 弹层与胶囊动态采样 Antigravity 原生主题 Token（将 `body[style]` 纳入主题签名并过滤 `alpha <= 0.05` 透明色），显式输出 `data-theme="light"` 配合标准 `:host([data-theme=light])` 覆写；浅色主题弹层表面采用 `90% --background + 10% --onyx-raised` 混合（由 `.hud-theme-probe` 与 `evaluateNativeThemeSync` 校验浅色极性），确保 Solarized / Everforest / Gruvbox / Catppuccin 等原生浅色画布色相不被洗白，同时防范深浅切换期间瞬态暗色 `--background` 污染。
+- **HR-01～HR-14 运行时与多栏硬加固**：
+  - 开放 ShadowRoot 最多穿透 6 层 `ShadowRoot.host` 计算分栏水平边界，超窄/超短视口按 `2px` 边框扣减夹紧并监听捕获阶段宿主滚动重定位；挂载时清除陈旧弹层状态，HUD 走表统一切换至单调时钟 `performance.now()`（避免系统校时跳变）。
+  - 并发工具耗时严格排除 `swarm_wait` 非活跃等待步，跨轮次活跃子步按轮次起点夹紧；严防部分远端 RPC 失败或截断子轨迹污染缓存，采用令牌化远端轮询锁、会话切换解除分栏阻塞，并对 `metricsSequence` 实施单调提交守卫。
+  - `buildSig` 纳入 `runtimeId`，开启汉化时平滑替换 HUD-only 占位引擎；隔离隐藏子标签页并保持 BTW 兄弟输入框探测与有界 MutationObserver 扫描。
+- **Antigravity `2.36.0` 浮动输入宿主与子代理面板隔离**：`runtime/hud-manager.js` 显式排除 `[data-testid="aux-pane-floating-composer"]` 与 `[data-testid="aux-pane-floating-composer-host"]` 浮动输入宿主，并将 `[data-testid="subagent-tab-content"]` 纳入子分栏识别与嵌套选择器，避免主对话 HUD 误挂到辅助浮动输入层。

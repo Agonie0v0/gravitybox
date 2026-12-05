@@ -6,6 +6,7 @@ import { createConnection, createServer } from 'node:net';
 import { access, copyFile, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
   IPC_SESSION_FILENAME,
@@ -99,6 +100,28 @@ import {
   sourceDigest,
   windowsSourceDigest,
 } from '../tools/release-integrity.mjs';
+import {
+  REQUIRED_WIN_PORTABLE_FILES,
+  buildNsisSilentInstallArgs,
+  buildNsisSilentUninstallArgs,
+  detectFatalBackendLogLines,
+  parseHelperJsonLine,
+  renderWinSmokeSummaryMarkdown,
+  resolveWinPortableAppDir,
+  validateWinBuildInfo,
+  validateWinPortableLayout,
+  validateWinSmokeIpcReplies,
+} from '../tools/smoke-test-win-package.mjs';
+import {
+  DEFAULT_SCOOP_TEMPLATE_REL,
+  renderScoopManifest,
+  updateScoopManifest,
+} from '../tools/update-scoop-manifest.mjs';
+import {
+  buildTauriMockInitScript,
+  detectUnresolvedI18nKeys,
+  resolveSmokeBrowserBin,
+} from '../windows/app/scripts/smoke-ui.mjs';
 
 function buildMinimalAsar(filesObj, payloadBuffers) {
   const headerBuf = Buffer.from(JSON.stringify({ files: filesObj }), 'utf8');
@@ -829,6 +852,7 @@ test('release-integrity: macOS/core sourceDigest 严格排除 windows/，windows
   assert.equal(includeSourceDigestPath('windows/win-helper/src/main.rs'), false);
   assert.equal(includeSourceDigestPath('windows\\app\\src\\App.tsx'), false);
   assert.equal(includeSourceDigestPath('tools/package-win.mjs'), false);
+  assert.equal(includeSourceDigestPath('tools/smoke-test-win-package.mjs'), false);
   assert.equal(includeSourceDigestPath('tools/gravitybox-win.nsi'), false);
   assert.equal(includeSourceDigestPath('tools/dev-win.mjs'), false);
   assert.equal(includeSourceDigestPath('test/windows-platform.test.mjs'), false);
@@ -979,7 +1003,7 @@ test('win32-helper: appGracefulClose 默认零 TerminateProcess 返回 backgroun
   }
 
   const dummyDir = await mkdtemp(join(tmpdir(), 'gb-win-close-boundary-'));
-  const dummyExe = join(dummyDir, 'dummy_headless.exe');
+  const dummyExe = join(dummyDir, 'Antigravity_headless.exe');
   const systemRoot = process.env.SystemRoot || 'C:\\Windows';
   await copyFile(join(systemRoot, 'System32', 'PING.EXE'), dummyExe);
 
@@ -1320,5 +1344,560 @@ test('v1.2.2 Windows 细节修复回归: EXDEV rmSync 重试参数、detachedOnl
 
   // 3. AddAccountModal 内联错误与状态文案必须经过 maskEmailsInText 脱敏
   const addModalText = await readFile(new URL('../windows/app/src/sheets/AddAccountModal.tsx', import.meta.url), 'utf8');
-  assert.match(addModalText, /maskEmailsInText\(\s*errorMsg\s*\|\|\s*statusMsg/, 'AddAccountModal 内联报错与状态栏必须脱敏');
+  assert.match(
+    addModalText,
+    /maskEmailsInText\(\s*errorMsg\s*\|\|\s*statusMsg|maskText\(\s*errorMsg\s*\|\|\s*statusMsg\s*\)/,
+    'AddAccountModal 内联报错与状态栏必须脱敏'
+  );
+  if (/maskText\(\s*errorMsg\s*\|\|\s*statusMsg\s*\)/.test(addModalText)) {
+    // 1.3.0：统一走 AppContext.maskText，其必须委托 maskEmailsInText 并随隐私开关实时生效
+    assert.match(addModalText, /\bmaskText\b[^}]*\}\s*=\s*useApp\(\)/, 'AddAccountModal maskText 必须来自 useApp()');
+    assert.match(
+      appCtxText,
+      /const maskText = useCallback\([\s\S]{0,200}?maskEmailsInText\([\s\S]{0,120}?config\.privacyMaskAccounts/,
+      'AppContext.maskText 必须委托 maskEmailsInText 并绑定 privacyMaskAccounts'
+    );
+  }
+});
+
+test('B-03: detectActivePbConversationWrite 在低 CPU 与 Windows 场景下通过 .pb 活跃窗口与体积增长识别流式写入', async (t) => {
+  const { detectActivePbConversationWrite } = await import('../dist/main.js');
+  const dir = await mkdtemp(join(tmpdir(), 'gb-pb-probe-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  const convDir = join(dir, 'antigravity', 'conversations');
+  await mkdir(convDir, { recursive: true });
+  const stalePb = join(convDir, 'stale.pb');
+  await writeFile(stalePb, 'old-data');
+  const tenSecAgo = new Date(Date.now() - 10_000);
+  await utimes(stalePb, tenSecAgo, tenSecAgo);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 25 }), false);
+
+  const growthPb = join(convDir, 'growing.pb');
+  await writeFile(growthPb, 'seed');
+  const twoSecAgo = new Date(Date.now() - 2_200);
+  await utimes(growthPb, twoSecAgo, twoSecAgo);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 30 }), false);
+
+  // 重置为 2.2s 前并在 200ms 复测窗口内追加写入：应触发体积增长命中
+  await utimes(growthPb, twoSecAgo, twoSecAgo);
+  const [detectedGrowth] = await Promise.all([
+    detectActivePbConversationWrite(dir, { lsAlive: true, maxLsCpu: 0, sampleDelayMs: 200 }),
+    new Promise((r) => setTimeout(r, 40)).then(() => writeFile(growthPb, 'seed-appended-delta')),
+  ]);
+  assert.equal(detectedGrowth, true);
+  assert.equal(await detectActivePbConversationWrite(dir, { lsAlive: false, maxLsCpu: 90, sampleDelayMs: 25 }), false);
+});
+
+test('B-05: atomicRenameWithRetry EXDEV 跨盘兜底支持源清理重试与 destCommitted 标记', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-exdev-retry-'));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+
+  const src1 = join(dir, 'src-1.txt');
+  const dest1 = join(dir, 'dest-1.txt');
+  await writeFile(src1, 'payload-1');
+  let rmCalls1 = 0;
+  await atomicRenameWithRetry(src1, dest1, {
+    allowCrossDevice: true,
+    platform: 'win32',
+    baseDelayMs: 5,
+    maxRetries: 3,
+    renameFn: (from, to) => {
+      if (from === src1 && to === dest1) {
+        const err = new Error('cross-device link');
+        err.code = 'EXDEV';
+        throw err;
+      }
+      rmSync(from, { force: true }); // unused branch
+    },
+    rmFn: (target, opts) => {
+      if (target === src1 && rmCalls1++ === 0) {
+        const err = new Error('resource busy');
+        err.code = 'EBUSY';
+        throw err;
+      }
+      rmSync(target, opts);
+    },
+  });
+  assert.equal(rmCalls1, 2);
+  assert.equal(await readFile(dest1, 'utf8'), 'payload-1');
+  await assert.rejects(access(src1));
+
+  // 使用真实同盘 Staging 测一次完整 EXDEV -> rm(src) 持久化失败带 destCommitted 标记
+  const src2 = join(dir, 'src-2.txt');
+  const dest2 = join(dir, 'dest-2.txt');
+  await writeFile(src2, 'payload-2');
+  const { renameSync } = await import('node:fs');
+  await assert.rejects(
+    () =>
+      atomicRenameWithRetry(src2, dest2, {
+        allowCrossDevice: true,
+        platform: 'win32',
+        baseDelayMs: 5,
+        maxRetries: 1,
+        renameFn: (from, to) => {
+          if (from === src2 && to === dest2) {
+            const err = new Error('cross-device link');
+            err.code = 'EXDEV';
+            throw err;
+          }
+          renameSync(from, to);
+        },
+        rmFn: (target, opts) => {
+          if (target === src2) {
+            const err = new Error('source locked');
+            err.code = 'EPERM';
+            throw err;
+          }
+          rmSync(target, opts);
+        },
+      }),
+    (err) => err?.code === 'EPERM' && err?.destCommitted === true
+  );
+  assert.equal(await readFile(dest2, 'utf8'), 'payload-2');
+});
+
+test('Windows 批次修复回归 (W-01..W-05前半 & B-10前半): 会话隔离、词典自动同步、托盘防误隐藏、外链白名单与 ARM64 NSIS', async () => {
+  const [
+    processRs,
+    networkRs,
+    configRs,
+    trayRs,
+    commandsRs,
+    typesTs,
+    tauriTs,
+    appCtxTsx,
+    trayWindowTsx,
+    settingsTsx,
+    nsiScript,
+    catalogJson,
+    pricingJson,
+  ] = await Promise.all([
+    readFile(new URL('../windows/win-helper/src/process.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/win-helper/src/network.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/config.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/tray.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src-tauri/src/commands.rs', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/lib/types.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/lib/tauri.ts', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/context/AppContext.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/windows/TrayWindow.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../windows/app/src/pages/SettingsPage.tsx', import.meta.url), 'utf8'),
+    readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8'),
+    readFile(new URL('../assets/model-catalog.json', import.meta.url), 'utf8'),
+    readFile(new URL('../assets/pricing-feed.json', import.meta.url), 'utf8'),
+  ]);
+
+  // W-01: 多用户会话识别与跨会话 ERROR_ACCESS_DENIED 跳过、同会话/未知会话 fail-closed
+  assert.match(processRs, /NtQuerySystemInformation/);
+  assert.match(processRs, /SYSTEM_PROCESS_INFORMATION/);
+  assert.match(processRs, /fn snapshot_process_sessions\(/);
+  assert.match(processRs, /fn is_other_session\(/);
+  assert.match(processRs, /fn should_fail_on_access_denied_for_session\(/);
+  assert.match(processRs, /if other_session \{\s*continue;\s*\}/);
+  assert.match(processRs, /process_has_same_user_sid\(handle\.as_raw\(\), sid_ptr\)/);
+
+  // W-02: 云端词典自动同步完整配置/IPC/UI 闭环
+  assert.match(configRs, /pub auto_dictionary_sync_enabled: bool/);
+  assert.match(configRs, /auto_dictionary_sync_enabled: false/);
+  assert.match(commandsRs, /"dictionary_sync_set"\s*\|\s*"dictionary_sync_check"\s*\|\s*"dictionary_sync_clear"/);
+  assert.match(commandsRs, /cmd\.starts_with\("dictionary_sync_"\) && cmd != "dictionary_sync_status"/);
+  assert.match(typesTs, /autoDictionarySyncEnabled: boolean;/);
+  assert.match(typesTs, /export interface DictionarySyncStatus/);
+  assert.match(typesTs, /export interface DictionarySyncReply/);
+  assert.match(tauriTs, /autoDictionarySyncEnabled: false,/);
+  assert.match(appCtxTsx, /autoDictionarySyncEnabled: false,/);
+  for (const needle of [
+    'dictionary_sync_status',
+    'dictionary_sync_set',
+    'dictionary_sync_check',
+    'dictionary_sync_clear',
+    'autoDictionarySyncEnabled',
+    'settings.dictionary_sync.title',
+    'settings.dictionary_sync.check_now',
+    'settings.dictionary_sync.restore_builtin',
+  ]) {
+    assert.ok(settingsTsx.includes(needle), `SettingsPage.tsx 缺少词典同步逻辑或文案键: ${needle}`);
+  }
+
+  // W-03: Tray 交互确认弹窗与切换期间禁止失焦自动隐藏，debug-port-missing 启动不再先隐藏托盘
+  assert.match(trayRs, /pub fn ensure_tray_visible_and_focused\(/);
+  assert.match(commandsRs, /ensure_visible:\s*Option<bool>/);
+  assert.match(commandsRs, /ensure_tray_visible_and_focused\(&app\)/);
+  assert.match(tauriTs, /setTrayAutohideSuppressed\(\s*suppressed: boolean,\s*ensureVisible = false/);
+  assert.match(appCtxTsx, /if \(windowRole === 'tray'\) \{\s*await setTrayAutohideSuppressed\(true, true\)/);
+  assert.match(trayWindowTsx, /confirmDialog \|\| switchingAccount \|\| relaunching/);
+  assert.match(trayWindowTsx, /if \(status\.mode !== 'debug-port-missing'\) \{\s*void hideTrayWindow\(\);/);
+
+  // W-04: 模型目录与远端定价表中的所有 https:// sourceUrl 主机名必须双端白名单放行
+  const hosts = new Set(['aistudio.google.com']);
+  for (const raw of [catalogJson, pricingJson]) {
+    for (const match of raw.matchAll(/"sourceUrl"\s*:\s*"(https:\/\/[^"]+)"/g)) {
+      hosts.add(new URL(match[1]).hostname.toLowerCase());
+    }
+  }
+  const commandsWhitelistBlock = commandsRs.match(/const ALLOWED_EXTERNAL_HOSTS:[^=]*=\s*&\[([\s\S]*?)\];/)?.[1] ?? '';
+  const tauriWhitelistBlock = tauriTs.match(/const ALLOWED_EXTERNAL_HOSTS = new Set\(\[([\s\S]*?)\]\);/)?.[1] ?? '';
+  for (const host of hosts) {
+    assert.ok(commandsWhitelistBlock.includes(`"${host}"`), `commands.rs 白名单缺少主机: ${host}`);
+    assert.ok(tauriWhitelistBlock.includes(`'${host}'`), `tauri.ts 白名单缺少主机: ${host}`);
+  }
+
+  // W-05 (前半): ls_inspect 默认过滤兼容 language_server.exe 与 language_server_windows_<arch>.exe
+  assert.match(networkRs, /fn is_default_language_server_exe_name\(/);
+  assert.match(networkRs, /language_server_windows_/);
+  assert.match(networkRs, /!is_default_language_server_exe_name\(&entry\.exe_name\)/);
+  assert.match(networkRs, /None => is_default_language_server_exe_name\(&path_file_name_lower\(&exe_path\)\)/);
+
+  // B-10 (前半): NSIS 安装包 .onInit 兼容 Windows 11 ARM64
+  assert.match(nsiScript, /Function \.onInit[\s\S]*?\$\{RunningX64\}[\s\S]*?!ifdef IsNativeARM64[\s\S]*?\$\{IsNativeARM64\}[\s\S]*?FunctionEnd/);
+});
+
+test('smoke-test-win-package: 便携包布局、build-info 校验、Helper 解析、NSIS 参数防引号/空格及日志检出', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-win-smoke-unit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const missingLayout = validateWinPortableLayout(dir);
+  assert.equal(missingLayout.ok, false);
+  assert.equal(missingLayout.missing.length, REQUIRED_WIN_PORTABLE_FILES.length);
+
+  for (const rel of REQUIRED_WIN_PORTABLE_FILES) {
+    const target = join(dir, ...rel.split('/'));
+    await mkdir(join(target, '..'), { recursive: true });
+    await writeFile(target, 'fixture\n', 'utf8');
+  }
+  assert.deepEqual(validateWinPortableLayout(dir), { ok: true, missing: [] });
+
+  const digestA = 'a'.repeat(64);
+  const digestB = 'b'.repeat(64);
+  const hashDesktop = '1'.repeat(64);
+  const hashHelper = '2'.repeat(64);
+  const hashNode = '3'.repeat(64);
+  const validInfo = {
+    version: '1.3.0',
+    platform: 'win32',
+    verified: true,
+    sourceDigest: digestA,
+    windowsSourceDigest: digestB,
+    desktopBinarySha256: hashDesktop,
+    winHelperSha256: hashHelper,
+    nodeSha256: hashNode,
+  };
+  assert.deepEqual(
+    validateWinBuildInfo(validInfo, {
+      expectedVersion: '1.3.0',
+      actualHashes: {
+        desktopBinarySha256: hashDesktop,
+        winHelperSha256: hashHelper,
+        nodeSha256: hashNode,
+      },
+    }),
+    { ok: true, errors: [] },
+  );
+  const staleCheck = validateWinBuildInfo(
+    { ...validInfo, verified: false, desktopBinarySha256: '4'.repeat(64) },
+    { expectedVersion: '1.3.1', actualHashes: { desktopBinarySha256: hashDesktop, winHelperSha256: hashHelper, nodeSha256: hashNode } },
+  );
+  assert.equal(staleCheck.ok, false);
+  assert.ok(staleCheck.errors.length >= 3);
+
+  assert.deepEqual(parseHelperJsonLine('\n{"ok":true,"processes":[1,2]}\nignored\n'), { ok: true, processes: [1, 2] });
+  assert.throws(() => parseHelperJsonLine('   '), /未返回/);
+  assert.throws(() => parseHelperJsonLine('not-json'), /解析失败/);
+
+  assert.deepEqual(buildNsisSilentInstallArgs('C:\\Temp\\gb-smoke\\inst'), ['/S', '/D=C:\\Temp\\gb-smoke\\inst']);
+  assert.deepEqual(buildNsisSilentUninstallArgs('C:\\Temp\\gb-smoke\\inst'), ['/S', '_?=C:\\Temp\\gb-smoke\\inst']);
+  for (const badPath of ['', 'relative\\dir', 'C:\\Program Files\\GravityBox', 'C:\\Temp\\bad path\\inst']) {
+    assert.throws(() => buildNsisSilentInstallArgs(badPath), /不含空白字符/);
+    assert.throws(() => buildNsisSilentUninstallArgs(badPath), /不含空白字符/);
+  }
+
+  const hits = detectFatalBackendLogLines('info: boot ok\nError [ERR_MODULE_NOT_FOUND]: missing x\nSyntaxError: bad\ninfo: done\n');
+  assert.deepEqual(hits, ['Error [ERR_MODULE_NOT_FOUND]: missing x', 'SyntaxError: bad']);
+
+  const md = renderWinSmokeSummaryMarkdown({
+    ok: true,
+    version: '1.3.0',
+    includeInstaller: true,
+    steps: [{ name: 'Named Pipe | IPC', ok: true, durationMs: 421, detail: 'ok | verified' }],
+  });
+  assert.match(md, /Windows 打包产物实运行冒烟测试 \(v1\.3\.0\)/);
+  assert.match(md, /Named Pipe \\\| IPC/);
+
+  const goodIpc = validateWinSmokeIpcReplies({
+    accountList: { ok: true, accounts: [] },
+    usageToday: { ok: true, summary: { totalTokens: 0 } },
+    usageCustom: { ok: true, customRange: { startDate: '2026-11-01', endDate: '2026-11-07', dayCount: 7 } },
+    proxyGet: { ok: true, proxy: { mode: 'off' } },
+    dictionarySyncStatus: { ok: true, status: { enabled: false } },
+    maintenanceScan: { ok: true, entries: [], buckets: {} },
+    apiPricingGet: { ok: true, prices: { 'gemini-3.1-pro': { input: 1.25 } } },
+  });
+  assert.deepEqual(goodIpc, { ok: true, errors: [] });
+
+  const dynamicIpc = validateWinSmokeIpcReplies(
+    {
+      accountList: { ok: true, accounts: [] },
+      usageToday: { ok: true, summary: { totalTokens: 0 } },
+      usageCustom: { ok: true, customRange: { startDate: '2026-11-24', endDate: '2026-11-30', dayCount: 7 } },
+      proxyGet: { ok: true, proxy: { mode: 'off' } },
+      dictionarySyncStatus: { ok: true, status: { autoSyncEnabled: false } },
+      maintenanceScan: { ok: true, entries: [], buckets: {} },
+      apiPricingGet: { ok: true, prices: { 'gemini-3.1-pro': { input: 1.25 } } },
+    },
+    { expectedCustomRange: { startDate: '2026-11-24', endDate: '2026-11-30', dayCount: 7 } },
+  );
+  assert.deepEqual(dynamicIpc, { ok: true, errors: [] });
+
+  const badIpc = validateWinSmokeIpcReplies({
+    accountList: { ok: false },
+    usageToday: { ok: true },
+    usageCustom: { ok: true, customRange: { startDate: '2026-11-01', endDate: '2026-11-02', dayCount: 2 } },
+    proxyGet: { ok: true },
+    dictionarySyncStatus: { ok: false },
+    maintenanceScan: { ok: true },
+    apiPricingGet: { ok: true, prices: {} },
+  });
+  assert.equal(badIpc.ok, false);
+  assert.equal(badIpc.errors.length, 7);
+
+  const winSmokeSrc = await readFile(new URL('../tools/smoke-test-win-package.mjs', import.meta.url), 'utf8');
+  assert.equal(winSmokeSrc.includes("child.once('close'"), true, 'runHelperWithStdin 必须监听 close 事件确保 stdout/stderr 刷新完毕');
+  assert.equal(winSmokeSrc.includes("child.stdin?.on('error'"), true, 'runHelperWithStdin 必须忽略 stdin EPIPE 错误');
+  assert.equal(winSmokeSrc.includes('formatLocalIsoDayOffset(-6)'), true, 'usage_summary 自定义区间必须动态计算最近 7 天');
+  assert.equal(winSmokeSrc.includes('resolveWinPortableAppDir(portableDir)'), true, 'ZIP 解压后必须解析顶层 GravityBox/ 目录');
+  assert.equal(winSmokeSrc.includes('state-stop-check'), true, 'stop 清理验证必须独立于 Tauri Watchdog 避免复活竞态');
+
+  // 验证真实 ZIP 顶层 GravityBox/ 子目录结构（tools/package-win.mjs includeBaseDirectory = true）
+  const nestedExtractDir = await mkdtemp(join(tmpdir(), 'gb-win-smoke-nested-'));
+  t.after(() => rm(nestedExtractDir, { recursive: true, force: true }));
+  assert.throws(() => resolveWinPortableAppDir(nestedExtractDir), /GravityBox\.exe/);
+  for (const rel of REQUIRED_WIN_PORTABLE_FILES) {
+    const target = join(nestedExtractDir, 'GravityBox', ...rel.split('/'));
+    await mkdir(join(target, '..'), { recursive: true });
+    await writeFile(target, 'fixture\n', 'utf8');
+  }
+  const resolvedNested = resolveWinPortableAppDir(nestedExtractDir);
+  assert.equal(resolvedNested, join(nestedExtractDir, 'GravityBox'));
+  assert.deepEqual(validateWinPortableLayout(nestedExtractDir), { ok: true, missing: [] });
+  assert.deepEqual(validateWinPortableLayout(resolvedNested), { ok: true, missing: [] });
+
+  // 验证 Rust 回收站父目录重解析点/ADS 守卫与 Windows 6 档配额刷新白名单
+  const trashRs = await readFile(new URL('../windows/win-helper/src/trash.rs', import.meta.url), 'utf8');
+  assert.match(trashRs, /norm\[2\.\.\]\.contains\(':'\)/, 'trash.rs 必须拦截盘符后 NTFS ADS 冒号');
+  assert.match(trashRs, /ancestor_cursor\.rfind\('\\\\'\)/, 'trash.rs 必须逐级校验中间父目录重解析点');
+  const configRs = await readFile(new URL('../windows/app/src-tauri/src/config.rs', import.meta.url), 'utf8');
+  assert.match(configRs, /!matches!\(cfg\.quota_refresh_minutes,\s*0\s*\|\s*5\s*\|\s*10\s*\|\s*15\s*\|\s*30\s*\|\s*60\)/, 'config.rs 必须对 quota_refresh_minutes 实施 6 档白名单归一');
+  const appContextTsx = await readFile(new URL('../windows/app/src/context/AppContext.tsx', import.meta.url), 'utf8');
+  assert.match(appContextTsx, /allowedIntervals\s*=\s*\[5,\s*10,\s*15,\s*30,\s*60\]/, 'AppContext 定时刷新必须校验 6 档白名单');
+});
+
+test('windows/app smoke-ui: i18n 漏译检出、跨平台浏览器解析、Mock 桥接、设置页分组及资源清理回归', async () => {
+  assert.deepEqual(detectUnresolvedI18nKeys('总览 已连接 81.2 tok/s'), []);
+  assert.deepEqual(
+    detectUnresolvedI18nKeys('页面出现未解析键 usage.model_view.by_effort 与 settings.dict_sync.title'),
+    ['usage.model_view.by_effort', 'settings.dict_sync.title'],
+  );
+
+  assert.equal(
+    resolveSmokeBrowserBin({
+      env: { CHROME_BIN: 'C:\\Custom\\chrome.exe' },
+      platform: 'win32',
+      exists: p => p === 'C:\\Custom\\chrome.exe',
+    }),
+    'C:\\Custom\\chrome.exe',
+  );
+  assert.equal(
+    resolveSmokeBrowserBin({
+      env: { 'ProgramFiles(x86)': 'C:\\Program Files (x86)' },
+      platform: 'win32',
+      exists: p => p.endsWith('msedge.exe') && p.includes('Program Files (x86)'),
+    }),
+    join('C:\\Program Files (x86)', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+  );
+
+  const mockScript = buildTauriMockInitScript({ version: '1.3.0' });
+  assert.match(mockScript, /window.__TAURI_INTERNALS__/);
+  assert.match(mockScript, /alice@example.test/);
+  assert.match(mockScript, /dictionary_sync_status/);
+  assert.match(mockScript, /scaleUsageEntries/);
+  assert.match(mockScript, /builtinAntigravityVersion/);
+
+  const pricingModalSrc = await readFile(new URL('../windows/app/src/sheets/PricingSyncModal.tsx', import.meta.url), 'utf8');
+  assert.equal(pricingModalSrc.includes("toFixed(4).replace(/\\.?0+$/, '')"), true, 'fmtRate 必须去除小数点与尾零，避免整数费率渲染成 $10.');
+
+  const settingsPageSrc = await readFile(new URL('../windows/app/src/pages/SettingsPage.tsx', import.meta.url), 'utf8');
+  assert.equal(settingsPageSrc.includes("t('settings.section.refresh_sync')"), true, 'Windows 设置页第二分组标题必须与 macOS 同步为 settings.section.refresh_sync');
+  assert.equal(settingsPageSrc.includes("t('settings.section.quota_pricing')"), false, 'Windows 设置页不应再使用旧的 settings.section.quota_pricing 标题');
+  const pricingSyncIdx = settingsPageSrc.indexOf("t('settings.pricing_sync.title')");
+  const dictSyncIdx = settingsPageSrc.indexOf("t('settings.dictionary_sync.title')");
+  const sshIdx = settingsPageSrc.indexOf('SSH Remote Environments & Sync');
+  assert.ok(pricingSyncIdx > 0 && dictSyncIdx > pricingSyncIdx && sshIdx > dictSyncIdx, '自动同步汉化词典必须位于「刷新与同步」分组内、自动更新价格基准之后且 SSH 同步之前');
+
+  const smokeUiSrc = await readFile(new URL('../windows/app/scripts/smoke-ui.mjs', import.meta.url), 'utf8');
+  assert.equal(smokeUiSrc.includes("browserCdp.send('Browser.close')"), true, 'smoke-ui 清理阶段必须先发 CDP Browser.close');
+  assert.equal(smokeUiSrc.includes("'taskkill.exe'"), true, 'smoke-ui 清理阶段必须在 Windows 下以 taskkill.exe /T /F 兜底终止子进程树');
+});
+
+test('Windows 便捷安装脚本与 Scoop manifest 契约及 macOS sourceDigest 隔离', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-win-install-scoop-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. 隔离红线：新增 Windows 安装/Scoop 工具不得计入 macOS sourceDigest
+  for (const rel of [
+    'tools/install-win.ps1',
+    'tools/scoop/gravitybox.json.tmpl',
+    'tools/scoop/README.md',
+    'tools/scoop/sync-scoop-bucket.yml.example',
+    'tools/update-scoop-manifest.mjs',
+    '.github/workflows/sync-scoop-bucket.yml',
+  ]) {
+    assert.equal(includeSourceDigestPath(rel), false, `${rel} 必须排除在 macOS sourceDigest 之外`);
+  }
+
+  // 2. PowerShell 安全安装脚本必须强制 TLS 1.2、官方来源校验、SHA-256 校验、失败删包与 SmartScreen 提醒
+  const ps1 = await readFile(new URL('../tools/install-win.ps1', import.meta.url), 'utf8');
+  assert.match(ps1, /SecurityProtocolType\]::Tls12/);
+  assert.match(ps1, /https:\/\/github\.com\/\$repo\/releases\/download\//);
+  assert.match(ps1, /Get-FileHash\s+-Path\s+\$exePath\s+-Algorithm\s+SHA256/);
+  assert.match(ps1, /Remove-Item\s+-Path\s+\$exePath\s+-Force/);
+  assert.match(ps1, /SmartScreen/);
+
+  // 2b. Scoop 自动同步工作流模板与 Windows CSV 模块契约校验
+  const scoopSyncExample = await readFile(new URL('../tools/scoop/sync-scoop-bucket.yml.example', import.meta.url), 'utf8');
+  assert.match(scoopSyncExample, /SCOOP_BUCKET_TOKEN/);
+  assert.match(scoopSyncExample, /update-scoop-manifest\.mjs/);
+  const winCsvSrc = await readFile(new URL('../windows/app/src/lib/csv.ts', import.meta.url), 'utf8');
+  assert.match(winCsvSrc, /UTF8_BOM = '\\uFEFF'/);
+  assert.match(winCsvSrc, /FORMULA_PREFIX_RE/);
+
+  // 3. Scoop manifest 渲染与 sidecar 校验
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  const templatePath = join(repoRoot, DEFAULT_SCOOP_TEMPLATE_REL);
+  const template = await readFile(templatePath, 'utf8');
+  const zipHash = 'c'.repeat(64);
+  const rendered = renderScoopManifest({ template, version: '1.3.0', sha256: zipHash });
+  const parsed = JSON.parse(rendered);
+  assert.equal(parsed.version, '1.3.0');
+  assert.equal(parsed.extract_dir, 'GravityBox');
+  assert.equal(parsed.architecture['64bit'].hash, zipHash);
+  assert.equal(
+    parsed.architecture['64bit'].url,
+    'https://github.com/Enzoo404/gravitybox/releases/download/v1.3.0/GravityBox-1.3.0-win-x64.zip'
+  );
+
+  await writeFile(join(dir, 'package.json'), JSON.stringify({ version: '1.3.0' }));
+  await mkdir(join(dir, '成品'), { recursive: true });
+  const sidecarPath = join(dir, '成品', 'GravityBox-1.3.0-win-x64.zip.sha256');
+  const outPath = join(dir, 'out', 'gravitybox.json');
+  await writeFile(sidecarPath, `${zipHash}  GravityBox-1.3.0-win-x64.zip\n`);
+
+  const written = await updateScoopManifest({ projectRoot: dir, templatePath, outPath, sidecarPath });
+  assert.equal(written.changed, true);
+  assert.equal(written.sha256, zipHash);
+  const verified = await updateScoopManifest({ projectRoot: dir, templatePath, outPath, sidecarPath, check: true });
+  assert.equal(verified.changed, false);
+});
+
+test('10-01: NSIS 升级脚本保留残留备份、严格核验三处回滚错误并搬运顶层许可文件', async () => {
+  const nsiText = await readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8');
+
+  // 1. 安装入口段（SecCore 到展开 stage 前）只清理 .gb-upgrade-stage，严禁无条件删除 .gb-upgrade-backup
+  const entrySlice = nsiText.match(/Section "\$\(SEC_CoreTitle\)" SecCore([\s\S]*?)File \/r "\$\{STAGE_DIR\}\\\*"/)?.[1] ?? '';
+  assert.ok(entrySlice.length > 0, '必须匹配到 SecCore 安装入口段');
+  assert.equal(
+    entrySlice.includes('RMDir /r "$INSTDIR\\.gb-upgrade-stage"'),
+    true,
+    '入口段必须清理临时 .gb-upgrade-stage 目录',
+  );
+  assert.equal(
+    entrySlice.includes('RMDir /r "$INSTDIR\\.gb-upgrade-backup"'),
+    false,
+    '入口段严禁无条件删除上次中断遗留的 .gb-upgrade-backup 备份',
+  );
+  // 存在残留备份而目标残缺时保留旧备份（OldBackupPreserved / $R3）
+  assert.match(
+    nsiText,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-backup\\\$\{APP_EXE\}"[\s\S]*?\$\{OrIf\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-backup\\resources\\\*\.?\*"[\s\S]*?StrCpy \$R3 "1"/,
+    '目标目录残缺且存在残留备份时必须保留 .gb-upgrade-backup 并标记 $R3',
+  );
+
+  // 2. 失败恢复标记宏与双语告警文案必须明确写入 recovery-required.txt 且提示保留 .gb-upgrade-backup
+  assert.match(
+    nsiText,
+    /!macro WriteBackupRecoveryMarker[\s\S]*?FileOpen \$0 "\$INSTDIR\\\.gb-upgrade-backup\\recovery-required\.txt" w[\s\S]*?!macroend/,
+    '必须定义 WriteBackupRecoveryMarker 宏写入 recovery-required.txt',
+  );
+  assert.match(nsiText, /LangString ERR_UpgradeRollbackFailed \$\{LANG_ENGLISH\} "[^"]*\.gb-upgrade-backup[^"]*"/);
+  assert.match(nsiText, /LangString ERR_UpgradeRollbackFailed \$\{LANG_SIMPCHINESE\} "[^"]*\.gb-upgrade-backup[^"]*"/);
+
+  // 3. 三处回滚分支均须检查 ClearErrors + ${If} ${Errors}，仅 0 错误且旧主程序就位时删除备份，失败路径保留备份并写 recovery-required
+  const rollbackBlocks = [
+    nsiText.match(/; Rollback branch 1:[\s\S]*?StrCpy \$R2 "1"/)?.[0] ?? '',
+    nsiText.match(/; Rollback branch 2:[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\\$\{APP_EXE\}"/)?.[0] ?? '',
+    nsiText.match(/; Rollback branch 3:[\s\S]*?; Move top-level license files/)?.[0] ?? '',
+  ];
+  rollbackBlocks.forEach((block, idx) => {
+    const label = `Rollback branch ${idx + 1}`;
+    assert.ok(block.length > 0, `缺少 ${label}`);
+    assert.match(block, /ClearErrors[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-backup\\[\s\S]*?\$\{If\} \$\{Errors\}/, `${label} 必须在回滚 Rename 前后使用 ClearErrors 与 \${If} \${Errors} 核验`);
+    assert.match(
+      block,
+      /\$\{If\} \$R4 == "0"[\s\S]*?\$\{AndIf\} \$\{FileExists\} "\$INSTDIR\\\$\{APP_EXE\}"[\s\S]*?RMDir \/r "\$INSTDIR\\\.gb-upgrade-backup"[\s\S]*?\$\{Else\}[\s\S]*?!insertmacro WriteBackupRecoveryMarker[\s\S]*?Abort "\$\(ERR_UpgradeRollbackFailed\)"/,
+      `${label} 仅可在 0 错误且旧主程序已恢复时清理备份，失败路径必须保留 .gb-upgrade-backup 并写 recovery-required`,
+    );
+    const elseBranch = block.match(/Abort "\$\(ERR_UpgradeRolledBack\)"[\s\S]*?\$\{Else\}([\s\S]*?)Abort "\$\(ERR_UpgradeRollbackFailed\)"/)?.[1] ?? '';
+    assert.ok(elseBranch.includes('!insertmacro WriteBackupRecoveryMarker'), `${label} 失败分支必须调用 WriteBackupRecoveryMarker`);
+    assert.equal(
+      elseBranch.includes('RMDir /r "$INSTDIR\\.gb-upgrade-backup"'),
+      false,
+      `${label} 失败分支严禁删除 .gb-upgrade-backup`,
+    );
+  });
+
+  // 切入新版 ${APP_EXE} 失败分支（branch 3）在 RMDir /r "$INSTDIR\resources" 后必须先检查残留目录再决定是否回滚 Rename
+  assert.match(
+    rollbackBlocks[2],
+    /RMDir \/r "\$INSTDIR\\resources"[\s\S]*?\$\{If\} \$\{FileExists\} "\$INSTDIR\\resources\\\*\.?\*"[\s\S]*?StrCpy \$R4 "1"/,
+    'Rollback branch 3 清理新 resources 后必须校验目录是否仍残留再执行回滚',
+  );
+
+  // 4. 新版提交成功段必须覆盖搬运 LICENSE 与 THIRD_PARTY_NOTICES.md（与卸载段和 package-win.mjs 闭环）
+  const commitSlice = nsiText.match(/; Move top-level license files([\s\S]*?)WriteUninstaller/)?.[1] ?? '';
+  assert.ok(commitSlice.length > 0, '缺少新版提交后顶层许可文件搬运段');
+  assert.match(
+    commitSlice,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-stage\\LICENSE"[\s\S]*?Delete "\$INSTDIR\\LICENSE"[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\LICENSE" "\$INSTDIR\\LICENSE"/,
+    '新版提交段必须覆盖搬运 LICENSE',
+  );
+  assert.match(
+    commitSlice,
+    /\$\{If\} \$\{FileExists\} "\$INSTDIR\\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES\.md"[\s\S]*?Delete "\$INSTDIR\\THIRD_PARTY_NOTICES\.md"[\s\S]*?Rename "\$INSTDIR\\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES\.md" "\$INSTDIR\\THIRD_PARTY_NOTICES\.md"/,
+    '新版提交段必须覆盖搬运 THIRD_PARTY_NOTICES.md',
+  );
+  const licenseIdx = commitSlice.indexOf('Rename "$INSTDIR\\.gb-upgrade-stage\\LICENSE"');
+  const noticesIdx = commitSlice.indexOf('Rename "$INSTDIR\\.gb-upgrade-stage\\THIRD_PARTY_NOTICES.md"');
+  const stageCleanIdx = commitSlice.indexOf('RMDir /r "$INSTDIR\\.gb-upgrade-stage"');
+  const backupCleanIdx = commitSlice.indexOf('RMDir /r "$INSTDIR\\.gb-upgrade-backup"');
+  assert.ok(
+    licenseIdx > 0 && noticesIdx > licenseIdx && stageCleanIdx > noticesIdx && backupCleanIdx > stageCleanIdx,
+    '顶层许可文件必须在清理 .gb-upgrade-stage 与 .gb-upgrade-backup 之前搬运完成',
+  );
+});
+
+test('Win-P2 静态契约：tauri.conf.json minWidth 为 880、NSIS 首次备份失败弹出 ERR_AppRunning、stale 倒计时前缀置顶', async () => {
+  const tauriConf = JSON.parse(
+    await readFile(new URL('../windows/app/src-tauri/tauri.conf.json', import.meta.url), 'utf8'),
+  );
+  const mainWin = tauriConf.app?.windows?.find(w => w.label === 'main');
+  assert.equal(mainWin?.minWidth, 880);
+  assert.equal(mainWin?.minHeight, 580);
+
+  const nsiText = await readFile(new URL('../tools/gravitybox-win.nsi', import.meta.url), 'utf8');
+  assert.match(
+    nsiText,
+    /Rename "\$INSTDIR\\resources" "\$INSTDIR\\\.gb-upgrade-backup\\resources"[\s\S]*?MessageBox MB_OK\|MB_ICONSTOP "\$\(ERR_AppRunning\)" \/SD IDOK\s+Abort/,
+  );
+
+  const quotaSrc = await readFile(new URL('../windows/app/src/lib/quota.ts', import.meta.url), 'utf8');
+  assert.match(quotaSrc, /return countdown \? `\$\{staleWord\} · \$\{countdown\}` : staleWord;/);
 });

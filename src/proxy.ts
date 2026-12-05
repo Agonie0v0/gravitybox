@@ -278,7 +278,7 @@ function parseProxyEndpointUrl(
           ? 80
           : 0;
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    const authPrefix = parsed.username
+    const authPrefix = parsed.username || parsed.password
       ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
       : '';
     const url = `${parsed.protocol}//${authPrefix}${parsed.hostname}:${port}`;
@@ -626,54 +626,45 @@ export function normalizeManualProxyUrl(raw: unknown): string {
     throw new Error(bt('proxy.err.invalid_port'));
   }
 
-  const authPrefix = parsed.username
+  const authPrefix = parsed.username || parsed.password
     ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
     : '';
   return `${parsed.protocol}//${authPrefix}${parsed.hostname}:${portNum}`;
 }
 
 /**
- * Redact embedded credentials (username/password) from a proxy URL before exposing it
- * over IPC responses, CLI output, or diagnostics. Credential-free URLs are returned verbatim.
+ * Redact embedded credentials (username/password) and strip query/fragment/path suffixes from a proxy URL
+ * before exposing it over IPC responses, CLI output, or diagnostics.
  */
 export function redactProxyUrl(raw: string | null): string | null {
   if (raw === null || raw === '') return raw;
   const trimmed = raw.trim();
   if (!trimmed) return raw;
-  if (!trimmed.includes('://')) {
-    const slashIdx = trimmed.indexOf('/');
-    const authority = slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed;
-    const suffix = slashIdx >= 0 ? trimmed.slice(slashIdx) : '';
-    const atIdx = authority.lastIndexOf('@');
-    if (atIdx < 0) return raw;
-    const userInfo = authority.slice(0, atIdx);
-    const hostPort = authority.slice(atIdx + 1);
-    const colonIdx = userInfo.indexOf(':');
-    const authPart = colonIdx >= 0
-      ? `${userInfo.slice(0, colonIdx)}:[REDACTED]`
-      : '[REDACTED]';
-    return `${authPart}@${hostPort}${suffix}`;
+
+  const schemeIdx = trimmed.indexOf('://');
+  const hasScheme = schemeIdx >= 0;
+  const rawScheme = hasScheme ? trimmed.slice(0, schemeIdx) : '';
+  const schemePrefix = hasScheme ? `${rawScheme.toLowerCase()}://` : '';
+  const rest = hasScheme ? trimmed.slice(schemeIdx + 3) : trimmed;
+
+  const delimIdx = rest.search(/[/?#]/);
+  const authority = delimIdx >= 0 ? rest.slice(0, delimIdx) : rest;
+  const atIdx = authority.lastIndexOf('@');
+  if (atIdx < 0) {
+    if (delimIdx < 0) return trimmed === raw ? raw : trimmed;
+    return hasScheme ? `${schemePrefix}${authority}` : authority;
   }
-  try {
-    const parsed = new URL(trimmed);
-    if (!parsed.username && !parsed.password) return raw;
-    const schemeIdx = trimmed.indexOf('://');
-    const afterScheme = schemeIdx >= 0 ? trimmed.slice(schemeIdx + 3) : trimmed;
-    const slashIdx = afterScheme.indexOf('/');
-    const authority = slashIdx >= 0 ? afterScheme.slice(0, slashIdx) : afterScheme;
-    const suffix = slashIdx >= 0 ? afterScheme.slice(slashIdx) : '';
-    const atIdx = authority.lastIndexOf('@');
-    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : parsed.host;
-    const authPart = parsed.password
-      ? `${parsed.username ? `${parsed.username}:` : ':'}[REDACTED]`
-      : '[REDACTED]';
-    return `${parsed.protocol}//${authPart}@${hostPort}${suffix}`;
-  } catch {
-    return raw.replace(
-      /((?:^|\b[a-z][a-z0-9+.-]*:\/\/)[^/\s:@]*:)([^@\s/]+)(@)/gi,
-      '$1[REDACTED]$3'
-    );
+  if (atIdx === 0) {
+    return `${schemePrefix}${authority}`;
   }
+
+  const userInfo = authority.slice(0, atIdx);
+  const hostPort = authority.slice(atIdx + 1);
+  const colonIdx = userInfo.indexOf(':');
+  const authPart = colonIdx >= 0
+    ? `${userInfo.slice(0, colonIdx)}:[REDACTED]`
+    : '[REDACTED]';
+  return `${schemePrefix}${authPart}@${hostPort}`;
 }
 
 function ipv4ToUint32(ip: string): number | null {
@@ -716,17 +707,25 @@ function parseIpv4Cidr(pattern: string): { network: number; mask: number } | nul
 }
 
 function isMandatoryLoopbackHost(unbracketedHost: string): boolean {
+  const host = unbracketedHost.toLowerCase();
   if (
-    unbracketedHost === 'localhost' ||
-    unbracketedHost.endsWith('.localhost') ||
-    unbracketedHost === '::1' ||
-    unbracketedHost === '0:0:0:0:0:0:0:1' ||
-    unbracketedHost === '::ffff:127.0.0.1'
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '::1' ||
+    host === '0:0:0:0:0:0:0:1' ||
+    host === '::' ||
+    host === '0:0:0:0:0:0:0:0' ||
+    host === '0.0.0.0' ||
+    host === '::ffff:0.0.0.0' ||
+    host === '::ffff:0:0' ||
+    host === '::ffff:127.0.0.1' ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/i.test(host) ||
+    /^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/i.test(host)
   ) {
     return true;
   }
-  const ipv4 = ipv4ToUint32(unbracketedHost);
-  if (ipv4 !== null && (ipv4 >>> 24) === 127) {
+  const ipv4 = ipv4ToUint32(host);
+  if (ipv4 !== null && ((ipv4 >>> 24) === 127 || ipv4 === 0)) {
     return true;
   }
   return false;
@@ -787,7 +786,8 @@ function matchesBypassPattern(
       const suffix = patHost.slice(1); // e.g. ".local"
       return unbracketedHost.endsWith(suffix) && unbracketedHost.length > suffix.length;
     }
-    const regexSource = '^' + patHost.split('*').map(escapeRegexLiteral).join('.*') + '$';
+    const collapsed = patHost.replace(/\*+/g, '*');
+    const regexSource = '^' + collapsed.split('*').map(escapeRegexLiteral).join('.*') + '$';
     return new RegExp(regexSource).test(unbracketedHost);
   }
 
@@ -1220,6 +1220,9 @@ async function openConnectTunnel(
       cleanupSignal();
       cleanupTimeout();
       cleanupTlsHandshakeListeners();
+      // Keep a fallback 'error' listener across the Promise handoff and post-close window
+      // so asynchronous TCP RST / TLS alerts never crash the process with uncaught 'error'.
+      sock.on('error', () => {});
       resolveSocket(sock);
     };
     const finishReject = (err: unknown) => {
@@ -1228,6 +1231,8 @@ async function openConnectTunnel(
       cleanupSignal();
       cleanupTimeout();
       cleanupTlsHandshakeListeners();
+      tlsSocket?.on('error', () => {});
+      tunnelSocket?.on('error', () => {});
       tlsSocket?.destroy();
       tunnelSocket?.destroy();
       connectReq?.socket?.destroy();
@@ -1352,6 +1357,9 @@ async function sendSingleProxiedHttpRequest(params: {
       reqHeaders['Connection'] = 'close';
     }
     const tlsSocket = await openConnectTunnel(proxyUrl, targetUrl, signal, tlsCa, timeoutMs);
+    if (tlsSocket.destroyed) {
+      throw new Error('Proxied TLS tunnel socket closed before HTTP request');
+    }
     const targetPort = targetUrl.port ? Number.parseInt(targetUrl.port, 10) : 443;
     const rawHost = targetUrl.hostname;
     const targetHost =
@@ -1366,11 +1374,15 @@ async function sendSingleProxiedHttpRequest(params: {
       const onTimeout = () => {
         finishReject(new Error(`Proxied HTTPS request timed out after ${timeoutMs}ms`));
       };
+      const onTlsSocketError = (err: Error) => {
+        finishReject(err);
+      };
       const cleanupTimeout = () => {
         req?.setTimeout(0);
         req?.off('timeout', onTimeout);
         tlsSocket.setTimeout(0);
         tlsSocket.off('timeout', onTimeout);
+        tlsSocket.off('error', onTlsSocketError);
       };
       const finishResolve = (value: Response) => {
         if (settled) return;
@@ -1388,6 +1400,8 @@ async function sendSingleProxiedHttpRequest(params: {
         tlsSocket.destroy();
         rejectResp(err);
       };
+
+      tlsSocket.on('error', onTlsSocketError);
 
       req = http.request(
         {
@@ -1629,6 +1643,12 @@ export function createProxyFetch(options?: ProxyFetchFactoryOptions): typeof glo
       return await getDirectFetch()(input, init);
     }
 
+    const unbracketHost = (hostname: string): string => {
+      const low = hostname.toLowerCase();
+      return low.startsWith('[') && low.endsWith(']') ? low.slice(1, -1) : low;
+    };
+    const initialIsLoopback = isMandatoryLoopbackHost(unbracketHost(currentUrl.hostname));
+
     let currentMethod = method;
     let currentHeaders = { ...headers };
     let currentBody = await serializeRequestBody(bodyInit, currentHeaders);
@@ -1687,6 +1707,10 @@ export function createProxyFetch(options?: ProxyFetchFactoryOptions): typeof glo
       const nextUrl = new URL(location, currentUrl);
       if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
         throw new TypeError(`Unsupported redirect protocol: ${nextUrl.protocol}`);
+      }
+      const nextHostUnbracketed = unbracketHost(nextUrl.hostname);
+      if (!initialIsLoopback && isMandatoryLoopbackHost(nextHostUnbracketed)) {
+        throw new TypeError(`Blocked redirect to loopback host: ${nextUrl.hostname}`);
       }
       if (nextUrl.origin !== currentUrl.origin) {
         deleteHeaderCaseInsensitive(currentHeaders, 'authorization');

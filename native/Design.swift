@@ -138,6 +138,7 @@ enum Design {
     static let chartTooltipBorder = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor.white.withAlphaComponent(0.18) : NSColor.black.withAlphaComponent(0.12) }
 
     static func isInPopover(_ view: NSView?) -> Bool {
+        if view?.window?.className.contains("Popover") == true { return true }
         var cur = view?.superview
         while let v = cur {
             if let vev = v as? NSVisualEffectView, vev.material == .popover { return true }
@@ -540,9 +541,9 @@ enum Design {
                 field.drawsBackground = false
                 field.focusRingType = .none
                 field.cell?.focusRingType = .none
-            }
-            if !field.constraints.contains(where: { $0.identifier == "design-input-height" }) {
-                let height = field.heightAnchor.constraint(greaterThanOrEqualToConstant: 28); height.identifier = "design-input-height"; height.isActive = true
+                if !field.constraints.contains(where: { $0.identifier == "design-input-height" }) {
+                    let height = field.heightAnchor.constraint(greaterThanOrEqualToConstant: 28); height.identifier = "design-input-height"; height.isActive = true
+                }
             }
 
         }
@@ -570,17 +571,33 @@ final class MetricCardBox: NSBox {
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { hoverMotion.cancel() }
+        if window == nil {
+            hoverMotion.cancel()
+            if hovered { hovered = false }
+            hoverMotion.cancel()
+            hoverProgress = 0
+            borderColor = Design.border
+            chevronView?.contentTintColor = Design.dynamicAlpha(Design.secondary, 0.55)
+            needsDisplay = true
+        }
     }
     var hovered = false {
         didSet {
             guard oldValue != hovered, clickTarget != nil, clickAction != nil else { return }
+            guard window != nil else {
+                hoverMotion.cancel()
+                hoverProgress = 0
+                borderColor = Design.border
+                chevronView?.contentTintColor = Design.dynamicAlpha(Design.secondary, 0.55)
+                needsDisplay = true
+                return
+            }
             let target: CGFloat = hovered ? 1.0 : 0.0
             hoverMotion.animate(in: self, from: hoverProgress, to: target, curve: .hover, threshold: 0.04) { [weak self] val in
                 guard let self else { return }
                 self.hoverProgress = val
-                self.borderColor = val > 0.02 ? Design.blue.withAlphaComponent(0.12 + 0.36 * val) : Design.border
-                self.chevronView?.contentTintColor = val > 0.5 ? Design.blue : Design.secondary.withAlphaComponent(0.55)
+                self.borderColor = val > 0.02 ? Design.dynamicAlpha(Design.blue, 0.12 + 0.36 * val) : Design.border
+                self.chevronView?.contentTintColor = val > 0.5 ? Design.blue : Design.dynamicAlpha(Design.secondary, 0.55)
                 self.needsDisplay = true
             }
         }
@@ -657,6 +674,11 @@ final class MetricCardBox: NSBox {
             return
         }
         super.keyDown(with: event)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -756,12 +778,20 @@ func compactMetric(_ title: String, value: NSTextField, detail: NSTextField, act
     badgeBox.cornerRadius = 6
     badgeBox.fillColor = NSColor(name: nil) { app in
         let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return badgeTint.withAlphaComponent(isDark ? 0.18 : 0.10)
+        var resolved = badgeTint
+        app.performAsCurrentDrawingAppearance {
+            resolved = badgeTint.withAlphaComponent(isDark ? 0.18 : 0.10)
+        }
+        return resolved
     }
     badgeBox.borderWidth = 0.5
     badgeBox.borderColor = NSColor(name: nil) { app in
         let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return badgeTint.withAlphaComponent(isDark ? 0.30 : 0.16)
+        var resolved = badgeTint
+        app.performAsCurrentDrawingAppearance {
+            resolved = badgeTint.withAlphaComponent(isDark ? 0.30 : 0.16)
+        }
+        return resolved
     }
     badgeBox.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
@@ -791,7 +821,7 @@ func compactMetric(_ title: String, value: NSTextField, detail: NSTextField, act
     var chevron: NSImageView?
     var headerItems: [NSView] = [headingGroup, flexibleSpace(), statusBadge]
     if target != nil && onClick != nil {
-        let icon = symbol("chevron.right", size: 10, color: Design.secondary.withAlphaComponent(0.55))
+        let icon = symbol("chevron.right", size: 10, color: Design.dynamicAlpha(Design.secondary, 0.55))
         icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         chevron = icon
         headerItems.append(icon)

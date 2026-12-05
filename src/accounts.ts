@@ -1,13 +1,10 @@
 import { applicationTarget, type ApplicationTarget } from './application-target.js';
 import { bt } from './i18n.js';
 import { resolveOutboundFetch } from './proxy.js';
-import { inspectBundle } from './discovery.js';
-import { readFileSync, statSync } from 'node:fs';
-import { lstat, mkdir, readFile, readdir, rmdir, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { lstat, mkdir, readFile, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { homedir } from 'node:os';
 import { atomicJson, commitAccountAndIndex, recoverAccountCommit, commitFileSet, recoverFileSet, sanitizeError } from './files.js';
 import { ReentrantMutex } from './mutex.js';
@@ -31,8 +28,6 @@ import {
   defaultAppSupportDir,
   defaultGravityBoxStateDir,
   isOwnedByCurrentUser,
-  isWindows,
-  lsInspect,
   pathsEqual,
   unlinkWithRetry,
 } from './platform/index.js';
@@ -42,6 +37,8 @@ import {
   cloudOriginFromCommand,
   cloudProviderContextFromCommand,
   extractTopicDataString,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   localRpcFetch,
   mergeSubscriptionTier,
   probeLiveLanguageServerOnce,
@@ -107,10 +104,6 @@ import {
   type TokenData,
 } from './account-quota.js';
 import {
-  CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
-  QUOTA_API_ENDPOINTS,
-  QUOTA_SUMMARY_ENDPOINTS,
-  fetchCloudQuotaForAccount,
   getGoogleClientId,
   getGoogleClientSecret,
 } from './account-cloud.js';
@@ -128,6 +121,8 @@ export {
   CloudQuotaAuthorityError,
   cloudOriginFromCommand,
   cloudProviderContextFromCommand,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   localRpcFetch,
   mergeSubscriptionTier,
   validCachedCloudProviderContext,
@@ -175,14 +170,16 @@ export {
   type StandbyRefreshMode,
   type StandbyRefreshStatus,
   type TokenData,
-  CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
-  QUOTA_API_ENDPOINTS,
-  QUOTA_SUMMARY_ENDPOINTS,
   getGoogleClientId,
   getGoogleClientSecret,
 };
 
-const execFileAsync = promisify(execFile);
+class AutoRefreshCancelledError extends Error {
+  constructor() {
+    super('auto refresh cancelled');
+    this.name = 'AutoRefreshCancelledError';
+  }
+}
 
 export class AccountsManager {
   private target: ApplicationTarget;
@@ -192,17 +189,18 @@ export class AccountsManager {
   private tombstonesPath: string;
   private reconciled = false;
   private dirReadyPromise: Promise<void> | null = null;
-  private inFlightRefreshes = new Map<string, Promise<Account>>();
+  private inFlightRefreshes = new Map<string, { promise: Promise<Account>; hasExternalCancellation: boolean; signal?: AbortSignal; shouldContinue?: () => boolean }>();
   private mutex = new ReentrantMutex();
   private liveProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
+  private identityProbeCache: { status: LiveLanguageServerStatus; expiresAt: number } | null = null;
+  private runtimeCacheEpoch = 0;
+  private liveProbeGeneration = 0;
   private inFlightProbe: Promise<LiveLanguageServerStatus | null> | null = null;
+  private inFlightIdentityProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private inFlightForceProbe: Promise<LiveLanguageServerStatus | null> | null = null;
   private probeLiveOnceOverride?: typeof probeLiveLanguageServerOnce;
-  private providerOverride?: CloudProviderContext;
-  private providerContextCache: { value: CloudProviderContext; expiresAt: number } | null = null;
-  private inFlightProviderContext: Promise<CloudProviderContext | null> | null = null;
   private indexCache: { mtimeMs: number; size: number; index: AccountIndex } | null = null;
-  private configStaleCache: { mtimeMs: number; size: number; refreshMinutes: number; staleSeconds: number } | null = null;
+  private configStaleCache: { raw: string; refreshMinutes: number; staleSeconds: number } | null = null;
   private accountCache = new Map<string, { mtimeMs: number; size: number; account: Account; digest: string; revision: string }>();
   private accountFileDigests = new WeakMap<Account, string>();
   private refreshSaveMeta = new WeakMap<Account, { expectedRefreshToken: string; isRefreshUpdate: boolean }>();
@@ -217,7 +215,6 @@ export class AccountsManager {
 
   constructor(private stateDir: string, options: { providerContext?: CloudProviderContext; target?: ApplicationTarget; probeLiveOnce?: typeof probeLiveLanguageServerOnce } = {}) {
     this.target = options.target ?? applicationTarget();
-    this.providerOverride=options.providerContext;
     this.probeLiveOnceOverride = options.probeLiveOnce;
     this.accountsDir = join(stateDir, 'accounts');
     this.indexPath = join(stateDir, 'accounts.json');
@@ -226,14 +223,15 @@ export class AccountsManager {
   }
 
   public invalidateRuntimeCaches(): void {
+    this.runtimeCacheEpoch += 1;
     this.liveProbeCache = null;
+    this.identityProbeCache = null;
     clearLiveEndpointCache();
     this.desktopEmailCache = null;
     this.vscdbEmailCache = null;
     this.indexCache = null;
     this.configStaleCache = null;
     this.accountCache.clear();
-    this.providerContextCache = null;
   }
 
   public getConfiguredQuotaRefreshMinutes(): number {
@@ -247,16 +245,16 @@ export class AccountsManager {
   private readConfiguredQuotaRefreshSettings(): { refreshMinutes: number; staleSeconds: number } {
     const configPath = join(this.stateDir, 'config.json');
     try {
-      const st = statSync(configPath);
-      if (this.configStaleCache && this.configStaleCache.mtimeMs === st.mtimeMs && this.configStaleCache.size === st.size) {
+      const raw = readFileSync(configPath, 'utf8');
+      if (this.configStaleCache && this.configStaleCache.raw === raw) {
         return this.configStaleCache;
       }
-      const parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+      const parsed = JSON.parse(raw);
       const rawMins = typeof parsed?.quotaRefreshMinutes === 'number' && Number.isFinite(parsed.quotaRefreshMinutes)
         ? Math.floor(parsed.quotaRefreshMinutes)
         : 0;
       const staleSeconds = resolveQuotaStaleSeconds(rawMins);
-      const next = { mtimeMs: st.mtimeMs, size: st.size, refreshMinutes: rawMins, staleSeconds };
+      const next = { raw, refreshMinutes: rawMins, staleSeconds };
       this.configStaleCache = next;
       return next;
     } catch {
@@ -269,58 +267,13 @@ export class AccountsManager {
     if (this.target.channel !== target.channel || this.target.appPath !== target.appPath) {
       this.invalidateRuntimeCaches();
       this.inFlightProbe = null;
-      this.inFlightProviderContext = null;
+      this.inFlightForceProbe = null;
     }
     this.target = target;
   }
 
   public getTarget(): ApplicationTarget {
     return this.target;
-  }
-
-  private async resolveProviderContext(fetchImpl: typeof fetch): Promise<CloudProviderContext | null> {
-    if(this.providerOverride)return this.providerOverride;
-    // Injected transports use explicit fixtures; production follows the signed desktop instance.
-    if(fetchImpl!==globalThis.fetch)return null;
-    const now=Date.now();
-    if(this.providerContextCache&&now<this.providerContextCache.expiresAt)return this.providerContextCache.value;
-    if(this.inFlightProviderContext)return await this.inFlightProviderContext;
-    const task=(async():Promise<CloudProviderContext>=>{
-      const candidate = this.target;
-      let lines: string[] = [];
-      if (isWindows()) {
-        try {
-          const procs = await lsInspect();
-          lines = procs.map((p) => p.cmdLine.trim()).filter(Boolean);
-        } catch {
-          lines = [];
-        }
-      } else {
-        const text=(await execFileAsync('/bin/ps',['-ax','-ww','-o','args='],{timeout:3000})).stdout;
-        lines = text.split('\n').map(line => line.trim());
-      }
-      let version = '';
-      try {
-        version = (await inspectBundle(candidate.appPath)).version;
-      } catch {}
-      const context = lines.map(line => cloudProviderContextFromCommand(line, version, candidate)).find(Boolean);
-      const providerCachePath = join(this.stateDir, 'quota-provider-stable.json');
-      if (context) {
-        await atomicJson(providerCachePath, context);
-        this.providerContextCache = { value: context, expiresAt: Date.now() + 15000 };
-        return context;
-      }
-      try {
-        const cached = JSON.parse(await readFile(providerCachePath, 'utf8')) as CloudProviderContext;
-        if (validCachedCloudProviderContext(cached, version, candidate)) {
-          this.providerContextCache = { value: cached, expiresAt: Date.now() + 15000 };
-          return cached;
-        }
-      } catch {}
-      throw new CloudQuotaAuthorityError(bt('accounts.err.provider_unverified'));
-    })();
-    this.inFlightProviderContext=task;
-    try{return await task;}finally{this.inFlightProviderContext=null;}
   }
 
   /**
@@ -370,7 +323,13 @@ export class AccountsManager {
         try { changes = JSON.parse(await readFile(journal, 'utf8')).changes; }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
         const accountPaths = (await readdir(this.accountsDir)).filter(name => /^[a-zA-Z0-9_-]+\.json$/.test(name)).map(name => join(this.accountsDir, name));
-        for (const change of changes ?? []) if (typeof change.path === 'string' && change.path.startsWith(this.accountsDir + '/') && /^[a-zA-Z0-9_-]+\.json$/.test(change.path.slice(this.accountsDir.length+1))) accountPaths.push(change.path);
+        for (const change of changes ?? []) {
+          if (typeof change.path !== 'string') continue;
+          const base = basename(change.path.replaceAll('\\', '/'));
+          if (/^[a-zA-Z0-9_-]+\.json$/.test(base) && pathsEqual(change.path, join(this.accountsDir, base))) {
+            accountPaths.push(change.path);
+          }
+        }
         await recoverFileSet(journal, [this.indexPath, this.tombstonesPath, ...accountPaths]);
         this.indexCache = null;
         this.accountCache.clear();
@@ -544,7 +503,7 @@ export class AccountsManager {
 
   private async peekAccountEntry(id: string): Promise<{ account: Account; digest: string; revision: string } | null> {
     await this.init();
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
     const filePath = join(this.accountsDir, `${id}.json`);
     try {
       const st = await lstat(filePath);
@@ -582,7 +541,7 @@ export class AccountsManager {
     account: Account,
     options?: { expectedRefreshToken?: string; expectedFileDigest?: string; isRefreshUpdate?: boolean }
   ): Promise<void> {
-    if (!/^[a-zA-Z0-9_-]+$/.test(account.id)) throw new CodedAccountError('invalid_id', bt('accounts.err.invalid_id'));
+    if (typeof account?.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(account.id)) throw new CodedAccountError('invalid_id', bt('accounts.err.invalid_id'));
     await this.init();
 
     return this.withWriteLock(async () => {
@@ -702,7 +661,7 @@ export class AccountsManager {
       const hasDiskQuota = Boolean(
         diskAccount.quota && Array.isArray(diskAccount.quota.models) && diskAccount.quota.models.length > 0
       );
-      if (hasDiskQuota && remoteStamp > 0 && remoteStamp < diskStamp) {
+      if (hasDiskQuota && diskStamp > 0 && (!Number.isFinite(remoteStamp) || remoteStamp <= 0 || remoteStamp < diskStamp)) {
         return diskAccount;
       }
       const hasErrorToClear = Boolean(diskAccount.quota_refresh_error || diskAccount.quota_refresh_error_code);
@@ -736,10 +695,16 @@ export class AccountsManager {
         groups.length > 0 &&
         missingWindows.length === 0
       );
+      const obsValues = [
+        ...groups.map(g => g.observed_at),
+        ...staleGroups.map(sg => sg.observed_at),
+      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
       const effectiveLastUpdated =
-        freshGroups.length === 0 && typeof oldQuota?.last_updated === 'number' && oldQuota.last_updated > 0
-          ? oldQuota.last_updated
-          : remoteQuota.last_updated;
+        staleGroups.length > 0 && obsValues.length > 0
+          ? Math.floor(Math.min(...obsValues))
+          : freshGroups.length === 0 && typeof oldQuota?.last_updated === 'number' && oldQuota.last_updated > 0
+            ? oldQuota.last_updated
+            : remoteQuota.last_updated;
       const mergedQuota: QuotaData = {
         ...remoteQuota,
         last_updated: effectiveLastUpdated,
@@ -839,9 +804,10 @@ export class AccountsManager {
     return this.withWriteLock(async () => {
       const index = await this.loadIndex();
       const email = String(data.email ?? data.token?.email ?? data.id_token_email ?? '').trim();
-      const existingSummary = index.accounts.find(
-        a => (email && a.email.toLowerCase() === email.toLowerCase()) || (data.id && a.id === data.id)
-      );
+      const emailLower = email.toLowerCase();
+      const byEmail = emailLower ? index.accounts.find(a => a.email.toLowerCase() === emailLower) : undefined;
+      const byId = data.id ? index.accounts.find(a => a.id === data.id) : undefined;
+      const existingSummary = byEmail ?? (!emailLower ? byId : undefined);
 
       let account: Account;
       if (data.id && !/^[a-zA-Z0-9_-]+$/.test(String(data.id))) throw new Error(bt('accounts.err.invalid_id'));
@@ -933,7 +899,7 @@ export class AccountsManager {
       } else {
         if (!refreshToken) throw new CodedAccountError('missing_refresh_token', bt('accounts.err.missing_refresh_token'));
         if (!email) throw new CodedAccountError('missing_email', bt('accounts.err.missing_email'));
-        const id = data.id || randomUUID();
+        const id = (data.id && !byId) ? String(data.id) : randomUUID();
         const resolvedExpiryTs = explicitExpiryTs !== undefined
           ? explicitExpiryTs
           : now + (expiresIn ?? 3600);
@@ -1114,6 +1080,7 @@ export class AccountsManager {
       const clearedEmails = new Set<string>();
       const clearedIds = new Set<string>();
       const touchedEmailStatus = new Map<string, boolean>();
+      let tombstones = await this.loadTombstones();
 
       for (const { source, data } of rawRecords) {
         if (!data || typeof data !== 'object') {
@@ -1177,23 +1144,36 @@ export class AccountsManager {
         let toSave: Account;
         if (existing && existingSummary) {
           const refreshTokenChanged = refreshToken !== existing.token.refresh_token;
-          const nextAccessToken = rawAccess !== undefined
+          const candidateAccess = rawAccess !== undefined
             ? accessToken
             : (refreshTokenChanged ? 'pending_refresh' : existing.token.access_token);
           const forceResetExpiry =
-            nextAccessToken === 'pending_refresh' &&
+            candidateAccess === 'pending_refresh' &&
             explicitExpiryTs === undefined &&
             expiresIn === undefined;
-          const resolvedExpiryTs = forceResetExpiry
+          const candidateExpiryTs = forceResetExpiry
             ? 0
             : explicitExpiryTs !== undefined
               ? explicitExpiryTs
               : (expiresIn !== undefined ? now + expiresIn : existing.token.expiry_timestamp);
-          const resolvedExpiresIn = forceResetExpiry
-            ? 0
-            : explicitExpiryTs !== undefined
-              ? Math.max(0, explicitExpiryTs - now)
-              : (expiresIn ?? existing.token.expires_in);
+          const existingAccessValid = Boolean(
+            existing.token.access_token && existing.token.access_token !== 'pending_refresh'
+          );
+          const incomingAccessValid = Boolean(candidateAccess && candidateAccess !== 'pending_refresh');
+          const preserveExistingAccess =
+            !refreshTokenChanged &&
+            existingAccessValid &&
+            Number.isFinite(existing.token.expiry_timestamp) &&
+            (!incomingAccessValid || existing.token.expiry_timestamp > candidateExpiryTs);
+          const nextAccessToken = preserveExistingAccess ? existing.token.access_token : candidateAccess;
+          const resolvedExpiryTs = preserveExistingAccess ? existing.token.expiry_timestamp : candidateExpiryTs;
+          const resolvedExpiresIn = preserveExistingAccess
+            ? existing.token.expires_in
+            : (forceResetExpiry
+              ? 0
+              : explicitExpiryTs !== undefined
+                ? Math.max(0, explicitExpiryTs - now)
+                : (expiresIn ?? existing.token.expires_in));
           toSave = {
             ...existing,
             email: existing.email || email,
@@ -1263,6 +1243,13 @@ export class AccountsManager {
           imported += 1;
         }
 
+        if (tombstones.length > 0) {
+          const nextTombstones = tombstones.filter(item => item.id !== toSave.id && item.email.toLowerCase() !== emailKey);
+          if (nextTombstones.length !== tombstones.length) {
+            await atomicJson(this.tombstonesPath, nextTombstones);
+            tombstones = nextTombstones;
+          }
+        }
         const accountPath = join(this.accountsDir, `${toSave.id}.json`);
         await atomicJson(accountPath, toSave);
         this.accountCache.delete(toSave.id);
@@ -1343,19 +1330,32 @@ export class AccountsManager {
     }
     const resolvedPath = resolve(cleanPath);
     const resolvedStateDir = resolve(this.stateDir);
-    const relToState = relative(resolvedStateDir, resolvedPath).replaceAll('\\', '/');
-    if (
-      relToState === '' ||
-      (!relToState.startsWith('..') &&
-        !isAbsolute(relToState) &&
-        /^(?:accounts\.json|accounts(?:\/|\\|$)|config\.json|account-switch-|usage-|usage\.|remote[-_]|rate-locks|api_pricing\.json|pricing_sync_state\.json|live-ide-models\.json)/i.test(relToState))
-    ) {
+    const isCaseInsensitiveFs = process.platform === 'darwin' || process.platform === 'win32';
+    const isInsideStateDir = (candidatePath: string, stateRoot: string): boolean => {
+      const compareTarget = isCaseInsensitiveFs ? candidatePath.toLowerCase() : candidatePath;
+      const compareStateDir = isCaseInsensitiveFs ? stateRoot.toLowerCase() : stateRoot;
+      const relToState = relative(compareStateDir, compareTarget);
+      return (
+        relToState === '' ||
+        (relToState !== '..' &&
+          !relToState.startsWith('..' + sep) &&
+          !relToState.startsWith('../') &&
+          !isAbsolute(relToState))
+      );
+    };
+    if (isInsideStateDir(resolvedPath, resolvedStateDir)) {
       throw new Error(bt('accounts.export.err.invalid_path'));
     }
     const parentDir = dirname(resolvedPath);
     const parentInfo = await lstat(parentDir).catch(() => null);
     if (!parentInfo || !parentInfo.isDirectory() || parentInfo.isSymbolicLink() || !isOwnedByCurrentUser(parentInfo)) {
       throw new Error(bt('accounts.export.err.invalid_parent'));
+    }
+    const realParentDir = await realpath(parentDir).catch(() => parentDir);
+    const canonicalTarget = join(realParentDir, basename(resolvedPath));
+    const realStateDir = await realpath(resolvedStateDir).catch(() => resolvedStateDir);
+    if (isInsideStateDir(canonicalTarget, realStateDir)) {
+      throw new Error(bt('accounts.export.err.invalid_path'));
     }
     const existingInfo = await lstat(resolvedPath).catch((err: NodeJS.ErrnoException) => {
       if (err?.code === 'ENOENT') return null;
@@ -1448,7 +1448,7 @@ export class AccountsManager {
   }
 
   async deleteAccount(id: string): Promise<boolean> {
-    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error(bt('accounts.err.invalid_id'));
     await this.init();
     return this.withWriteLock(async () => {
       const index = await this.loadIndex();
@@ -1817,19 +1817,29 @@ export class AccountsManager {
   /**
    * 探测运行中的 Antigravity language_server 本地 RPC 端口与 CSRF Token (双接口免密联动)
    */
-  async probeLiveLanguageServer(fetchImpl: typeof fetch = globalThis.fetch, options: { forceRefresh?: boolean } = {}): Promise<LiveLanguageServerStatus | null> {
+  async probeLiveLanguageServer(fetchImpl: typeof fetch = globalThis.fetch, options: { forceRefresh?: boolean; identityOnly?: boolean } = {}): Promise<LiveLanguageServerStatus | null> {
     if (process.env.GRAVITYBOX_PROBE_LS === 'false') return null;
     const now = Date.now();
     const forceRefresh = options.forceRefresh === true;
-    if (fetchImpl === globalThis.fetch && !forceRefresh && this.liveProbeCache && now < this.liveProbeCache.expiresAt) {
-      return this.liveProbeCache.status;
+    const identityOnly = !forceRefresh && options.identityOnly === true;
+    if (fetchImpl === globalThis.fetch && !forceRefresh) {
+      if (this.liveProbeCache && now < this.liveProbeCache.expiresAt) {
+        return this.liveProbeCache.status;
+      }
+      if (identityOnly && this.identityProbeCache && now < this.identityProbeCache.expiresAt) {
+        return this.identityProbeCache.status;
+      }
     }
     if (fetchImpl === globalThis.fetch) {
-      const activeFlight = forceRefresh ? this.inFlightForceProbe : (this.inFlightForceProbe ?? this.inFlightProbe);
+      const activeFlight = forceRefresh
+        ? this.inFlightForceProbe
+        : identityOnly
+          ? (this.inFlightForceProbe ?? this.inFlightProbe ?? this.inFlightIdentityProbe)
+          : (this.inFlightForceProbe ?? this.inFlightProbe);
       if (activeFlight) return await activeFlight;
     }
 
-    const doProbe = () => (this.probeLiveOnceOverride ?? probeLiveLanguageServerOnce)(this.target, fetchImpl, options, {
+    const doProbe = () => (this.probeLiveOnceOverride ?? probeLiveLanguageServerOnce)(this.target, fetchImpl, { ...options, identityOnly }, {
       modelQuotaFromNormalized,
       groupToQuotaGroup,
     });
@@ -1838,16 +1848,29 @@ export class AccountsManager {
       return await doProbe();
     }
 
+    const startEpoch = this.runtimeCacheEpoch;
+    const startGen = ++this.liveProbeGeneration;
     const probePromise = doProbe();
     if (forceRefresh) this.inFlightForceProbe = probePromise;
+    else if (identityOnly) this.inFlightIdentityProbe = probePromise;
     else this.inFlightProbe = probePromise;
     try {
       const res = await probePromise;
-      this.liveProbeCache = res !== null ? { status: res, expiresAt: Date.now() + 5000 } : null;
+      if (this.runtimeCacheEpoch === startEpoch && (forceRefresh || startGen === this.liveProbeGeneration)) {
+        const entry = res !== null ? { status: res, expiresAt: Date.now() + 30_000 } : null;
+        if (identityOnly) {
+          this.identityProbeCache = entry;
+        } else {
+          this.liveProbeCache = entry;
+          this.identityProbeCache = entry;
+        }
+      }
       return res;
     } finally {
       if (forceRefresh) {
         if (this.inFlightForceProbe === probePromise) this.inFlightForceProbe = null;
+      } else if (identityOnly) {
+        if (this.inFlightIdentityProbe === probePromise) this.inFlightIdentityProbe = null;
       } else if (this.inFlightProbe === probePromise) {
         this.inFlightProbe = null;
       }
@@ -2173,25 +2196,31 @@ export class AccountsManager {
       && harvested.token.access_token !== 'pending_refresh'
       && harvested.token.expiry_timestamp > nowSec + 300,
     );
-    const hadMissingOAuthErr =
-      account.quota_refresh_error_code === 'missing_oauth_client'
-      || (typeof account.quota_refresh_error === 'string' && MISSING_OAUTH_CLIENT_PATTERN.test(account.quota_refresh_error.trim()));
-    const updated: Account = {
-      ...account,
-      token: {
-        ...account.token,
+    await this.init();
+    return this.withWriteLock(async () => {
+      const current = await this.getAccount(id);
+      if (!current || !current.email) return null;
+      if (current.email.trim().toLowerCase() !== account.email.trim().toLowerCase()) return null;
+      const latestExp = Number.isFinite(current.token?.expiry_timestamp) ? current.token.expiry_timestamp : 0;
+      if (harvested.token.expiry_timestamp <= latestExp + 60) return null;
+      current.token = {
+        ...current.token,
         ...harvested.token,
-        email: harvested.token.email || account.token.email || account.email,
-        project_id: harvested.token.project_id ?? account.token.project_id ?? null,
-        oauth_client_key: harvested.token.oauth_client_key ?? account.token.oauth_client_key ?? null,
-        id_token: harvested.token.id_token ?? account.token.id_token ?? null,
-      },
-      ...(hadMissingOAuthErr && hasUsableAccess
-        ? { quota_refresh_error: null, quota_refresh_error_code: null }
-        : {}),
-    };
-    await this.saveAccount(updated);
-    return (await this.getAccount(updated.id)) ?? updated;
+        email: harvested.token.email || current.token.email || current.email,
+        project_id: harvested.token.project_id ?? current.token.project_id ?? null,
+        oauth_client_key: harvested.token.oauth_client_key ?? current.token.oauth_client_key ?? null,
+        id_token: harvested.token.id_token ?? current.token.id_token ?? null,
+      };
+      const curHadMissing =
+        current.quota_refresh_error_code === 'missing_oauth_client'
+        || (typeof current.quota_refresh_error === 'string' && MISSING_OAUTH_CLIENT_PATTERN.test(current.quota_refresh_error.trim()));
+      if (curHadMissing && hasUsableAccess) {
+        current.quota_refresh_error = null;
+        current.quota_refresh_error_code = null;
+      }
+      await this.saveAccount(current);
+      return (await this.getAccount(current.id)) ?? current;
+    });
   }
 
   /**
@@ -2248,8 +2277,9 @@ export class AccountsManager {
         const resolvedTier = mergeSubscriptionTier(liveQuota.subscription_tier, old.subscription_tier, {
           allowFreeDowngrade: liveGroupsOk,
         });
+        const freshGroups = normalizeStoredGroups(liveQuota.quota_groups, liveQuota.last_updated, 'live');
         const { groups, staleGroups } = mergeGroupsWithPrevious(
-          normalizeStoredGroups(liveQuota.quota_groups, liveQuota.last_updated, 'live'),
+          freshGroups,
           normalizeStoredGroups(old.quota_groups, old.last_updated ?? liveQuota.last_updated),
           Date.now()
         );
@@ -2262,8 +2292,19 @@ export class AccountsManager {
         );
         const staleSeconds = this.getConfiguredQuotaStaleSeconds();
         const baseState = this.getAccountQuotaOverview({ quota: { ...liveQuota, subscription_tier: resolvedTier } }).refreshState;
+        const obsValues = [
+          ...groups.map(g => g.observed_at),
+          ...staleGroups.map(sg => sg.observed_at),
+        ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+        const effectiveLastUpdated =
+          staleGroups.length > 0 && obsValues.length > 0
+            ? Math.floor(Math.min(...obsValues))
+            : freshGroups.length === 0 && typeof old.last_updated === 'number' && old.last_updated > 0
+              ? old.last_updated
+              : liveQuota.last_updated;
         account.quota = {
           ...liveQuota,
+          last_updated: effectiveLastUpdated,
           subscription_tier: resolvedTier,
           source: 'live',
           models: applyFamilyWindows(models, familyWindowsFromGroups(groups, Date.now(), staleSeconds)).map(modelQuotaFromNormalized),
@@ -2328,50 +2369,113 @@ export class AccountsManager {
   async refreshQuota(
     id?: string,
     fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-    options?: { signal?: AbortSignal }
+    options?: { signal?: AbortSignal; shouldContinue?: () => boolean }
   ): Promise<Account> {
+    const checkContinue = () => {
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        throw new AutoRefreshCancelledError();
+      }
+    };
     options?.signal?.throwIfAborted();
+    checkContinue();
     const index = await this.loadIndex();
+    options?.signal?.throwIfAborted();
+    checkContinue();
     const targetId = id || index.current_account_id;
     if (!targetId) {
       throw new Error(bt('accounts.err.no_target_id'));
     }
 
-    const inFlight = this.inFlightRefreshes.get(targetId);
-    if (inFlight) {
-      const sig = options?.signal;
-      if (!sig) return await inFlight;
-      return await new Promise<Account>((resolve, reject) => {
-        const onAbort = () => reject(sig.reason instanceof Error ? sig.reason : new DOMException('Aborted', 'AbortError'));
-        if (sig.aborted) {
-          onAbort();
-          return;
-        }
-        sig.addEventListener('abort', onAbort, { once: true });
-        inFlight.then(
-          val => {
-            sig.removeEventListener('abort', onAbort);
-            resolve(val);
-          },
-          err => {
-            sig.removeEventListener('abort', onAbort);
-            reject(err);
+    let inFlight = this.inFlightRefreshes.get(targetId);
+    while (inFlight) {
+      const currentInFlight = inFlight;
+      checkContinue();
+      try {
+        const sig = options?.signal;
+        if (!sig) return await currentInFlight.promise;
+        return await new Promise<Account>((resolve, reject) => {
+          const onAbort = () => reject(sig.reason instanceof Error ? sig.reason : new DOMException('Aborted', 'AbortError'));
+          if (sig.aborted) {
+            onAbort();
+            return;
           }
-        );
-      });
+          sig.addEventListener('abort', onAbort, { once: true });
+          currentInFlight.promise.then(
+            val => {
+              sig.removeEventListener('abort', onAbort);
+              resolve(val);
+            },
+            err => {
+              sig.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        });
+      } catch (error) {
+        options?.signal?.throwIfAborted();
+        checkContinue();
+        const isCancelledError =
+          error instanceof AutoRefreshCancelledError
+          || (error instanceof Error && error.name === 'AbortError')
+          || Boolean(currentInFlight.signal?.aborted)
+          || Boolean(currentInFlight.shouldContinue && !currentInFlight.shouldContinue());
+        if (currentInFlight.hasExternalCancellation && isCancelledError) {
+          if (this.inFlightRefreshes.get(targetId) === currentInFlight) {
+            this.inFlightRefreshes.delete(targetId);
+          }
+          inFlight = this.inFlightRefreshes.get(targetId);
+          continue;
+        }
+        throw error;
+      }
     }
 
+    const refreshTracker: { expectedRefresh?: string } = {};
+    const saveFencedErrorState = async (acc: Account) => {
+      try {
+        await this.saveRefreshedAccount(acc, refreshTracker.expectedRefresh);
+      } catch (saveErr) {
+        const saveCode = accountErrorCode(saveErr);
+        if (saveCode !== 'credentials_updated' && saveCode !== 'removed_stop_refresh') {
+          throw saveErr;
+        }
+      }
+    };
     const job = (async () => {
       try {
         options?.signal?.throwIfAborted();
-        const account = await this.refreshQuotaFromProvider(targetId, fetchImpl, options?.signal);
+        checkContinue();
+        const initialAccount = await this.getAccount(targetId);
+        refreshTracker.expectedRefresh = initialAccount?.token?.refresh_token;
+        options?.signal?.throwIfAborted();
+        checkContinue();
+        const account = await this.refreshQuotaFromProvider(
+          targetId,
+          fetchImpl,
+          options?.signal,
+          refreshTracker,
+          options?.shouldContinue,
+        );
         options?.signal?.throwIfAborted();
         return account;
       } catch (error) {
         // 取消是用户意图，不是网络故障：不得把取消写成 quota_refresh_error，也不得落盘任何中间 token/配额。
-        if (options?.signal?.aborted) throw error;
+        if (options?.signal?.aborted) {
+          throw options.signal.reason instanceof Error
+            ? options.signal.reason
+            : new DOMException('Aborted', 'AbortError');
+        }
+        if (error instanceof AutoRefreshCancelledError) throw error;
+        if (options?.shouldContinue && !options.shouldContinue()) throw error;
+        const errCode = accountErrorCode(error);
+        if (errCode === 'credentials_updated' || errCode === 'deleted_stop_refresh' || errCode === 'removed_stop_refresh') {
+          throw error;
+        }
         const account = await this.getAccount(targetId);
         if (account) {
+          if (refreshTracker.expectedRefresh !== undefined && account.token.refresh_token !== refreshTracker.expectedRefresh) {
+            throw error;
+          }
           if(error instanceof CloudQuotaAuthorityError && account.quota?.source!=='live') {
             if(account.quota && ((account.quota.models?.length ?? 0) > 0 || (account.quota.quota_groups?.length ?? 0) > 0)) {
               const rejectedDir = join(this.stateDir, 'quota-rejected');
@@ -2387,7 +2491,6 @@ export class AccountsManager {
             }
             account.quota={models:[],quota_groups:[],last_updated:0,is_forbidden:false,subscription_tier:account.quota?.subscription_tier,model_forwarding_rules:{},source:'cloud',quota_warnings:['UNVERIFIED_CLOUD_SCOPE: '+error.message]};
           }
-          const errCode = accountErrorCode(error);
           if (errCode === 'missing_oauth_client') {
             const isActiveLiveError =
               error instanceof Error && error.message === bt('account_cloud.err.missing_oauth_client_active_live');
@@ -2399,7 +2502,7 @@ export class AccountsManager {
                 account.token?.id_token,
               ]);
               account.quota_refresh_error_code = errCode;
-              await this.saveRefreshedAccount(account);
+              await saveFencedErrorState(account);
             } else {
               const hadMissingOAuthErr =
                 account.quota_refresh_error_code === 'missing_oauth_client'
@@ -2408,7 +2511,7 @@ export class AccountsManager {
               if (hadMissingOAuthErr) {
                 account.quota_refresh_error = null;
                 account.quota_refresh_error_code = null;
-                await this.saveRefreshedAccount(account);
+                await saveFencedErrorState(account);
               }
             }
             throw error;
@@ -2420,55 +2523,83 @@ export class AccountsManager {
             account.token?.id_token,
           ]);
           account.quota_refresh_error_code = errCode;
-          await this.saveRefreshedAccount(account);
+          await saveFencedErrorState(account);
         }
         throw error;
       }
     })();
 
-    this.inFlightRefreshes.set(targetId, job);
+    const inFlightEntry = {
+      promise: job,
+      hasExternalCancellation: Boolean(options?.shouldContinue || options?.signal),
+      signal: options?.signal,
+      shouldContinue: options?.shouldContinue,
+    };
+    this.inFlightRefreshes.set(targetId, inFlightEntry);
     try {
       return await job;
     } finally {
-      this.inFlightRefreshes.delete(targetId);
+      if (this.inFlightRefreshes.get(targetId) === inFlightEntry) {
+        this.inFlightRefreshes.delete(targetId);
+      }
     }
   }
 
-  private async refreshQuotaFromProvider(id: string | undefined, fetchImpl: typeof globalThis.fetch, signal?: AbortSignal): Promise<Account> {
+  private async refreshQuotaFromProvider(
+    id: string | undefined,
+    fetchImpl: typeof globalThis.fetch,
+    signal?: AbortSignal,
+    refreshTracker?: { expectedRefresh?: string },
+    shouldContinue?: () => boolean
+  ): Promise<Account> {
+    const checkContinue = () => {
+      if (shouldContinue && !shouldContinue()) {
+        throw new AutoRefreshCancelledError();
+      }
+    };
     signal?.throwIfAborted();
+    checkContinue();
     const index = await this.loadIndex();
+    signal?.throwIfAborted();
+    checkContinue();
     const targetId = id || index.current_account_id;
     if (!targetId) throw new Error(bt('accounts.err.no_target_id'));
     const account = await this.getAccount(targetId);
     if (!account) throw new Error(bt('accounts.err.not_found_by_id', { id: targetId }));
+    if (refreshTracker && refreshTracker.expectedRefresh === undefined) {
+      refreshTracker.expectedRefresh = account.token?.refresh_token;
+    }
 
-    // 1) 本机 live 优先：仅当邮箱严格匹配且返回模型记录时采用（不跨账号借数据）。
-    // 若 RetrieveUserQuotaSummary 超时/失败导致 quota_groups 为空，且账号具备 refresh_token，则回退云端接口补全分组。
+    // 纯本地官方进程路径：仅读取当前运行中 Antigravity language_server（严格校验邮箱匹配，不回退云端私有接口）。
     signal?.throwIfAborted();
-    const lsStatus = await this.probeLiveLanguageServer(fetchImpl, {forceRefresh:true});
+    checkContinue();
+    const lsStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true });
     signal?.throwIfAborted();
+    checkContinue();
     const liveSummaryFailed = lsStatus?.quota?.refresh_state?.endpointsAttempted?.includes('live:RetrieveUserQuotaSummary') === true
       && lsStatus.quota.refresh_state?.endpointsSucceeded?.includes('live:RetrieveUserQuotaSummary') !== true
       && (lsStatus.quota.quota_groups?.length ?? 0) === 0;
-    const hasExpiredLiveWindow = hasExpiredQuotaWindow(lsStatus?.quota, Date.now());
     const emailMatchedLive = Boolean(
       lsStatus && account.email && lsStatus.email &&
       lsStatus.email.trim().toLowerCase() === account.email.trim().toLowerCase() &&
       (lsStatus.quota.models?.length ?? 0) > 0
     );
-    const canFallbackToCloud = (liveSummaryFailed || hasExpiredLiveWindow) && Boolean(account.token?.refresh_token);
 
-    const persistLiveResult = async (): Promise<Account> => {
+    if (emailMatchedLive) {
       const fresh = lsStatus!.quota;
       const old = account.quota;
-      const allowFreeDowngrade = lsStatus!.accountType !== 'enterprise_vertex' && !liveSummaryFailed;
+      const allowFreeDowngrade =
+        lsStatus!.accountType !== 'enterprise_vertex'
+        && !liveSummaryFailed
+        && lsStatus!.quota.refresh_state?.complete === true;
       const resolvedTier = mergeSubscriptionTier(fresh.subscription_tier, old?.subscription_tier, {
         allowFreeDowngrade,
       });
       const freshWithTier: QuotaData = { ...fresh, subscription_tier: resolvedTier };
       const freshState = this.getAccountQuotaOverview({ quota: freshWithTier }).refreshState;
+      const freshGroups = normalizeStoredGroups(fresh.quota_groups, fresh.last_updated, 'live');
       const { groups, staleGroups } = mergeGroupsWithPrevious(
-        normalizeStoredGroups(fresh.quota_groups, fresh.last_updated, 'live'),
+        freshGroups,
         normalizeStoredGroups(old?.quota_groups, old?.last_updated ?? fresh.last_updated), Date.now());
       const { models, carriedCount } = mergeModelsWithPrevious(
         fresh.models.map(model => normalizedModelFromStored(model, 'live')),
@@ -2476,7 +2607,17 @@ export class AccountsManager {
       const missingWindows = groups.flatMap(group => group.buckets.filter(bucket => bucket.stale)
         .map(bucket => ({ family: group.family, window: bucket.window })));
       const staleSeconds = this.getConfiguredQuotaStaleSeconds();
-      account.quota = { ...freshWithTier, source: 'live',
+      const obsValues = [
+        ...groups.map(g => g.observed_at),
+        ...staleGroups.map(sg => sg.observed_at),
+      ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      const effectiveLastUpdated =
+        staleGroups.length > 0 && obsValues.length > 0
+          ? Math.floor(Math.min(...obsValues))
+          : freshGroups.length === 0 && typeof old?.last_updated === 'number' && old.last_updated > 0
+            ? old.last_updated
+            : fresh.last_updated;
+      account.quota = { ...freshWithTier, last_updated: effectiveLastUpdated, source: 'live',
         models: applyFamilyWindows(models, familyWindowsFromGroups(groups, Date.now(), staleSeconds)).map(modelQuotaFromNormalized),
         quota_groups: groups.map(groupToQuotaGroup),
         ...(staleGroups.length ? { stale_groups: staleGroups } : {}),
@@ -2486,7 +2627,7 @@ export class AccountsManager {
       account.quota_refresh_error = null;
       account.quota_refresh_error_code = null;
       if (lsStatus!.name && !account.name) account.name = lsStatus!.name;
-      const expectedRefresh = account.token.refresh_token;
+      const expectedRefresh = refreshTracker?.expectedRefresh ?? account.token.refresh_token;
       try {
         const harvested = await this.harvestActiveSessionTokenIfMatched(account.email);
         const currentExp = Number.isFinite(account.token?.expiry_timestamp) ? account.token.expiry_timestamp : 0;
@@ -2507,98 +2648,56 @@ export class AccountsManager {
         }
       } catch {}
       signal?.throwIfAborted();
+      checkContinue();
       await this.saveRefreshedAccount(account, expectedRefresh, signal);
+      if (refreshTracker) refreshTracker.expectedRefresh = account.token.refresh_token;
       return account;
-    };
-
-    if (emailMatchedLive && !canFallbackToCloud) {
-      return await persistLiveResult();
     }
 
-    if (emailMatchedLive && hasExpiredLiveWindow && !liveSummaryFailed) {
-      try {
-        const providerContext = await this.resolveProviderContext(fetchImpl);
-        await fetchCloudQuotaForAccount({
-          account,
-          providerContext,
-          fetchImpl,
-          signal,
-          onTokenRefreshed: (acc, prevRefresh) => this.saveRefreshedAccount(acc, prevRefresh, signal),
-        });
-        await this.saveRefreshedAccount(account, account.token.refresh_token, signal);
-        return account;
-      } catch (cloudErr) {
-        if (signal?.aborted) throw cloudErr;
-        return await persistLiveResult();
-      }
+    if (!account.token?.refresh_token) {
+      throw new CodedAccountError('missing_refresh_token', bt('account_cloud.err.missing_refresh_token'));
     }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const needTokenRefresh =
-      !account.token?.access_token
-      || account.token.access_token === 'pending_refresh'
-      || !Number.isFinite(account.token.expiry_timestamp)
-      || account.token.expiry_timestamp - nowSec < 300;
-    if (needTokenRefresh && fetchImpl === globalThis.fetch && (!getGoogleClientId() || !getGoogleClientSecret())) {
-      if (!account.token?.refresh_token) {
-        throw new CodedAccountError('missing_refresh_token', bt('account_cloud.err.missing_refresh_token'));
-      }
-      if (!emailMatchedLive) {
-        const desktopEmail = await this.detectCurrentAntigravityEmail({ liveEmailHint: lsStatus?.email ?? null }).catch(() => null);
-        if (desktopEmail && account.email && desktopEmail.trim().toLowerCase() === account.email.trim().toLowerCase()) {
-          throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client_active_live'));
-        }
-      }
-      throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client'));
+    signal?.throwIfAborted();
+    checkContinue();
+    const desktopEmail = await this.detectCurrentAntigravityEmail({ liveEmailHint: lsStatus?.email ?? null }).catch(() => null);
+    signal?.throwIfAborted();
+    checkContinue();
+    if (desktopEmail && account.email && desktopEmail.trim().toLowerCase() === account.email.trim().toLowerCase()) {
+      throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client_active_live'));
     }
-
-    const providerContext=await this.resolveProviderContext(fetchImpl);
-    try {
-      await fetchCloudQuotaForAccount({
-        account,
-        providerContext,
-        fetchImpl,
-        signal,
-        onTokenRefreshed: (acc, prevRefresh) => this.saveRefreshedAccount(acc, prevRefresh, signal),
-      });
-    } catch (err) {
-      if (!emailMatchedLive && accountErrorCode(err) === 'missing_oauth_client') {
-        const desktopEmail = await this.detectCurrentAntigravityEmail({ liveEmailHint: lsStatus?.email ?? null }).catch(() => null);
-        if (desktopEmail && account.email && desktopEmail.trim().toLowerCase() === account.email.trim().toLowerCase()) {
-          throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client_active_live'));
-        }
-      }
-      throw err;
-    }
-    await this.saveRefreshedAccount(account, account.token.refresh_token, signal);
-    return account;
+    throw new CodedAccountError('missing_oauth_client', bt('account_cloud.err.missing_oauth_client'));
   }
 
   /**
-   * 刷新账号池所有可用账号的配额数据
+   * 刷新账号池当前在线（本机 live）账号配额，离线备用账号保留快照并在切换后自动更新
    */
   async refreshAllQuotas(
     fetchImpl: typeof globalThis.fetch = globalThis.fetch,
-    options?: { signal?: AbortSignal; onAccountUpdated?: (account: Account, done: number, total: number) => void }
+    options?: {
+      signal?: AbortSignal;
+      shouldContinue?: () => boolean;
+      onAccountUpdated?: (account: Account, done: number, total: number) => void;
+    }
   ): Promise<{ accounts: Account[]; failures: { id: string; message: string }[]; skippedStandby: number }> {
+    const canContinue = () => !options?.shouldContinue || options.shouldContinue();
     options?.signal?.throwIfAborted();
+    if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
     const index = await this.loadIndex();
+    options?.signal?.throwIfAborted();
+    if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
     const activeId = index.current_account_id;
     const enabledAccounts = index.accounts.filter(acc => !acc.disabled).sort((a, b) => {
       const aActive = a.id === activeId ? 1 : 0;
       const bActive = b.id === activeId ? 1 : 0;
       return bActive - aActive;
     });
-    const hasLocalOAuthClient = Boolean(getGoogleClientId() && getGoogleClientSecret());
     let liveEmailLower: string | null = null;
-    if (fetchImpl === globalThis.fetch && enabledAccounts.length > 0) {
-      if (!hasLocalOAuthClient) {
-        const liveStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true }).catch(() => null);
-        liveEmailLower = liveStatus?.email?.trim().toLowerCase() ?? null;
-      } else {
-        void this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true }).catch(() => null);
-      }
-      void this.resolveProviderContext(fetchImpl).catch(() => null);
+    if (enabledAccounts.length > 0) {
+      if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
+      const liveStatus = await this.probeLiveLanguageServer(fetchImpl, { forceRefresh: true }).catch(() => null);
+      options?.signal?.throwIfAborted();
+      if (!canContinue()) return { accounts: [], failures: [], skippedStandby: 0 };
+      liveEmailLower = liveStatus?.email?.trim().toLowerCase() ?? null;
     }
     const resultsByIndex: Array<Account | undefined> = new Array(enabledAccounts.length);
     const failures: { id: string; message: string }[] = [];
@@ -2609,43 +2708,42 @@ export class AccountsManager {
     await Promise.all(Array.from({ length: concurrency }, async () => {
       while (cursor < enabledAccounts.length) {
         options?.signal?.throwIfAborted();
+        if (!canContinue()) break;
         const slot = cursor++;
         const accMeta = enabledAccounts[slot]!;
-        if (fetchImpl === globalThis.fetch && !hasLocalOAuthClient) {
-          const saved = await this.getAccount(accMeta.id);
-          if (saved) {
-            const nowSec = Date.now() / 1000;
-            const matchesLive = Boolean(liveEmailLower && saved.email?.trim().toLowerCase() === liveEmailLower);
-            const isActiveByFallback = !liveEmailLower && accMeta.id === activeId;
-            const isTokenNearOrPastExpiry =
-              !saved.token?.access_token
-              || saved.token.access_token === 'pending_refresh'
-              || !Number.isFinite(saved.token.expiry_timestamp)
-              || saved.token.expiry_timestamp - nowSec < 300;
-            if (!matchesLive && !isActiveByFallback && isTokenNearOrPastExpiry) {
-              const hadMissingOAuthErr =
-                saved.quota_refresh_error_code === 'missing_oauth_client'
-                || (typeof saved.quota_refresh_error === 'string'
-                  && MISSING_OAUTH_CLIENT_PATTERN.test(saved.quota_refresh_error.trim()));
-              if (hadMissingOAuthErr) {
-                saved.quota_refresh_error = null;
-                saved.quota_refresh_error_code = null;
-                await this.saveRefreshedAccount(saved, saved.token.refresh_token, options?.signal).catch(() => {});
-              }
-              skippedStandby += 1;
-              completed += 1;
-              options?.onAccountUpdated?.(saved, completed, enabledAccounts.length);
-              continue;
+        const saved = await this.getAccount(accMeta.id);
+        if (!canContinue()) break;
+        if (saved) {
+          const matchesLive = Boolean(liveEmailLower && saved.email?.trim().toLowerCase() === liveEmailLower);
+          const isActiveByFallback = !liveEmailLower && accMeta.id === activeId;
+          if (!matchesLive && !isActiveByFallback) {
+            const hadMissingOAuthErr =
+              saved.quota_refresh_error_code === 'missing_oauth_client'
+              || (typeof saved.quota_refresh_error === 'string'
+                && MISSING_OAUTH_CLIENT_PATTERN.test(saved.quota_refresh_error.trim()));
+            if (hadMissingOAuthErr) {
+              saved.quota_refresh_error = null;
+              saved.quota_refresh_error_code = null;
+              await this.saveRefreshedAccount(saved, saved.token.refresh_token, options?.signal).catch(() => {});
             }
+            skippedStandby += 1;
+            completed += 1;
+            options?.onAccountUpdated?.(saved, completed, enabledAccounts.length);
+            continue;
           }
         }
+        if (!canContinue()) break;
         try {
-          const updated = await this.refreshQuota(accMeta.id, fetchImpl, { signal: options?.signal });
+          const updated = await this.refreshQuota(accMeta.id, fetchImpl, {
+            signal: options?.signal,
+            ...(options?.shouldContinue ? { shouldContinue: options.shouldContinue } : {}),
+          });
           resultsByIndex[slot] = updated;
           completed += 1;
           options?.onAccountUpdated?.(updated, completed, enabledAccounts.length);
         } catch (error) {
           if (options?.signal?.aborted) throw error;
+          if (error instanceof AutoRefreshCancelledError || !canContinue()) break;
           completed += 1;
           failures.push({ id: accMeta.id, message: error instanceof Error ? error.message : bt('accounts.err.refresh_failed') });
         }
@@ -2667,7 +2765,7 @@ export class AccountsManager {
     if (options && options.liveEmailHint !== undefined) {
       if (options.liveEmailHint) return options.liveEmailHint;
     } else {
-      const ls = await this.probeLiveLanguageServer().catch(() => null);
+      const ls = await this.probeLiveLanguageServer(globalThis.fetch, { identityOnly: true }).catch(() => null);
       if (ls?.email) return ls.email;
     }
     const isDefaultStateDir = pathsEqual(this.stateDir, defaultGravityBoxStateDir());

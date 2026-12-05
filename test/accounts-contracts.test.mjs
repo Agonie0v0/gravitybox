@@ -160,12 +160,25 @@ test('D04: 刷新途中取消 → 不落盘 token/配额/错误，也不继续�
     const mgr = new AccountsManager(dir);
     const first = await mgr.upsertAccount({ email: 'first@example.test', refreshToken: 'tok-first', accessToken: 'access-first', expiresIn: 3600 });
     const second = await mgr.upsertAccount({ email: 'second@example.test', refreshToken: 'tok-second', accessToken: 'access-second', expiresIn: 3600 });
+    await mgr.setCurrentAccount(first.id);
     const beforeFirst = await accountFile(dir, first.id);
     const beforeSecond = await accountFile(dir, second.id);
     const controller = new AbortController();
+    let probeCalls = 0;
+    mgr.probeLiveLanguageServer = async () => {
+      probeCalls++;
+      if (probeCalls >= 2) {
+        controller.abort();
+        throw new DOMException('aborted', 'AbortError');
+      }
+      return {
+        email: first.email,
+        tier: 'PRO',
+        quota: mgr.fuseQuota({ models: { 'gemini-test': { quotaInfo: { remainingFraction: 0.8 } } } }, { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.8 }] }] }),
+      };
+    };
     const mockFetch = async () => {
-      controller.abort();
-      throw new DOMException('aborted', 'AbortError');
+      throw new Error('unexpected network');
     };
     await assert.rejects(mgr.refreshAllQuotas(mockFetch, { signal: controller.signal }));
     assert.equal(await accountFile(dir, first.id), beforeFirst, '取消后不得写第一个账号文件');
@@ -1240,6 +1253,18 @@ test('删号同步静默清理命中的切号恢复快照，并保护未完成�
   assert.equal(JSON.parse(clearedKeychainRaw).status, 'cleared');
   assert.equal(clearedKeychainRaw.includes('victim'), false);
   assert.equal(clearedKeychainRaw.includes('1//victim-rt'), false);
+});
+
+test('Core-P2-4: getAccount / saveAccount / deleteAccount 拒绝非字符串与空白账号 ID', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-invalid-id-guard-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const mgr = new AccountsManager(dir);
+
+  for (const badId of [undefined, null, 123, '', '   ', '../escape']) {
+    await assert.rejects(() => mgr.getAccount(badId), /无效|invalid/i);
+    await assert.rejects(() => mgr.deleteAccount(badId), /无效|invalid/i);
+    await assert.rejects(() => mgr.saveAccount({ id: badId }), /无效|invalid/i);
+  }
 });
 });
 

@@ -1,64 +1,118 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Download, RotateCw, Search } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createUsageExportMask } from '../lib/csv';
+import { Copy, Download, Info, RotateCw, Search } from 'lucide-react';
 import { Modal } from '../components/Modal';
 import { BrandIcons } from '../components/ModelIcon';
 import { useApp } from '../context/AppContext';
 import {
   formatAccountOptionLabel,
   formatCompactTokens,
+  formatFullDateTime,
   formatInteger,
-  formatLocalDateInput,
   formatOutputTps,
-  formatShortDateTime,
-  formatThinkingEffortLabel,
   formatUsd,
   localizedModelLabel,
+  maskEmail,
+  thinkingEffortDisplayLabel,
 } from '../lib/format';
-import { backendRequest, pickSaveJsonPath, saveJsonFile } from '../lib/tauri';
+import {
+  abortExportStream,
+  backendRequest,
+  commitExportStream,
+  openExportStream,
+  pickSaveCsvPath,
+  pickSaveJsonPath,
+  writeExportStream,
+} from '../lib/tauri';
+import { USAGE_EXPORT_PAGE_SIZE, exportUsageEventsStream } from '../lib/usage-log-export';
 import { cleanSshHostLabel, normalizeSshEnvironment } from '../lib/ssh';
 import type {
   AvailableAccountUsageOption,
+  FixedUsagePeriodKey,
   UsageEventRow,
   UsageEventsReply,
   UsagePeriodKey,
 } from '../lib/types';
 
-const PERIODS: UsagePeriodKey[] = ['today', '7d', '30d', 'all', 'custom'];
+const PERIODS: FixedUsagePeriodKey[] = ['today', '7d', '30d', 'all'];
 const PAGE_SIZE = 200;
-const EXPORT_PAGE_SIZE = 500;
-const EXPORT_MAX_PAGES = 200;
+const EXPORT_PAGE_SIZE = USAGE_EXPORT_PAGE_SIZE;
 
-function defaultLogStartDate(): string {
-  const d = new Date();
-  d.setDate(d.getDate() - 6);
-  return formatLocalDateInput(d);
+function renderHighlightedText(text: string, query: string): ReactNode {
+  const needle = query.trim();
+  if (!needle) return text;
+  const lowerText = text.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let matchIndex = lowerText.indexOf(lowerNeedle, cursor);
+  let keyIdx = 0;
+  while (matchIndex !== -1) {
+    if (matchIndex > cursor) {
+      parts.push(text.slice(cursor, matchIndex));
+    }
+    parts.push(
+      <mark
+        key={`hl-${keyIdx++}`}
+        style={{
+          background: 'var(--blue-soft)',
+          color: 'var(--text)',
+          borderRadius: 3,
+          padding: '0 2px',
+        }}
+      >
+        {text.slice(matchIndex, matchIndex + needle.length)}
+      </mark>,
+    );
+    cursor = matchIndex + needle.length;
+    matchIndex = lowerText.indexOf(lowerNeedle, cursor);
+  }
+  if (parts.length === 0) return text;
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
 }
 
 export function UsageLogModal({
   open,
   initialPeriod,
+  initialCustomStartDate,
+  initialCustomEndDate,
+  initialCustomStartSec,
+  initialCustomEndExclusiveSec,
+  initialCustomRangeLabel,
   initialEnvironmentId = 'all',
   initialAccountId = 'all',
   availableAccounts = [],
-  initialStartDate,
-  initialEndDate,
   onClose,
 }: {
   open: boolean;
   initialPeriod: UsagePeriodKey;
+  initialCustomStartDate?: string;
+  initialCustomEndDate?: string;
+  initialCustomStartSec?: number;
+  initialCustomEndExclusiveSec?: number;
+  initialCustomRangeLabel?: string;
   initialEnvironmentId?: string;
   initialAccountId?: string;
   availableAccounts?: AvailableAccountUsageOption[];
-  initialStartDate?: string;
-  initialEndDate?: string;
   onClose: () => void;
 }) {
-  const { t, locale, isDark, config, sshEnvironments, showToast } = useApp();
-  const [period, setPeriod] = useState<UsagePeriodKey>(initialPeriod);
-  const [startDate, setStartDate] = useState<string>(() => initialStartDate || defaultLogStartDate());
-  const [endDate, setEndDate] = useState<string>(() => initialEndDate || formatLocalDateInput(new Date()));
+  const { t, locale, isDark, config, sshEnvironments, accounts, showToast, maskText } = useApp();
+  const safeInitialAccountId = initialAccountId === 'unattributed' ? 'all' : initialAccountId;
+  const [period, setPeriod] = useState<FixedUsagePeriodKey>(
+    initialPeriod === 'custom' ? 'today' : initialPeriod,
+  );
+  const [usingCustomRange, setUsingCustomRange] = useState<boolean>(false);
+  const [customRange, setCustomRange] = useState<{
+    startDate: string;
+    endDate: string;
+    startSec?: number;
+    endExclusiveSec?: number;
+    label?: string;
+  } | null>(null);
   const [environmentId, setEnvironmentId] = useState<string>(initialEnvironmentId);
-  const [accountId, setAccountId] = useState<string>(initialAccountId);
+  const [accountId, setAccountId] = useState<string>(safeInitialAccountId);
   const [query, setQuery] = useState('');
   const [offset, setOffset] = useState(0);
   const [rows, setRows] = useState<UsageEventRow[]>([]);
@@ -66,18 +120,41 @@ export function UsageLogModal({
   const [scope, setScope] = useState('');
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [error, setError] = useState('');
   const [pageInput, setPageInput] = useState('1');
   const snapshotIdRef = useRef<string | null>(null);
   const debounceRef = useRef<number | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef<number>(0);
 
-  const todayDateStr = formatLocalDateInput(new Date());
-  const isCustomRangeValid = Boolean(startDate && endDate && startDate <= endDate);
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(ev.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setExportMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [exportMenuOpen]);
+  const openRef = useRef<boolean>(open);
+  openRef.current = open;
 
   const normalizedSshHosts = sshEnvironments.map((env) =>
     normalizeSshEnvironment(env, t('ssh.remote_fallback')),
   );
-  const accountOptions = availableAccounts.filter((opt) => opt.id && opt.id !== 'all');
+  const accountOptions = availableAccounts.filter(
+    (opt) => opt.id && opt.id !== 'all' && opt.id !== 'unattributed',
+  );
 
   const releaseSnapshot = useCallback(() => {
     const id = snapshotIdRef.current;
@@ -87,20 +164,45 @@ export function UsageLogModal({
     }
   }, []);
 
+  useEffect(() => {
+    if (!open) {
+      exportAbortRef.current?.abort();
+    }
+  }, [open]);
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen('main-window-hidden', () => {
+      if (active) exportAbortRef.current?.abort();
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      void unlisten.then(remove => remove?.());
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) window.clearTimeout(debounceRef.current);
+      exportAbortRef.current?.abort();
+      releaseSnapshot();
+    };
+  }, [releaseSnapshot]);
+
   const fetchRows = useCallback(
     async (opts: {
       period: UsagePeriodKey;
+      startDate?: string;
+      endDate?: string;
+      startSec?: number;
+      endExclusiveSec?: number;
       environmentId: string;
       accountId: string;
       query: string;
       offset: number;
-      startDate?: string;
-      endDate?: string;
       force?: boolean;
     }) => {
-      if (opts.period === 'custom' && (!opts.startDate || !opts.endDate || opts.startDate > opts.endDate)) {
-        return;
-      }
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError('');
       try {
@@ -111,14 +213,23 @@ export function UsageLogModal({
           offset: opts.offset,
           limit: PAGE_SIZE,
         };
-        if (opts.period === 'custom' && opts.startDate && opts.endDate) {
-          payload.startDate = opts.startDate;
-          payload.endDate = opts.endDate;
+        if (opts.period === 'custom') {
+          if (
+            typeof opts.startSec === 'number' &&
+            typeof opts.endExclusiveSec === 'number' &&
+            opts.endExclusiveSec > opts.startSec
+          ) {
+            payload.startSec = opts.startSec;
+            payload.endExclusiveSec = opts.endExclusiveSec;
+          } else if (opts.startDate && opts.endDate) {
+            payload.startDate = opts.startDate;
+            payload.endDate = opts.endDate;
+          }
         }
         if (opts.environmentId && opts.environmentId !== 'all') {
           payload.environmentId = opts.environmentId;
         }
-        if (opts.accountId && opts.accountId !== 'all') {
+        if (opts.accountId && opts.accountId !== 'all' && opts.accountId !== 'unattributed') {
           payload.accountId = opts.accountId;
         }
         if (opts.force) {
@@ -130,16 +241,25 @@ export function UsageLogModal({
           payload.pinSnapshot = true;
         }
         const res = await backendRequest<UsageEventsReply>(payload);
+        if (!openRef.current || reqSeqRef.current !== seq) {
+          if (res.snapshot_id && res.snapshot_id !== snapshotIdRef.current) {
+            void backendRequest({ command: 'usage_snapshot_release', snapshotId: res.snapshot_id }).catch(() => {});
+          }
+          return;
+        }
         if (res.snapshot_id) snapshotIdRef.current = res.snapshot_id;
         setRows(res.rows ?? []);
         setTotal(res.total ?? 0);
         setScope(res.scope || t('usage_log.scope.default'));
         setPageInput(String(Math.floor(opts.offset / PAGE_SIZE) + 1));
       } catch (err) {
+        if (!openRef.current || reqSeqRef.current !== seq) return;
         setRows([]);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (openRef.current && reqSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [t],
@@ -147,28 +267,49 @@ export function UsageLogModal({
 
   useEffect(() => {
     if (open) {
-      const nextStart = initialStartDate || defaultLogStartDate();
-      const nextEnd = initialEndDate || formatLocalDateInput(new Date());
-      setPeriod(initialPeriod);
+      const start = (initialCustomStartDate ?? '').trim();
+      const end = (initialCustomEndDate ?? '').trim();
+      const hasExact =
+        initialPeriod === 'custom' &&
+        typeof initialCustomStartSec === 'number' &&
+        typeof initialCustomEndExclusiveSec === 'number' &&
+        initialCustomEndExclusiveSec > initialCustomStartSec;
+      const hasCustom = hasExact || (initialPeriod === 'custom' && Boolean(start) && Boolean(end));
+      setUsingCustomRange(hasCustom);
+      setCustomRange(
+        hasCustom
+          ? {
+              startDate: start,
+              endDate: end,
+              ...(hasExact
+                ? {
+                    startSec: initialCustomStartSec,
+                    endExclusiveSec: initialCustomEndExclusiveSec,
+                    label: initialCustomRangeLabel,
+                  }
+                : {}),
+            }
+          : null,
+      );
+      setPeriod(initialPeriod === 'custom' ? 'today' : initialPeriod);
       setEnvironmentId(initialEnvironmentId);
-      setAccountId(initialAccountId);
-      setStartDate(nextStart);
-      setEndDate(nextEnd);
+      setAccountId(safeInitialAccountId);
       setQuery('');
       setOffset(0);
-      if (initialPeriod !== 'custom' || (nextStart && nextEnd && nextStart <= nextEnd)) {
-        void fetchRows({
-          period: initialPeriod,
-          environmentId: initialEnvironmentId,
-          accountId: initialAccountId,
-          query: '',
-          offset: 0,
-          startDate: nextStart,
-          endDate: nextEnd,
-          force: false,
-        });
-      }
+      void fetchRows({
+        period: hasCustom ? 'custom' : initialPeriod === 'custom' ? 'today' : initialPeriod,
+        startDate: hasCustom ? start : undefined,
+        endDate: hasCustom ? end : undefined,
+        startSec: hasExact ? initialCustomStartSec : undefined,
+        endExclusiveSec: hasExact ? initialCustomEndExclusiveSec : undefined,
+        environmentId: initialEnvironmentId,
+        accountId: safeInitialAccountId,
+        query: '',
+        offset: 0,
+        force: false,
+      });
     } else {
+      reqSeqRef.current += 1;
       releaseSnapshot();
     }
     return () => {
@@ -177,98 +318,151 @@ export function UsageLogModal({
   }, [
     open,
     initialPeriod,
+    initialCustomStartDate,
+    initialCustomEndDate,
+    initialCustomStartSec,
+    initialCustomEndExclusiveSec,
+    initialCustomRangeLabel,
     initialEnvironmentId,
-    initialAccountId,
-    initialStartDate,
-    initialEndDate,
+    safeInitialAccountId,
     fetchRows,
     releaseSnapshot,
   ]);
 
+  const activeCustomRange = usingCustomRange && customRange ? customRange : null;
+  const activeRequestPeriod: UsagePeriodKey = activeCustomRange ? 'custom' : period;
+  const buildActiveRangeParams = () => ({
+    period: activeRequestPeriod,
+    startDate: activeCustomRange?.startDate,
+    endDate: activeCustomRange?.endDate,
+    startSec: activeCustomRange?.startSec,
+    endExclusiveSec: activeCustomRange?.endExclusiveSec,
+  });
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+  const hasSearchQuery = Boolean(query.trim());
+  const hasScopeFilter = environmentId !== 'all' || accountId !== 'all';
+  const hasActiveFilters = hasSearchQuery || hasScopeFilter;
 
   const handleQueryChange = (val: string) => {
     setQuery(val);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     debounceRef.current = window.setTimeout(() => {
       setOffset(0);
-      if (period !== 'custom' || isCustomRangeValid) {
-        void fetchRows({ period, environmentId, accountId, query: val, offset: 0, startDate, endDate });
-      }
+      void fetchRows({
+        ...buildActiveRangeParams(),
+        environmentId,
+        accountId,
+        query: val,
+        offset: 0,
+      });
     }, 180);
   };
 
-  const handlePeriodChange = (next: UsagePeriodKey) => {
+  const handlePeriodChange = (next: FixedUsagePeriodKey) => {
     releaseSnapshot();
+    if (usingCustomRange) {
+      setUsingCustomRange(false);
+    }
     setPeriod(next);
     setOffset(0);
-    if (next !== 'custom' || isCustomRangeValid) {
-      void fetchRows({
-        period: next,
-        environmentId,
-        accountId,
-        query,
-        offset: 0,
-        startDate,
-        endDate,
-        force: true,
-      });
-    }
+    void fetchRows({ period: next, environmentId, accountId, query, offset: 0 });
   };
 
-  const handleCustomDatesChange = (nextStart: string, nextEnd: string) => {
+  const handleReturnToCustomRange = () => {
+    if (!customRange || usingCustomRange) return;
     releaseSnapshot();
-    setStartDate(nextStart);
-    setEndDate(nextEnd);
+    setUsingCustomRange(true);
     setOffset(0);
-    if (nextStart && nextEnd && nextStart <= nextEnd) {
-      void fetchRows({
-        period: 'custom',
-        environmentId,
-        accountId,
-        query,
-        offset: 0,
-        startDate: nextStart,
-        endDate: nextEnd,
-        force: true,
-      });
-    }
+    void fetchRows({
+      period: 'custom',
+      startDate: customRange.startDate,
+      endDate: customRange.endDate,
+      startSec: customRange.startSec,
+      endExclusiveSec: customRange.endExclusiveSec,
+      environmentId,
+      accountId,
+      query,
+      offset: 0,
+    });
   };
 
   const handleEnvironmentChange = (nextEnv: string) => {
     releaseSnapshot();
     setEnvironmentId(nextEnv);
     setOffset(0);
-    if (period !== 'custom' || isCustomRangeValid) {
-      void fetchRows({
-        period,
-        environmentId: nextEnv,
-        accountId,
-        query,
-        offset: 0,
-        startDate,
-        endDate,
-        force: true,
-      });
-    }
+    void fetchRows({
+      ...buildActiveRangeParams(),
+      environmentId: nextEnv,
+      accountId,
+      query,
+      offset: 0,
+      force: false,
+    });
   };
 
   const handleAccountChange = (nextAcc: string) => {
     releaseSnapshot();
-    setAccountId(nextAcc);
+    const safeAcc = nextAcc === 'unattributed' ? 'all' : nextAcc;
+    setAccountId(safeAcc);
     setOffset(0);
-    if (period !== 'custom' || isCustomRangeValid) {
-      void fetchRows({
-        period,
-        environmentId,
-        accountId: nextAcc,
-        query,
-        offset: 0,
-        startDate,
-        endDate,
-        force: true,
-      });
+    void fetchRows({
+      ...buildActiveRangeParams(),
+      environmentId,
+      accountId: safeAcc,
+      query,
+      offset: 0,
+      force: false,
+    });
+  };
+
+  const handleClearSearchOnly = () => {
+    if (debounceRef.current) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setQuery('');
+    setOffset(0);
+    void fetchRows({
+      ...buildActiveRangeParams(),
+      environmentId,
+      accountId,
+      query: '',
+      offset: 0,
+      force: false,
+    });
+  };
+
+  const handleClearAllFilters = () => {
+    if (debounceRef.current) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    if (environmentId !== 'all' || accountId !== 'all') {
+      releaseSnapshot();
+    }
+    setQuery('');
+    setEnvironmentId('all');
+    setAccountId('all');
+    setOffset(0);
+    void fetchRows({
+      ...buildActiveRangeParams(),
+      environmentId: 'all',
+      accountId: 'all',
+      query: '',
+      offset: 0,
+      force: false,
+    });
+  };
+
+  const handleCopyModelId = async (rawModelId: string) => {
+    const trimmed = rawModelId.trim();
+    if (!trimmed) return;
+    try {
+      await navigator.clipboard.writeText(trimmed);
+      showToast(t('overview.copy_model_id'));
+    } catch {
+      showToast(locale === 'en' ? 'Failed to copy model ID' : '复制模型 ID 失败', true);
     }
   };
 
@@ -278,111 +472,110 @@ export function UsageLogModal({
       setPageInput(String(currentPage));
       return;
     }
-    if (period === 'custom' && !isCustomRangeValid) return;
     const nextOffset = (n - 1) * PAGE_SIZE;
     setOffset(nextOffset);
     void fetchRows({
-      period,
+      ...buildActiveRangeParams(),
       environmentId,
       accountId,
       query,
       offset: nextOffset,
-      startDate,
-      endDate,
     });
   };
 
-  const handleExport = async () => {
-    if (exporting || (period === 'custom' && !isCustomRangeValid)) return;
-    const periodTag = period === 'custom' ? `${startDate}_${endDate}` : period;
-    const targetPath = await pickSaveJsonPath(
-      t('usage_log.title'),
-      t('usage_log.export.filename', { period: periodTag }),
-    );
-    if (!targetPath) return;
+  const handleExport = async (format: 'json' | 'csv') => {
+    setExportMenuOpen(false);
+    if (exporting) return;
+    const chosenPeriod = activeRequestPeriod;
+      const periodSlug =
+      chosenPeriod === 'custom' && activeCustomRange?.startDate && activeCustomRange?.endDate
+        ? `custom-${activeCustomRange.startDate}-to-${activeCustomRange.endDate}`
+        : chosenPeriod;
+    if (exportAbortRef.current) return;
+    const ac = new AbortController();
+    exportAbortRef.current = ac;
     setExporting(true);
     try {
-      const collected: UsageEventRow[] = [];
-      let snapId = snapshotIdRef.current;
-      let expectedTotal = total;
-      let exportScope = scope || t('usage_log.scope.default');
-
-      for (let page = 0; page < EXPORT_MAX_PAGES; page += 1) {
-        const reqOffset = page * EXPORT_PAGE_SIZE;
-        if (page > 0 && reqOffset >= expectedTotal) break;
-        const payload: Record<string, unknown> = {
-          command: 'usage_events',
-          period,
-          query,
-          offset: reqOffset,
-          limit: EXPORT_PAGE_SIZE,
-        };
-        if (period === 'custom' && startDate && endDate) {
-          payload.startDate = startDate;
-          payload.endDate = endDate;
-        }
-        if (environmentId && environmentId !== 'all') payload.environmentId = environmentId;
-        if (accountId && accountId !== 'all') payload.accountId = accountId;
-        if (snapId) {
-          payload.snapshotId = snapId;
-        } else {
-          payload.pinSnapshot = true;
-        }
-        const pageRes = await backendRequest<UsageEventsReply>(payload);
-        if (pageRes.snapshot_id) {
-          snapId = pageRes.snapshot_id;
-          snapshotIdRef.current = pageRes.snapshot_id;
-        }
-        if (pageRes.scope) exportScope = pageRes.scope;
-        if (typeof pageRes.total === 'number' && Number.isFinite(pageRes.total)) {
-          expectedTotal = pageRes.total;
-        }
-        const batch = pageRes.rows ?? [];
-        if (batch.length === 0) break;
-        collected.push(...batch);
-        if (collected.length >= expectedTotal || batch.length < EXPORT_PAGE_SIZE) break;
-      }
-
-      await saveJsonFile(targetPath, {
-        period,
-        ...(period === 'custom' ? { startDate, endDate } : {}),
+      const targetPath =
+        format === 'csv'
+          ? await pickSaveCsvPath(t('usage_log.title'), t('usage_log.export.csv_filename', { period: periodSlug }))
+          : await pickSaveJsonPath(t('usage_log.title'), t('usage_log.export.filename', { period: periodSlug }));
+      if (!targetPath || ac.signal.aborted || !openRef.current) return;
+      const result = await exportUsageEventsStream({
+        format,
+        targetPath,
+        period: chosenPeriod,
+        customRange: activeCustomRange,
         environmentId,
         accountId,
         query,
-        scope: exportScope,
-        total: collected.length,
-        rows: collected,
+        initialSnapshotId: snapshotIdRef.current,
+        defaultScope: scope || t('usage_log.scope.default'),
+        maskAccountText: config.privacyMaskAccounts
+          ? createUsageExportMask([...availableAccounts, ...accounts, ...sshEnvironments], accountId) : undefined,
+        pageSize: EXPORT_PAGE_SIZE,
+        signal: ac.signal,
+        fetchPage: (payload) => backendRequest<UsageEventsReply>(payload),
+        stream: {
+          open: openExportStream,
+          write: writeExportStream,
+          commit: commitExportStream,
+          abort: abortExportStream,
+        },
+        messages: {
+          snapshotChanged: t('usage_log.export.snapshot_changed'),
+          incomplete: (loaded, expected) =>
+            t('usage_log.export.incomplete', {
+              loaded: formatInteger(loaded, locale),
+              total: formatInteger(expected, locale),
+            }),
+        },
+        onSnapshotId: (nextId) => {
+          snapshotIdRef.current = nextId;
+        },
       });
-      showToast(t('usage_log.export.saved', { count: formatInteger(collected.length, locale), scope: exportScope }));
+      showToast(t('usage_log.export.saved', { count: formatInteger(result.count, locale), scope: result.scope }));
     } catch (err) {
-      showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
+      if (!ac.signal.aborted) {
+        showToast(t('usage_log.export.failed', { error: err instanceof Error ? err.message : String(err) }), true);
+      }
     } finally {
+      if (exportAbortRef.current === ac) {
+        exportAbortRef.current = null;
+      }
       setExporting(false);
     }
   };
 
   return (
-    <Modal open={open} onClose={onClose} maxWidth={720}>
+    <Modal
+      open={open}
+      onClose={() => {
+        if (!exporting) onClose();
+      }}
+      maxWidth={720}
+      ariaLabelledBy="gb-usage-log-title"
+    >
       <div style={{ padding: 20, display: 'flex', flexDirection: 'column', gap: 12, height: '82vh', maxHeight: 620 }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{t('usage_log.title')}</h3>
+          <h3 id="gb-usage-log-title" style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>
+            {t('usage_log.title')}
+          </h3>
           <div style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || (period === 'custom' && !isCustomRangeValid)}
+              disabled={loading || exporting}
               onClick={() => {
                 releaseSnapshot();
                 setOffset(0);
                 void fetchRows({
-                  period,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,
                   offset: 0,
-                  startDate,
-                  endDate,
                   force: true,
                 });
               }}
@@ -390,15 +583,44 @@ export function UsageLogModal({
               <RotateCw size={12} className={loading ? 'gb-spin' : undefined} />
               <span>{t('common.refresh')}</span>
             </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || rows.length === 0 || (period === 'custom' && !isCustomRangeValid)}
-              onClick={handleExport}
-            >
-              <Download size={12} />
-              <span>{exporting ? t('usage_log.loading') : t('usage.export_btn')}</span>
-            </button>
+            <div ref={exportMenuRef} style={{ position: 'relative' }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={loading || exporting || rows.length === 0}
+                aria-haspopup="menu"
+                aria-expanded={exportMenuOpen}
+                onClick={() => setExportMenuOpen((prev) => !prev)}
+              >
+                <Download size={12} />
+                <span>{exporting ? t('usage_log.loading') : t('usage.export_btn')}</span>
+              </button>
+              {exportMenuOpen && !loading && !exporting && rows.length > 0 && (
+                <div
+                  role="menu"
+                  className="gb-dropdown"
+                  data-testid="win-usage-log-export-menu"
+                  style={{ minWidth: 152 }}
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-dropdown-item"
+                    onClick={() => void handleExport('json')}
+                  >
+                    {t('usage.export.json')}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="gb-dropdown-item"
+                    onClick={() => void handleExport('csv')}
+                  >
+                    {t('usage.export.csv')}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -420,8 +642,10 @@ export function UsageLogModal({
               type="text"
               className="gb-input"
               style={{ width: '100%', paddingLeft: 30 }}
+              aria-label={t('usage_log.search_a11y')}
               placeholder={t('usage_log.search_placeholder')}
               value={query}
+              disabled={exporting}
               onChange={(e) => handleQueryChange(e.target.value)}
             />
           </div>
@@ -431,6 +655,7 @@ export function UsageLogModal({
               style={{ height: 30, fontSize: 12, maxWidth: 160 }}
               aria-label={t('usage_log.env.a11y')}
               value={environmentId}
+              disabled={exporting}
               onChange={(e) => handleEnvironmentChange(e.target.value)}
             >
               <option value="all">{t('usage_log.env.all')}</option>
@@ -448,76 +673,50 @@ export function UsageLogModal({
               style={{ height: 30, fontSize: 12, maxWidth: 170 }}
               aria-label={t('usage_log.account.a11y')}
               value={accountId}
+              disabled={exporting}
               onChange={(e) => handleAccountChange(e.target.value)}
             >
               <option value="all">{t('usage_log.account.all')}</option>
               {accountOptions.map((opt) => (
                 <option key={opt.id} value={opt.id}>
-                  {opt.id === 'unattributed'
-                    ? t('usage.account.unattributed')
-                    : formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
+                  {formatAccountOptionLabel(opt, Boolean(config.privacyMaskAccounts))}
                 </option>
               ))}
             </select>
+          )}
+          {usingCustomRange && customRange && (
+            <span
+              className="gb-pill gb-pill-blue tabular"
+              style={{ height: 24, fontSize: 11, padding: '0 8px', flexShrink: 0 }}
+            >
+              {customRange.label || `${customRange.startDate} – ${customRange.endDate}`}
+            </span>
           )}
           <div className="gb-segmented">
             {PERIODS.map((p) => (
               <button
                 key={p}
                 type="button"
-                className={`gb-segmented-btn ${period === p ? 'active' : ''}`}
+                className={`gb-segmented-btn ${!usingCustomRange && period === p ? 'active' : ''}`}
+                disabled={exporting}
                 onClick={() => handlePeriodChange(p)}
               >
-                {t(
-                  `usage.period.${p}`,
-                  undefined,
-                  p === 'custom' ? (locale === 'en' ? 'Custom' : '自定义') : undefined,
-                )}
+                {t(`usage.period.${p}`)}
               </button>
             ))}
-          </div>
-        </div>
-
-        {/* Inline Custom Date Pickers */}
-        {period === 'custom' && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-              <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
-                {t('usage.custom.start_date', undefined, locale === 'en' ? 'Start Date' : '开始日期')}
-              </span>
-              <input
-                type="date"
-                className="gb-input tabular"
-                style={{ height: 26 }}
-                value={startDate}
-                max={todayDateStr}
-                onChange={(e) => handleCustomDatesChange(e.target.value, endDate)}
-              />
-            </label>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5 }}>
-              <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
-                {t('usage.custom.end_date', undefined, locale === 'en' ? 'End Date' : '结束日期')}
-              </span>
-              <input
-                type="date"
-                className="gb-input tabular"
-                style={{ height: 26 }}
-                value={endDate}
-                max={todayDateStr}
-                onChange={(e) => handleCustomDatesChange(startDate, e.target.value)}
-              />
-            </label>
-            {!isCustomRangeValid && (
-              <span style={{ fontSize: 11, color: 'var(--danger)', fontWeight: 500 }}>
-                {t(
-                  'usage.custom.invalid_range',
-                  undefined,
-                  locale === 'en' ? 'Start date must be on or before end date.' : '开始日期不能晚于结束日期。',
-                )}
-              </span>
+            {customRange && (
+              <button
+                type="button"
+                data-testid="win-usage-log-custom-period"
+                className={`gb-segmented-btn ${usingCustomRange ? 'active' : ''}`}
+                disabled={exporting}
+                onClick={handleReturnToCustomRange}
+              >
+                {t('usage.period.custom')}
+              </button>
             )}
           </div>
-        )}
+        </div>
 
         {/* Event List */}
         <div
@@ -532,7 +731,7 @@ export function UsageLogModal({
         >
           {error ? (
             <div style={{ textAlign: 'center', color: 'var(--danger)', padding: 40 }}>
-              {t('usage_log.status.read_failed', { error })}
+              {t('usage_log.status.read_failed', { error: maskText(error) })}
             </div>
           ) : loading && rows.length === 0 ? (
             <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
@@ -540,38 +739,42 @@ export function UsageLogModal({
             </div>
           ) : rows.length === 0 ? (
             <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 40 }}>
-              <div>{query.trim() ? t('usage_log.status.no_match') : t('usage_log.empty.none')}</div>
-              {query.trim() && (
-                <button
-                  type="button"
-                  className="gb-btn gb-btn-sm"
-                  style={{ marginTop: 10 }}
-                  onClick={() => handleQueryChange('')}
-                >
-                  {t('usage_log.clear_filters')}
-                </button>
+              <div>{hasActiveFilters ? t('usage_log.status.no_match') : t('usage_log.empty.none')}</div>
+              {hasActiveFilters && (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, marginTop: 10 }}>
+                  {hasSearchQuery && (
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      data-testid="win-usage-log-clear-search"
+                      onClick={handleClearSearchOnly}
+                    >
+                      {t('usage_log.clear_search')}
+                    </button>
+                  )}
+                  {hasScopeFilter && (
+                    <button
+                      type="button"
+                      className="gb-btn gb-btn-sm"
+                      data-testid="win-usage-log-clear-all"
+                      onClick={handleClearAllFilters}
+                    >
+                      {t('usage_log.clear_all_filters')}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ) : (
             rows.map((row, idx) => {
               const model = localizedModelLabel(row.model, locale);
-              const effortLabel = formatThinkingEffortLabel(
-                row.thinkingEffort ?? row.thinking_effort,
-              );
+              const rawModelId = (row.modelId || row.model || '').trim();
               const inp = Number(row.inputTokens ?? row.input_tokens ?? 0);
               const out = Number(row.outputTokens ?? row.output_tokens ?? 0);
               const cached = Number(row.cachedTokens ?? row.cached_tokens ?? 0);
               const cacheWrite = Number(row.cacheWriteTokens ?? row.cache_write_tokens ?? 0);
               const totalTok = Number(row.totalTokens ?? row.total_tokens ?? inp + out + cached + cacheWrite);
               const usd = Number(row.estimatedUsd ?? row.estimated_usd ?? 0);
-              const rawTps = row.outputTps ?? row.output_tps;
-              const streamSec = row.streamingDurationSeconds ?? row.streaming_duration_seconds;
-              const effectiveTps =
-                typeof rawTps === 'number' && Number.isFinite(rawTps) && rawTps > 0
-                  ? rawTps
-                  : out > 0 && typeof streamSec === 'number' && Number.isFinite(streamSec) && streamSec > 0
-                  ? out / streamSec
-                  : null;
               const rawTs =
                 typeof row.timestamp_seconds === 'number' &&
                 Number.isFinite(row.timestamp_seconds) &&
@@ -580,9 +783,35 @@ export function UsageLogModal({
                   : row.timestamp;
               const ts = rawTs
                 ? typeof rawTs === 'number'
-                  ? formatShortDateTime(rawTs < 1e12 ? rawTs * 1000 : rawTs)
-                  : formatShortDateTime(new Date(rawTs))
+                  ? formatFullDateTime(rawTs < 1e12 ? rawTs * 1000 : rawTs)
+                  : formatFullDateTime(new Date(rawTs))
                 : t('usage_event.time_unknown');
+
+              const effortLabel = thinkingEffortDisplayLabel(row.thinkingEffort ?? row.thinking_effort);
+              const tpsText = formatOutputTps(row.outputTps ?? row.output_tps);
+
+              const rowEnvId = row.environmentId || row.environment_id || '';
+              const rowEnvKind = row.environmentKind || row.environment_kind || '';
+              const isRemote = (rowEnvId && rowEnvId !== 'local') || rowEnvKind === 'ssh';
+              const remoteHostLabel = isRemote
+                ? cleanSshHostLabel(
+                    row.hostLabel ||
+                      row.host_label ||
+                      row.environmentLabel ||
+                      row.environment_label ||
+                      rowEnvId,
+                    t('ssh.remote_fallback'),
+                  )
+                : '';
+
+              const rawAccountEmail = (row.accountEmail ?? row.account_email ?? '').trim();
+              const accountBadgeText = rawAccountEmail
+                ? config.privacyMaskAccounts
+                  ? maskEmail(rawAccountEmail)
+                  : rawAccountEmail
+                : t('usage_event.env.unattributed_account');
+              const accountConfidence = (row.accountConfidence ?? row.account_confidence ?? '').trim().toLowerCase();
+              const isInferredAccount = accountConfidence === 'inferred';
 
               return (
                 <div
@@ -596,8 +825,8 @@ export function UsageLogModal({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-                      <BrandIcons fallbackName={model} size={14} isDark={isDark} />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexWrap: 'wrap' }}>
+                      <BrandIcons modelId={rawModelId} fallbackName={model} size={14} isDark={isDark} />
                       <span
                         style={{
                           fontSize: 12.5,
@@ -605,37 +834,76 @@ export function UsageLogModal({
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
+                          maxWidth: 260,
                         }}
+                        title={rawModelId || model}
                       >
-                        {model}
+                        {renderHighlightedText(model, query)}
                       </span>
+                      {rawModelId && (
+                        <button
+                          type="button"
+                          className="gb-btn-ghost"
+                          style={{
+                            border: 'none',
+                            padding: 2,
+                            borderRadius: 4,
+                            cursor: 'pointer',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            color: 'var(--text-secondary)',
+                            flexShrink: 0,
+                          }}
+                          title={t('overview.copy_model_id')}
+                          aria-label={t('overview.copy_model_id')}
+                          onClick={() => void handleCopyModelId(rawModelId)}
+                        >
+                          <Copy size={11} />
+                        </button>
+                      )}
                       {effortLabel && (
                         <span
                           className="gb-pill gb-pill-blue"
-                          style={{ height: 18, padding: '0 6px', fontSize: 10, flexShrink: 0 }}
+                          style={{ height: 17, fontSize: 10, padding: '0 6px', flexShrink: 0 }}
                         >
                           {effortLabel}
                         </span>
                       )}
-                      {(() => {
-                        const rowEnvId = row.environmentId || row.environment_id || '';
-                        const rowEnvKind = row.environmentKind || row.environment_kind || '';
-                        const isRemote = (rowEnvId && rowEnvId !== 'local') || rowEnvKind === 'ssh';
-                        if (!isRemote) return null;
-                        const label = cleanSshHostLabel(
-                          row.hostLabel ||
-                            row.host_label ||
-                            row.environmentLabel ||
-                            row.environment_label ||
-                            rowEnvId,
-                          t('ssh.remote_fallback'),
-                        );
-                        return (
-                          <span className="gb-pill gb-pill-neutral" style={{ flexShrink: 0 }}>
-                            {t('usage_log.env.ssh_label', { host: label })}
-                          </span>
-                        );
-                      })()}
+                      {isRemote ? (
+                        <span className="gb-pill gb-pill-neutral" style={{ flexShrink: 0 }}>
+                          {t('usage_log.env.ssh_label', { host: remoteHostLabel })}
+                        </span>
+                      ) : normalizedSshHosts.length > 0 ? (
+                        <span className="gb-pill gb-pill-neutral" style={{ flexShrink: 0 }}>
+                          {t('usage_event.env.local')}
+                        </span>
+                      ) : null}
+                      {(rawAccountEmail || accountOptions.length > 0) && (
+                        <span
+                          className="gb-pill gb-pill-neutral gb-pill-truncate"
+                          style={{
+                            maxWidth: 175,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            flexShrink: 0,
+                          }}
+                          title={
+                            isInferredAccount
+                              ? `${accountBadgeText} · ${t('usage_event.env.inferred_account_tooltip')}`
+                              : accountBadgeText
+                          }
+                        >
+                          <span className="gb-ellipsis-text">{accountBadgeText}</span>
+                          {isInferredAccount && (
+                            <Info
+                              size={10}
+                              style={{ color: 'var(--warning)', flexShrink: 0 }}
+                              aria-label={t('usage_event.env.inferred_account_tooltip')}
+                            />
+                          )}
+                        </span>
+                      )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
                       <span className="tabular" style={{ fontSize: 12, fontWeight: 600 }}>
@@ -652,6 +920,7 @@ export function UsageLogModal({
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
+                      gap: 10,
                       fontSize: 11,
                       color: 'var(--text-secondary)',
                     }}
@@ -663,9 +932,9 @@ export function UsageLogModal({
                         ? ` · ${t('usage_event.cache_write')} ${formatCompactTokens(cacheWrite, locale, true)}`
                         : ''}{' '}
                       · {t('usage_event.output')} {formatCompactTokens(out, locale, true)}
-                      {effectiveTps !== null ? ` · ${formatOutputTps(effectiveTps)}` : ''}
+                      {tpsText ? ` · ${tpsText}` : ''}
                     </span>
-                    <span>{ts}</span>
+                    <span style={{ flexShrink: 0 }}>{ts}</span>
                   </div>
                 </div>
               );
@@ -691,18 +960,16 @@ export function UsageLogModal({
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || offset <= 0 || (period === 'custom' && !isCustomRangeValid)}
+              disabled={loading || exporting || offset <= 0}
               onClick={() => {
                 const next = Math.max(0, offset - PAGE_SIZE);
                 setOffset(next);
                 void fetchRows({
-                  period,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,
                   offset: next,
-                  startDate,
-                  endDate,
                 });
               }}
             >
@@ -711,18 +978,16 @@ export function UsageLogModal({
             <button
               type="button"
               className="gb-btn gb-btn-sm"
-              disabled={loading || exporting || offset + rows.length >= total || (period === 'custom' && !isCustomRangeValid)}
+              disabled={loading || exporting || offset + rows.length >= total}
               onClick={() => {
                 const next = offset + PAGE_SIZE;
                 setOffset(next);
                 void fetchRows({
-                  period,
+                  ...buildActiveRangeParams(),
                   environmentId,
                   accountId,
                   query,
                   offset: next,
-                  startDate,
-                  endDate,
                 });
               }}
             >
@@ -732,8 +997,9 @@ export function UsageLogModal({
               type="text"
               className="gb-input tabular"
               style={{ width: 46, height: 26, textAlign: 'center' }}
+              aria-label={t('usage_log.page_a11y')}
               value={pageInput}
-              disabled={loading || total === 0 || (period === 'custom' && !isCustomRangeValid)}
+              disabled={loading || exporting || total === 0}
               onChange={(e) => setPageInput(e.target.value)}
               onBlur={handleJumpPage}
               onKeyDown={(e) => {
@@ -744,7 +1010,12 @@ export function UsageLogModal({
               {t('usage_log.page_count', { pages: formatInteger(totalPages, locale) })}
             </span>
           </div>
-          <button type="button" className="gb-btn gb-btn-primary" onClick={onClose}>
+          <button
+            type="button"
+            className="gb-btn gb-btn-primary"
+            disabled={exporting}
+            onClick={onClose}
+          >
             {t('usage_log.done')}
           </button>
         </div>

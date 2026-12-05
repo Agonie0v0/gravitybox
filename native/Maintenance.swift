@@ -31,6 +31,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         "Cache": ("maintenance.catalog.cache", "tray.full"),
         "Code Cache": ("maintenance.catalog.code_cache", "chevron.left.forwardslash.chevron.right"),
         "GPUCache": ("maintenance.catalog.gpu_cache", "display"),
+        "GPUPersistentCache": ("maintenance.catalog.gpu_persistent_cache", "display"),
         "DawnCache": ("maintenance.catalog.dawn_cache", "cube.transparent"),
         "DawnWebGPUCache": ("maintenance.catalog.dawn_webgpu_cache", "cube"),
         "DawnGraphiteCache": ("maintenance.catalog.dawn_graphite_cache", "paintbrush.pointed"),
@@ -56,7 +57,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         "Network Persistent State": ("maintenance.catalog.network_state", "antenna.radiowaves.left.and.right")
     ]
 
-    unowned let app: Assistant
+    private(set) weak var app: Assistant?
     let view: NSView
 
     // Header & Primary Action Controls
@@ -105,6 +106,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
     // Popover Audit State
     var detailPopover: NSPopover?
     var activePopoverKind: DetailKind?
+    weak var lastPopoverAnchor: NSView?
     private var languageObserver: NSObjectProtocol?
 
     // State
@@ -230,7 +232,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         statefulLegendLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         protectedLegendLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
-        let textCompressionPriority = NSLayoutConstraint.Priority(740)
+        let textCompressionPriority = NSLayoutConstraint.Priority(480)
         for lbl in [
             reclaimableTitleLabel, heroSubtitleLabel,
             safeLegendLabel, statefulLegendLabel, protectedLegendLabel,
@@ -264,7 +266,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
 
         let protectedHintIcon = NSImageView(image: NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil) ?? NSImage())
         protectedHintIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
-        protectedHintIcon.contentTintColor = Design.secondary.withAlphaComponent(0.62)
+        protectedHintIcon.contentTintColor = Design.dynamicAlpha(Design.secondary, 0.62, 0.62)
         protectedHintIcon.toolTip = nil
         protectedHintIcon.setAccessibilityElement(false)
         protectedHintIcon.translatesAutoresizingMaskIntoConstraints = false
@@ -363,19 +365,26 @@ final class CachePage: NSObject, NSPopoverDelegate {
         scopeCard.cornerRadius = Design.Radius.card
 
         // 3. Safety & Single-Click Undo Footer Card (0pt horizontal trigger wrapper preserves full width budget)
+        recoveryTitleLabel.lineBreakMode = .byTruncatingTail
+        recoveryTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        recoverySubtitleLabel.lineBreakMode = .byTruncatingTail
+        recoverySubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let recoveryTextCol = vertical([recoveryTitleLabel, recoverySubtitleLabel], spacing: 2)
         recoveryTextCol.alignment = .leading
         recoveryTextCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        recoveryTextCol.setContentCompressionResistancePriority(textCompressionPriority, for: .horizontal)
+        recoveryTextCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(recoveryTitleLabel, in: recoveryTextCol)
+        fillWidth(recoverySubtitleLabel, in: recoveryTextCol)
 
         let recoveryLeadRow = horizontal([recoveryIconBox, recoveryTextCol], spacing: 11)
         recoveryLeadRow.alignment = .centerY
+        recoveryLeadRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         recoveryTriggerView = MaintenanceInteractiveGroup(
             content: recoveryLeadRow,
             accessibilityLabel: L10n.t("maintenance.popover.protected_a11y")
         )
         recoveryTriggerView.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        recoveryTriggerView.setContentCompressionResistancePriority(textCompressionPriority, for: .horizontal)
+        recoveryTriggerView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let recoveryActions = horizontal([restoreLatestButton, openTrashButton], spacing: 8)
         recoveryActions.detachesHiddenViews = true
@@ -441,8 +450,9 @@ final class CachePage: NSObject, NSPopoverDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.dismissDetailPopover()
-            self?.applyLocalizedChrome()
+            guard let self, self.app != nil else { return }
+            self.dismissDetailPopover()
+            self.applyLocalizedChrome()
         }
 
         Design.applyControls(view)
@@ -576,14 +586,45 @@ final class CachePage: NSObject, NSPopoverDelegate {
     private func applyRecoveryBadgeTheme(symbolName: String, tint: NSColor) {
         recoveryIconBox.fillColor = NSColor(name: nil) { app in
             let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return tint.withAlphaComponent(isDark ? 0.18 : 0.10)
+            var resolved = tint
+            app.performAsCurrentDrawingAppearance {
+                resolved = tint.withAlphaComponent(isDark ? 0.18 : 0.10)
+            }
+            return resolved
         }
         recoveryIconBox.borderColor = NSColor(name: nil) { app in
             let isDark = app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return tint.withAlphaComponent(isDark ? 0.32 : 0.18)
+            var resolved = tint
+            app.performAsCurrentDrawingAppearance {
+                resolved = tint.withAlphaComponent(isDark ? 0.32 : 0.18)
+            }
+            return resolved
         }
         recoveryIconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
         recoveryIconView.contentTintColor = tint
+    }
+
+    func clearTransientFeedback() {
+        feedbackLabel.stringValue = ""
+        feedbackLabel.toolTip = nil
+        feedbackLabel.menu = nil
+        feedbackLabel.setAccessibilityLabel("")
+        feedbackLabel.isHidden = true
+    }
+
+    private func setFeedback(_ message: String, color: NSColor, isError: Bool = false) {
+        let safe = AccountIdentity.maskEmailsInText(message, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+        feedbackLabel.stringValue = safe
+        feedbackLabel.textColor = color
+        feedbackLabel.isHidden = safe.isEmpty
+        let needsOverflowAssist = !safe.isEmpty && (isError || safe.count > 36)
+        feedbackLabel.toolTip = needsOverflowAssist ? safe : nil
+        feedbackLabel.setAccessibilityLabel(safe)
+        if !safe.isEmpty {
+            enableTextCopy(feedbackLabel, value: safe)
+        } else {
+            feedbackLabel.menu = nil
+        }
     }
 
     func formatBytes(_ bytes: Int64) -> String {
@@ -601,31 +642,34 @@ final class CachePage: NSObject, NSPopoverDelegate {
     @objc func scanNow() {
         guard !busy, !confirmDialogOpen else { return }
         dismissDetailPopover()
-        feedbackLabel.isHidden = true
+        clearTransientFeedback()
         fetch(force: true)
     }
 
     private func setBusy(_ isBusy: Bool) {
+        let reachable = app?.reachable ?? false
         busy = isBusy
-        scanButton.setBusy(isBusy, available: app.reachable)
-        retentionPopup.isEnabled = !isBusy && app.reachable
+        scanButton.setBusy(isBusy, available: reachable)
+        retentionPopup.isEnabled = !isBusy && reachable
         restoreLatestButton.isEnabled = !isBusy
+        sheetDoneButton.isEnabled = !isBusy
         if isBusy {
             clearButton.isEnabled = false
             runtimeCacheSwitch.isEnabled = false
             historyLogsSwitch.isEnabled = false
         } else {
             updateSummaryAndControls()
-            if app.pendingLocalizedRebuildAfterMaintenance && app.preferencesController?.maintenanceSheet == nil {
+            if let app, app.pendingLocalizedRebuildAfterMaintenance && app.preferencesController?.maintenanceSheet == nil {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.busy,
-                          self.app.pendingLocalizedRebuildAfterMaintenance,
-                          self.app.preferencesController?.maintenanceSheet == nil else { return }
-                    self.app.pendingLocalizedRebuildAfterMaintenance = false
-                    self.app.cachePage = nil
-                    self.app.preferencesController = nil
-                    if self.app.currentPage == 3 {
-                        self.app.navigate(3, force: true)
+                          let app = self.app,
+                          app.pendingLocalizedRebuildAfterMaintenance,
+                          app.preferencesController?.maintenanceSheet == nil else { return }
+                    app.pendingLocalizedRebuildAfterMaintenance = false
+                    app.cachePage = nil
+                    app.preferencesController = nil
+                    if app.currentPage == 3 {
+                        app.navigate(3, force: true)
                     }
                 }
             }
@@ -633,7 +677,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     func fetch(force: Bool = false, rollbackRetentionDays: Int? = nil) {
-        guard !confirmDialogOpen else { return }
+        guard !confirmDialogOpen, let app else { return }
         if !force && !hasCompletedScan,
            let cached = app.lastMaintenanceScanPayload,
            intVal(cached, "retentionDays", fallback: 7) == selectedRetentionDays,
@@ -687,22 +731,28 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 if !self.hasCompletedScan {
                     self.reclaimableValueLabel.stringValue = L10n.t("maintenance.hero.scan_failed")
                 }
-                self.heroSubtitleLabel.stringValue = error.localizedDescription
+                let safeScanErr = AccountIdentity.maskEmailsInText(error.localizedDescription, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
+                self.heroSubtitleLabel.stringValue = safeScanErr
                 self.heroSubtitleLabel.textColor = accessibleWarningColor()
+                self.heroSubtitleLabel.toolTip = safeScanErr
+                self.heroSubtitleLabel.setAccessibilityLabel(safeScanErr)
+                enableTextCopy(self.heroSubtitleLabel, value: safeScanErr)
                 self.clearButton.isEnabled = false
             case .success(let value):
                 self.lastScanError = nil
+                self.heroSubtitleLabel.toolTip = nil
+                self.heroSubtitleLabel.menu = nil
                 self.setBusy(false)
-                self.app.lastMaintenanceScanPayload = value
-                self.app.lastMaintenanceScanAt = now
+                self.app?.lastMaintenanceScanPayload = value
+                self.app?.lastMaintenanceScanAt = now
                 self.applyScanPayload(value)
-                self.app.preferencesController?.applyStorageScanPayload(value)
+                self.app?.preferencesController?.applyStorageScanPayload(value)
             }
         }
     }
 
     @objc func retentionWindowChanged() {
-        guard !busy, !confirmDialogOpen, app.reachable else {
+        guard !busy, !confirmDialogOpen, app?.reachable == true else {
             if let matchIdx = Self.retentionChoices.firstIndex(where: { $0.days == selectedRetentionDays }) {
                 retentionPopup.selectItem(at: matchIdx)
                 _ = Design.syncPopUpWidth(retentionPopup)
@@ -719,7 +769,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         let previousDays = selectedRetentionDays
         selectedRetentionDays = nextDays
         _ = Design.syncPopUpWidth(retentionPopup)
-        feedbackLabel.isHidden = true
+        clearTransientFeedback()
         updateSummaryAndControls()
         fetch(force: true, rollbackRetentionDays: previousDays)
     }
@@ -843,7 +893,11 @@ final class CachePage: NSObject, NSPopoverDelegate {
             } else {
                 reclaimableValueLabel.stringValue = L10n.t("maintenance.hero.scan_failed")
             }
-            heroSubtitleLabel.stringValue = scanError
+            heroSubtitleLabel.stringValue = AccountIdentity.maskEmailsInText(
+                scanError,
+                knownEmails: [],
+                masked: AccountIdentity.isPrivacyMaskEnabled
+            )
             heroSubtitleLabel.textColor = accessibleWarningColor()
         } else if hasCompletedScan {
             reclaimableValueLabel.stringValue = formatBytes(selectedBytes)
@@ -975,10 +1029,10 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func relaunchAntigravityAndSyncState(delay: TimeInterval) {
-        app.suppressLifecycleAutoQuit(seconds: 45.0)
+        app?.suppressLifecycleAutoQuit(seconds: 45.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
-            self.app.openAntigravity()
+            self.app?.openAntigravity()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
                 guard let self, !self.busy else { return }
                 self.syncLiveRunningState()
@@ -987,15 +1041,13 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func showPreflightBlockedAlert(_ msg: String) {
-        feedbackLabel.isHidden = false
-        feedbackLabel.textColor = accessibleWarningColor()
-        feedbackLabel.stringValue = msg
+        setFeedback(msg, color: accessibleWarningColor(), isError: true)
         let warn = NSAlert()
         warn.alertStyle = .warning
         warn.messageText = L10n.t("maintenance.preflight_blocked_title")
-        warn.informativeText = msg
+        warn.informativeText = AccountIdentity.maskEmailsInText(msg, knownEmails: [], masked: AccountIdentity.isPrivacyMaskEnabled)
         warn.addButton(withTitle: L10n.t("maintenance.btn.known"))
-        var parentWindow = app.window
+        var parentWindow = app?.window
         while let sheet = parentWindow?.activeSheetWindow { parentWindow = sheet }
         if let parentWindow, parentWindow.isVisible {
             warn.beginSheetModal(for: parentWindow, completionHandler: nil)
@@ -1010,7 +1062,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
             self?.confirmDialogOpen = false
             handler(resp)
         }
-        var parentWindow = app.window
+        var parentWindow = app?.window
         while let sheet = parentWindow?.activeSheetWindow { parentWindow = sheet }
         if let parentWindow, parentWindow.isVisible {
             alert.beginSheetModal(for: parentWindow, completionHandler: wrapped)
@@ -1025,24 +1077,21 @@ final class CachePage: NSObject, NSPopoverDelegate {
         uiStillRunningKey: String,
         action: @escaping () -> Void
     ) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
-        feedbackLabel.isHidden = false
-        feedbackLabel.textColor = Design.secondary
-        feedbackLabel.stringValue = statusText
+        setFeedback(statusText, color: Design.secondary)
         app.terminateDetachedDaemonsGracefully { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 action()
             case .uiStillRunning:
                 self.setBusy(false)
                 let msg = L10n.t(uiStillRunningKey)
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1050,10 +1099,8 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "kinds": Assistant.formatDetachedDaemonKinds(kinds),
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
@@ -1072,6 +1119,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         return
         #else
         if appRunning {
+            guard let app else { return }
             setBusy(true)
             app.bridge.send(["command": "maintenance_preflight"]) { [weak self] preflightRes in
                 guard let self else { return }
@@ -1143,25 +1191,22 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func quitAntigravityAndSmartClear(scopes: [String]) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
-        feedbackLabel.isHidden = false
-        feedbackLabel.textColor = Design.secondary
-        feedbackLabel.stringValue = L10n.t("maintenance.simple.status_restarting_clean")
+        setFeedback(L10n.t("maintenance.simple.status_restarting_clean"), color: Design.secondary)
 
         app.quitAntigravityAndWaitDetailed { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 self.performSmartClear(scopes: scopes, restartAfter: true)
             case .uiStillRunning:
                 self.setBusy(false)
                 let msg = L10n.t("maintenance.error.quit_first_clear")
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1169,23 +1214,20 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "kinds": Assistant.formatDetachedDaemonKinds(kinds),
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
     }
 
     private func performSmartClear(scopes: [String], restartAfter: Bool) {
+        guard let app else { return }
         setBusy(true)
         if restartAfter {
             app.suppressLifecycleAutoQuit(seconds: 90.0)
         } else {
-            feedbackLabel.isHidden = false
-            feedbackLabel.textColor = Design.secondary
-            feedbackLabel.stringValue = L10n.t("maintenance.simple.status_cleaning")
+            setFeedback(L10n.t("maintenance.simple.status_cleaning"), color: Design.secondary)
         }
         app.bridge.send([
             "command": "maintenance_smart_clear",
@@ -1197,10 +1239,8 @@ final class CachePage: NSObject, NSPopoverDelegate {
             self.setBusy(false)
             switch response {
             case .failure(let error):
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = error.localizedDescription
-                self.app.showMessage(error.localizedDescription, error: true)
+                self.setFeedback(error.localizedDescription, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(error.localizedDescription, error: true)
                 self.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.5)
@@ -1224,13 +1264,11 @@ final class CachePage: NSObject, NSPopoverDelegate {
                 } else {
                     msg = L10n.t("maintenance.simple.success_nothing")
                 }
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = Design.secondary
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg)
+                self.setFeedback(msg, color: Design.secondary)
+                self.app?.showMessage(msg)
                 self.fetch(force: true)
-                self.app.overview?.fetch()
-                self.app.usagePage?.fetch(force: true)
+                self.app?.overview?.fetch()
+                self.app?.usagePage?.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.6)
                 }
@@ -1248,6 +1286,7 @@ final class CachePage: NSObject, NSPopoverDelegate {
         executeRestoreRequest(snapshotId: snapshotId, restartAfter: false)
         #else
         if appRunning {
+            guard let app else { return }
             setBusy(true)
             app.bridge.send(["command": "maintenance_preflight"]) { [weak self] preflightRes in
                 guard let self else { return }
@@ -1318,25 +1357,22 @@ final class CachePage: NSObject, NSPopoverDelegate {
     }
 
     private func quitAntigravityAndRestore(snapshotId: String) {
+        guard let app else { return }
         setBusy(true)
         app.suppressLifecycleAutoQuit(seconds: 90.0)
-        feedbackLabel.isHidden = false
-        feedbackLabel.textColor = Design.secondary
-        feedbackLabel.stringValue = L10n.t("maintenance.simple.status_restarting_undo")
+        setFeedback(L10n.t("maintenance.simple.status_restarting_undo"), color: Design.secondary)
 
         app.quitAntigravityAndWaitDetailed { [weak self] result in
             guard let self else { return }
-            self.app.suppressLifecycleAutoQuit(seconds: 90.0)
+            self.app?.suppressLifecycleAutoQuit(seconds: 90.0)
             switch result {
             case .exited:
                 self.executeRestoreRequest(snapshotId: snapshotId, restartAfter: true)
             case .uiStillRunning:
                 self.setBusy(false)
                 let msg = L10n.t("maintenance.restore.quit_body")
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             case .detachedDaemonsRemaining(let kinds, let pids):
                 self.setBusy(false)
@@ -1344,46 +1380,39 @@ final class CachePage: NSObject, NSPopoverDelegate {
                     "kinds": Assistant.formatDetachedDaemonKinds(kinds),
                     "pids": Assistant.formatDetachedDaemonPids(pids)
                 ])
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg, error: true)
+                self.setFeedback(msg, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(msg, error: true)
                 self.fetch(force: true)
             }
         }
     }
 
     private func executeRestoreRequest(snapshotId: String, restartAfter: Bool) {
+        guard let app else { return }
         setBusy(true)
         if restartAfter {
             app.suppressLifecycleAutoQuit(seconds: 90.0)
         } else {
-            feedbackLabel.isHidden = false
-            feedbackLabel.textColor = Design.secondary
-            feedbackLabel.stringValue = L10n.t("maintenance.simple.status_undoing")
+            setFeedback(L10n.t("maintenance.simple.status_undoing"), color: Design.secondary)
         }
         app.bridge.send(["command": "maintenance_restore", "snapshotId": snapshotId]) { [weak self] response in
             guard let self else { return }
             self.setBusy(false)
             switch response {
             case .failure(let error):
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = accessibleWarningColor()
-                self.feedbackLabel.stringValue = error.localizedDescription
-                self.app.showMessage(error.localizedDescription, error: true)
+                self.setFeedback(error.localizedDescription, color: accessibleWarningColor(), isError: true)
+                self.app?.showMessage(error.localizedDescription, error: true)
                 self.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.5)
                 }
             case .success(let value):
                 let msg = (value["message"] as? String) ?? L10n.t("maintenance.simple.success_undone")
-                self.feedbackLabel.isHidden = false
-                self.feedbackLabel.textColor = Design.secondary
-                self.feedbackLabel.stringValue = msg
-                self.app.showMessage(msg)
+                self.setFeedback(msg, color: Design.secondary)
+                self.app?.showMessage(msg)
                 self.fetch(force: true)
-                self.app.overview?.fetch()
-                self.app.usagePage?.fetch(force: true)
+                self.app?.overview?.fetch()
+                self.app?.usagePage?.fetch(force: true)
                 if restartAfter {
                     self.relaunchAntigravityAndSyncState(delay: 0.6)
                 }

@@ -49,6 +49,7 @@ enum RunningAntigravityProxyState: Equatable {
     case missing
     case mismatch(actualUrl: String, expectedUrl: String)
     case overriddenByShell(lsActualUrl: String, appInjectedUrl: String, expectedUrl: String)
+    case unknown
 }
 
 enum SystemProxyResolver {
@@ -238,8 +239,8 @@ enum SystemProxyResolver {
         return .success("\(scheme)://\(userInfoPrefix)\(host.lowercased()):\(port)")
     }
 
-    /// 脱敏代理 URL 中的认证凭据，仅供 UI 副标题与日志展示；无凭据 URL 原样返回。
-    static func redactProxyUrl(_ raw: String) -> String {
+    /// 脱敏代理 URL 中的认证凭据与敏感查询/片段，仅供 UI 副标题与日志展示。
+    static func redactProxyUrl(_ raw: String, preservePath: Bool = false) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
 
@@ -255,25 +256,26 @@ enum SystemProxyResolver {
 
         let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
         let authority = rest[..<authorityEnd]
-        let suffix = rest[authorityEnd...]
+        let pathOnly: Substring
+        if preservePath && authorityEnd < rest.endIndex && rest[authorityEnd] == "/" {
+            let suffix = rest[authorityEnd...]
+            let queryOrFrag = suffix.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? suffix.endIndex
+            pathOnly = suffix[..<queryOrFrag]
+        } else {
+            pathOnly = ""
+        }
 
         guard let atIndex = authority.lastIndex(of: "@") else {
-            return trimmed
+            return "\(schemePrefix)\(authority)\(pathOnly)"
         }
         let userInfo = authority[..<atIndex]
         let hostPart = authority[authority.index(after: atIndex)...]
         guard !userInfo.isEmpty else {
-            return trimmed
+            return "\(schemePrefix)\(authority)\(pathOnly)"
         }
 
-        let redactedUserInfo: String
-        if let colonIndex = userInfo.firstIndex(of: ":") {
-            let username = userInfo[..<colonIndex]
-            redactedUserInfo = username.isEmpty ? "[REDACTED]" : "\(username):[REDACTED]"
-        } else {
-            redactedUserInfo = "[REDACTED]"
-        }
-        return "\(schemePrefix)\(redactedUserInfo)@\(hostPart)\(suffix)"
+        // P1-8: Drop full userinfo (including username or percent-encoded email) so no identity leaks into UI/diagnostics.
+        return "\(schemePrefix)[REDACTED]@\(hostPart)\(pathOnly)"
     }
 
     static func resolve(
@@ -312,7 +314,7 @@ enum SystemProxyResolver {
                 )
             }
             if let pac = snap.pacUrl, !pac.isEmpty {
-                return .systemUnsupported(.pac(redactProxyUrl(pac)))
+                return .systemUnsupported(.pac(redactProxyUrl(pac, preservePath: true)))
             }
             if let socks = snap.socksUrl, !socks.isEmpty {
                 return .systemUnsupported(.socksOnly(redactProxyUrl(socks)))
@@ -336,36 +338,36 @@ enum SystemProxyResolver {
         ]
     }
 
-    static func processEnvironment(for pid: pid_t) -> [String: String] {
-        guard pid > 0 else { return [:] }
+    static func processEnvironment(for pid: pid_t) -> [String: String]? {
+        guard pid > 0 else { return nil }
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size: Int = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return [:]
+            return nil
         }
-        guard size <= 4 * 1024 * 1024 else { return [:] }
+        guard size <= 4 * 1024 * 1024 else { return nil }
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else {
-            return [:]
+            return nil
         }
         return parseProcArgs2Environment(buffer, length: size)
     }
 
-    static func parseProcArgs2Environment(_ buffer: [UInt8], length: Int? = nil) -> [String: String] {
+    static func parseProcArgs2Environment(_ buffer: [UInt8], length: Int? = nil) -> [String: String]? {
         let size = min(length ?? buffer.count, buffer.count)
-        guard size > MemoryLayout<Int32>.size else { return [:] }
+        guard size > MemoryLayout<Int32>.size else { return nil }
         let argc: Int32 = buffer.withUnsafeBytes { raw in
             guard raw.count >= MemoryLayout<Int32>.size else { return -1 }
             return raw.loadUnaligned(as: Int32.self)
         }
-        guard argc >= 0, argc < 65_536 else { return [:] }
+        guard argc >= 0, argc < 65_536 else { return nil }
 
         var index = MemoryLayout<Int32>.size
         while index < size && buffer[index] != 0 { index += 1 }
         while index < size && buffer[index] == 0 { index += 1 }
 
         for _ in 0..<Int(argc) {
-            guard index < size else { return [:] }
+            guard index < size else { return nil }
             while index < size && buffer[index] != 0 { index += 1 }
             index += 1
         }
@@ -402,19 +404,22 @@ enum SystemProxyResolver {
             return .notRunning
         }
 
-        let psOutput = readPsPidAndArgs()
+        guard let psOutput = readPsPidAndArgs() else {
+            return .unknown
+        }
         let pids = findAntigravityPids(inPsOutput: psOutput, appPath: appPath)
         guard pids.mainPid != nil || !pids.languageServerPids.isEmpty else {
             return .notRunning
         }
 
-        let appEnv = pids.mainPid.map { processEnvironment(for: $0) }
+        let appEnv = pids.mainPid.flatMap { processEnvironment(for: $0) }
         let lsEnvs = pids.languageServerPids.map { processEnvironment(for: $0) }
         return classifyRunningProxyState(
             expectedHttp: expectedHttp,
             expectedHttps: expectedHttps,
             appEnv: appEnv,
-            languageServerEnvs: lsEnvs
+            languageServerEnvs: lsEnvs,
+            hasMainProcess: pids.mainPid != nil
         )
     }
 
@@ -434,33 +439,122 @@ enum SystemProxyResolver {
         return result.joined(separator: ",")
     }
 
+    private enum EnvProxyEvaluation {
+        case matched(observedUrl: String)
+        case mismatch(actualUrl: String)
+        case missing
+        case unreadable
+    }
+
+    private static func evaluateEnvProxy(
+        _ env: [String: String]?,
+        expectedHttp: String,
+        expectedHttps: String
+    ) -> EnvProxyEvaluation {
+        guard let env else {
+            return .unreadable
+        }
+        let actualHttps = firstNonEmpty(env, keys: ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"])
+        let actualHttp = firstNonEmpty(env, keys: ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"])
+        let normExpHttps = normalizeForComparison(expectedHttps)
+        let normExpHttp = normalizeForComparison(expectedHttp)
+        let splitProtocols = !normExpHttp.isEmpty && !normExpHttps.isEmpty && normExpHttp != normExpHttps
+
+        if actualHttps == nil && actualHttp == nil {
+            return .missing
+        }
+
+        if splitProtocols {
+            guard let httpsVal = actualHttps, let httpVal = actualHttp else {
+                if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != normExpHttps {
+                    return .mismatch(actualUrl: httpsVal)
+                }
+                if let httpVal = actualHttp, normalizeForComparison(httpVal) != normExpHttp {
+                    return .mismatch(actualUrl: httpVal)
+                }
+                return .missing
+            }
+            if normalizeForComparison(httpsVal) != normExpHttps {
+                return .mismatch(actualUrl: httpsVal)
+            }
+            if normalizeForComparison(httpVal) != normExpHttp {
+                return .mismatch(actualUrl: httpVal)
+            }
+            return .matched(observedUrl: httpsVal)
+        }
+
+        let targetNorm = !normExpHttps.isEmpty ? normExpHttps : normExpHttp
+        if let httpsVal = actualHttps, normalizeForComparison(httpsVal) != targetNorm {
+            return .mismatch(actualUrl: httpsVal)
+        }
+        if let httpVal = actualHttp, normalizeForComparison(httpVal) != targetNorm {
+            return .mismatch(actualUrl: httpVal)
+        }
+        if let observed = actualHttps ?? actualHttp {
+            return .matched(observedUrl: observed)
+        }
+        return .missing
+    }
+
+    private static func firstNonEmpty(_ env: [String: String], keys: [String]) -> String? {
+        for key in keys {
+            if let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                return raw
+            }
+        }
+        return nil
+    }
+
     static func classifyRunningProxyState(
         expectedHttp: String,
         expectedHttps: String,
         appEnv: [String: String]?,
-        languageServerEnvs: [[String: String]]
+        languageServerEnvs: [[String: String]?],
+        hasMainProcess: Bool = true
     ) -> RunningAntigravityProxyState {
-        guard appEnv != nil || !languageServerEnvs.isEmpty else {
+        guard hasMainProcess || !languageServerEnvs.isEmpty else {
             return .notRunning
         }
 
-        let appProxy = appEnv.flatMap(effectiveProxyValue(from:))
-        let appMatches = appProxy.map { matchesExpected($0, expectedHttp: expectedHttp, expectedHttps: expectedHttps) } ?? false
+        let appEval: EnvProxyEvaluation? = hasMainProcess
+            ? evaluateEnvProxy(appEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps)
+            : nil
+        var appObservedMatch: String?
+        var appMismatch: String?
+        var appMissing = false
+        var appUnreadable = false
+        if let appEval {
+            switch appEval {
+            case .matched(let url):
+                appObservedMatch = url
+            case .mismatch(let actualUrl):
+                appMismatch = actualUrl
+            case .missing:
+                appMissing = true
+            case .unreadable:
+                appUnreadable = true
+            }
+        }
 
         if !languageServerEnvs.isEmpty {
             var firstMismatch: String?
+            var firstMatched: String?
             var hasMissing = false
+            var hasUnreadable = false
             for lsEnv in languageServerEnvs {
-                if let lsProxy = effectiveProxyValue(from: lsEnv) {
-                    if !matchesExpected(lsProxy, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
-                        if firstMismatch == nil { firstMismatch = lsProxy }
-                    }
-                } else {
+                switch evaluateEnvProxy(lsEnv, expectedHttp: expectedHttp, expectedHttps: expectedHttps) {
+                case .matched(let url):
+                    if firstMatched == nil { firstMatched = url }
+                case .mismatch(let actualUrl):
+                    if firstMismatch == nil { firstMismatch = actualUrl }
+                case .missing:
                     hasMissing = true
+                case .unreadable:
+                    hasUnreadable = true
                 }
             }
             if let lsMismatch = firstMismatch {
-                if appMatches, let appInjected = appProxy {
+                if let appInjected = appObservedMatch {
                     return .overriddenByShell(
                         lsActualUrl: redactProxyUrl(lsMismatch),
                         appInjectedUrl: redactProxyUrl(appInjected),
@@ -469,19 +563,34 @@ enum SystemProxyResolver {
                 }
                 return .mismatch(actualUrl: redactProxyUrl(lsMismatch), expectedUrl: redactProxyUrl(expectedHttps))
             }
-            if hasMissing {
+            if let appMismatch {
+                return .mismatch(actualUrl: redactProxyUrl(appMismatch), expectedUrl: redactProxyUrl(expectedHttps))
+            }
+            if hasMissing || appMissing {
                 return .missing
             }
-            return .matched(activeUrl: redactProxyUrl(expectedHttps))
+            if hasUnreadable || appUnreadable {
+                return .unknown
+            }
+            if let observed = firstMatched ?? appObservedMatch {
+                return .matched(activeUrl: redactProxyUrl(observed))
+            }
+            return .unknown
         }
 
-        guard let appProxy else {
+        guard let appEval else {
+            return .unknown
+        }
+        switch appEval {
+        case .matched(let observedUrl):
+            return .matched(activeUrl: redactProxyUrl(observedUrl))
+        case .mismatch(let actualUrl):
+            return .mismatch(actualUrl: redactProxyUrl(actualUrl), expectedUrl: redactProxyUrl(expectedHttps))
+        case .missing:
             return .missing
+        case .unreadable:
+            return .unknown
         }
-        if appMatches {
-            return .matched(activeUrl: redactProxyUrl(expectedHttps))
-        }
-        return .mismatch(actualUrl: redactProxyUrl(appProxy), expectedUrl: redactProxyUrl(expectedHttps))
     }
 
     private static func findAntigravityPids(
@@ -519,7 +628,7 @@ enum SystemProxyResolver {
         return (preferredMainPid ?? fallbackMainPid, languageServerPids)
     }
 
-    private static func readPsPidAndArgs() -> String {
+    private static func readPsPidAndArgs() -> String? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/ps")
         task.arguments = ["-ax", "-ww", "-o", "pid=,args="]
@@ -531,9 +640,12 @@ enum SystemProxyResolver {
             try task.run()
             let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
             task.waitUntilExit()
-            return String(data: data, encoding: .utf8) ?? ""
+            guard task.terminationStatus == 0 else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
         } catch {
-            return ""
+            return nil
         }
     }
 
@@ -600,8 +712,11 @@ enum SystemProxyResolver {
         if hostTrimmed.contains("://") {
             var cleaned = hostTrimmed
             while cleaned.hasSuffix("/") { cleaned.removeLast() }
-            if let port = parsePort(rawPort), !cleaned.contains(":\(port)") {
-                return "\(cleaned):\(port)"
+            if var comps = URLComponents(string: cleaned), comps.host?.isEmpty == false {
+                if comps.port == nil, let port = parsePort(rawPort) {
+                    comps.port = port
+                }
+                return comps.string ?? cleaned
             }
             return cleaned
         }

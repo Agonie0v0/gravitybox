@@ -31,7 +31,7 @@ import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { loadDictionaryLayers, compareLayers } from '../dist/dictionary.js';
-import { SUPPORTED_BUNDLES, extractUiStrings, foldDictionaryKey, normalizeText as normalized } from '../dist/bundle.js';
+import { SUPPORTED_BUNDLES, allowsFoldedDictionaryLookup, extractUiStrings, foldDictionaryKey, normalizeText as normalized } from '../dist/bundle.js';
 import { verifyExtractionSnapshot } from './extraction-snapshot.mjs';
 import { extractUiStringsAst } from './extract-ui-ast.mjs';
 import { extractInlineGroupsAst, inlineSlotViolations, resolveInlineGroupCoverage } from './extract-inline-groups-ast.mjs';
@@ -65,11 +65,13 @@ const canonicalKinds = kinds => [...new Set(Array.isArray(kinds) ? kinds.map(Str
 export function reconcileExtraction(uiStrings, source) {
   const rows = Array.isArray(uiStrings?.strings) ? uiStrings.strings : undefined;
   if (!rows) return { ok: false, reason: '提取结果缺少 strings 数组，无法与界面包字节对账' };
-  const actual = uiStrings.extractor === 'typescript-ast-v2'
-    ? extractUiStringsAst(source, { includeJsxRuntime: true })
-    : uiStrings.extractor === 'typescript-ast-v1'
-      ? extractUiStringsAst(source)
-      : extractUiStrings(source);
+  const actual = uiStrings.extractor === 'typescript-ast-v3'
+    ? extractUiStringsAst(source, { includeJsxRuntime: true, resolveLocalVars: true, allowPlusPrefix: true })
+    : uiStrings.extractor === 'typescript-ast-v2'
+      ? extractUiStringsAst(source, { includeJsxRuntime: true })
+      : uiStrings.extractor === 'typescript-ast-v1'
+        ? extractUiStringsAst(source)
+        : extractUiStrings(source);
   if (rows.length !== actual.length) return { ok: false, reason: `提取结果条数 ${rows.length} 与按界面包字节重新提取的 ${actual.length} 不一致（可能伪造或过期）` };
   const committed = new Map();
   for (const [index, row] of rows.entries()) {
@@ -238,8 +240,8 @@ export function reconcile(uiStrings, entries, bundleSource) {
        否则待译清单里永远躺着几条翻不了的半句话，门禁也就永远过不去。 */
     if (item.kinds?.includes('fragment')) { fragments.push({ text: item.text, count: item.count }); continue; }
     if (entries.has(key) || scopedExact.has(key)) { covered.push(key); continue; }
-    // 大小写/结尾标点不同：引擎现在大小写不敏感，能命中，但键本身不规范
-    const foldedHit = foldedEntries.get(foldDictionaryKey(key));
+    // 大小写/结尾标点不同：引擎对非纯小写单英文标识符按小写折叠查表，纯小写标识符必须精确匹配
+    const foldedHit = allowsFoldedDictionaryLookup(key) ? foldedEntries.get(foldDictionaryKey(key)) : undefined;
     if (foldedHit !== undefined) {
       caseOnly.push({ text: item.text, dictKey: foldedHit });
     } else {
@@ -474,7 +476,15 @@ export async function runCoverageReport({
 }
 
 export async function runCoverageReportCli(cliArgs = process.argv.slice(2)) {
-  const option = (name, fallback) => { const i = cliArgs.indexOf(name); return i < 0 ? fallback : cliArgs[i + 1]; };
+  const option = (name, fallback) => {
+    const i = cliArgs.indexOf(name);
+    if (i < 0) return fallback;
+    const val = cliArgs[i + 1];
+    if (val === undefined || val === '' || val.startsWith('--')) {
+      throw new Error(`参数 ${name} 缺少有效值`);
+    }
+    return val;
+  };
   const noVendor = cliArgs.includes('--no-vendor') || process.env.GRAVITYBOX_NO_VENDOR === '1';
   const result = await runCoverageReport({
     version: option('--version'),

@@ -986,6 +986,31 @@ test('redactProxyUrl preserves credential-free URLs and redacts embedded credent
     redactProxyUrl('alice:raw-secret@127.0.0.1:7890'),
     'alice:[REDACTED]@127.0.0.1:7890'
   );
+  // Core-P2-1: 无前置 / 且 query/fragment 含 @ 时不错截主机名，且全部返回分支默认剥离 URL 后缀
+  assert.equal(
+    redactProxyUrl('http://user:pw@example.test:8080?email=a@example.invalid#c@d'),
+    'http://user:[REDACTED]@example.test:8080'
+  );
+  assert.equal(
+    redactProxyUrl('user:pw@example.test:8080#frag@host'),
+    'user:[REDACTED]@example.test:8080'
+  );
+  assert.equal(
+    redactProxyUrl('http://alice:s3cr3t@127.0.0.1:7890/pac?token=secret#frag'),
+    'http://alice:[REDACTED]@127.0.0.1:7890'
+  );
+  assert.equal(
+    redactProxyUrl('http://127.0.0.1:7890/pac?token=secret#frag'),
+    'http://127.0.0.1:7890'
+  );
+  assert.equal(
+    redactProxyUrl('http://example.test:8080#token@leak'),
+    'http://example.test:8080'
+  );
+  assert.equal(
+    redactProxyUrl('example.test:8080?token=secret'),
+    'example.test:8080'
+  );
 });
 
 test('sanitizeError redacts credentials in http, https, and socks proxy URLs', () => {

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
@@ -80,8 +80,50 @@ const LOCAL_HOME_PATH_PATTERNS = [
   { label: '/home', re: /(?:^|[^A-Za-z0-9_])\/home\/([A-Za-z0-9._-]+)(?=\/|[^A-Za-z0-9._-]|$)/g, marker: '/home/' },
   { label: 'C:\\Users', re: /(?:^|[^A-Za-z0-9_])[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)([A-Za-z0-9._-]+)(?=\\|\/|[^A-Za-z0-9._-]|$)/gi, marker: 'Users' },
 ];
-const SECRET_SYNTHETIC_EXEMPT_RE = /(?:abcde|secret|dummy|fake|example|test|placeholder|fixture)/i;
-const EXAMPLE_CONTEXT_EXEMPT_RE = /(?:示例|样例|演示|demo|sample|mock|rfc\s*1918)/i;
+const SECRET_SYNTHETIC_EXEMPT_WORDS = new Set([
+  'abcde',
+  'secret',
+  'dummy',
+  'fake',
+  'example',
+  'test',
+  'placeholder',
+  'fixture',
+]);
+const SECRET_SYNTHETIC_COMPOUND_RE = /(?:abcdef|exampleplaceholder)/i;
+const PRIVATE_IP_EXEMPT_WORDS = new Set([
+  'dummy',
+  'fake',
+  'example',
+  'test',
+  'placeholder',
+  'fixture',
+  'demo',
+  'sample',
+  'mock',
+]);
+const PRIVATE_IP_EXEMPT_CONTEXT_RE = /(?:示例|样例|演示|\brfc\s*1918\b)/i;
+
+function extractPrivacyIdentifierWords(text) {
+  return text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map(w => w.toLowerCase());
+}
+
+function isSyntheticSecretLiteral(raw) {
+  if (SECRET_SYNTHETIC_COMPOUND_RE.test(raw)) return true;
+  const words = extractPrivacyIdentifierWords(raw);
+  return words.some(w => SECRET_SYNTHETIC_EXEMPT_WORDS.has(w) || SECRET_SYNTHETIC_EXEMPT_WORDS.has(w.replace(/\d+$/, '')));
+}
+
+function isSyntheticPrivateIpContext(lineText) {
+  if (PRIVATE_IP_EXEMPT_CONTEXT_RE.test(lineText)) return true;
+  const words = extractPrivacyIdentifierWords(lineText);
+  return words.some(w => PRIVATE_IP_EXEMPT_WORDS.has(w) || PRIVATE_IP_EXEMPT_WORDS.has(w.replace(/\d+$/, '')));
+}
 const SSH_PLACEHOLDER_PATH_RE = /(?:demo|example|test|fixture|placeholder|dummy|fake|sample)/i;
 const SSH_SAFE_HOST_SUFFIXES = [
   '.example',
@@ -190,6 +232,16 @@ function redactPrivateIp(ip) {
   return `${parts[0]}.${parts[1]}.*.*`;
 }
 
+function isBundledDictionaryPath(rel) {
+  return (
+    rel.startsWith('dict/') ||
+    rel.startsWith('ui-strings/') ||
+    rel.startsWith('Resources/core/dict/') ||
+    rel.startsWith('Contents/Resources/core/dict/') ||
+    rel.startsWith('resources/core/dict/')
+  );
+}
+
 /**
  * 扫描单个文本文件内容是否包含非白名单邮箱或敏感标识指纹。
  */
@@ -237,7 +289,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
   for (const { name, re, allowSynthetic } of SECRET_PATTERNS) {
     for (const match of content.matchAll(re)) {
       const raw = match[0];
-      if (allowSynthetic && SECRET_SYNTHETIC_EXEMPT_RE.test(raw)) continue;
+      if (allowSynthetic && isSyntheticSecretLiteral(raw)) continue;
       issues.push({
         code: 'DISALLOWED_SECRET_LITERAL',
         file: rel,
@@ -305,7 +357,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
     if (/^(?:10\.0\.0\.0\/8|172\.16\.0\.0\/12|192\.168\.0\.0\/16)(?:[^0-9]|$)/.test(`${rawIp}${afterOnLine}`)) {
       continue;
     }
-    if (SECRET_SYNTHETIC_EXEMPT_RE.test(lineText) || EXAMPLE_CONTEXT_EXEMPT_RE.test(lineText)) continue;
+    if (isSyntheticPrivateIpContext(lineText)) continue;
 
     issues.push({
       code: 'DISALLOWED_PRIVATE_IP',
@@ -359,7 +411,7 @@ export function scanContentForPrivacy(content, filePath, options = {}) {
     }
   }
 
-  if (!rel.startsWith('dict/') && !rel.startsWith('ui-strings/')) {
+  if (!isBundledDictionaryPath(rel)) {
     for (const match of content.matchAll(QUOTED_LITERAL_RE)) {
       const literal = match[2].trim();
       if (literal && quotedAliasHashes.has(sha256Hex(literal))) {
@@ -397,6 +449,32 @@ async function walkDirectory(dir, baseRoot, options = {}) {
   return collected;
 }
 
+function readStagedGitObjectText(repoRoot, rel) {
+  return new Promise((resolveDone, rejectDone) => {
+    const child = spawn('git', ['show', `:${rel}`], {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const chunks = [];
+    let stderr = '';
+    child.stdout.on('data', chunk => {
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', chunk => {
+      if (stderr.length < 4096) stderr += String(chunk);
+    });
+    child.on('error', rejectDone);
+    child.on('close', code => {
+      if (code !== 0) {
+        rejectDone(new Error(stderr.trim() || `git show exited with code ${code}`));
+        return;
+      }
+      const buf = Buffer.concat(chunks);
+      resolveDone(buf.toString('utf8'));
+    });
+  });
+}
+
 export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) {
   const issues = [];
   let scannedCount = 0;
@@ -407,12 +485,14 @@ export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) 
     for (const rel of stagedFiles) {
       let content = '';
       try {
-        const { stdout } = await execFileAsync('git', ['show', `:${rel}`], {
-          cwd: repoRoot,
-          maxBuffer: 16 * 1024 * 1024,
+        content = await readStagedGitObjectText(repoRoot, rel);
+      } catch (err) {
+        issues.push({
+          code: 'UNREADABLE_STAGED_FILE',
+          file: rel,
+          line: 1,
+          detail: `无法读取暂存文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
         });
-        content = stdout;
-      } catch {
         continue;
       }
       scannedCount++;
@@ -434,7 +514,14 @@ export async function runPrivacyCheck({ repoRoot = root, staged = false } = {}) 
     let content;
     try {
       content = await readFile(join(repoRoot, rel), 'utf8');
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      issues.push({
+        code: 'UNREADABLE_WORKSPACE_FILE',
+        file: rel,
+        line: 1,
+        detail: `无法读取工作区文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
+      });
       continue;
     }
     scannedCount++;
@@ -456,7 +543,14 @@ export async function scanDirectoryForPrivacy(targetDir, { excludePrefixes = [],
     let content;
     try {
       content = await readFile(join(targetDir, rel), 'utf8');
-    } catch {
+    } catch (err) {
+      if (err && err.code === 'ENOENT') continue;
+      issues.push({
+        code: 'UNREADABLE_PACKAGE_FILE',
+        file: rel,
+        line: 1,
+        detail: `无法读取产物文本文件（门禁拒绝静默跳过）：${err?.message ?? err}`,
+      });
       continue;
     }
     scannedCount++;

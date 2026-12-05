@@ -1,4 +1,5 @@
 import Cocoa
+import CFNetwork
 import CryptoKit
 
 struct AppReleaseInfo {
@@ -44,6 +45,8 @@ final class AppUpdateManager {
     private(set) var availableRelease: AppReleaseInfo?
     private(set) var downloadedDMGURL: URL?
     private(set) var downloadProgressPercent: Int? = nil
+    private(set) var downloadCompletedBytes: Int64 = 0
+    private(set) var downloadTotalBytes: Int64 = 0
     var onStateChanged: (() -> Void)?
     #if NATIVE_UI_TEST
     var checkTransport: ((URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void)?
@@ -80,7 +83,7 @@ final class AppUpdateManager {
                 return Self.normalizeVersion(ver)
             }
         }
-        return "1.2.1"
+        return "1.3.1"
     }
 
     var currentBuildDisplay: String {
@@ -105,7 +108,7 @@ final class AppUpdateManager {
                 break
             }
         }
-        return buildStr.isEmpty ? "10200" : buildStr
+        return buildStr.isEmpty ? "10301" : buildStr
     }
 
     static func normalizeVersion(_ raw: String) -> String {
@@ -132,11 +135,16 @@ final class AppUpdateManager {
     }
 
     private func transition(_ next: State) {
-        DispatchQueue.main.async { [weak self] in
+        let apply = { [weak self] in
             guard let self else { return }
             self.state = next
             self.app.syncUpdatePromptControls()
             self.onStateChanged?()
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
@@ -154,10 +162,12 @@ final class AppUpdateManager {
         onStateChanged?()
     }
 
-    func simulateDownloading(_ release: AppReleaseInfo, progressPercent: Int? = nil) {
+    func simulateDownloading(_ release: AppReleaseInfo, progressPercent: Int? = nil, completedBytes: Int64 = 0, totalBytes: Int64 = 0) {
         availableRelease = release
         downloadedDMGURL = nil
         downloadProgressPercent = progressPercent
+        downloadCompletedBytes = completedBytes
+        downloadTotalBytes = totalBytes
         state = .downloading(release)
         app.syncUpdatePromptControls()
         onStateChanged?()
@@ -167,6 +177,8 @@ final class AppUpdateManager {
         availableRelease = release
         downloadedDMGURL = dmgURL
         downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
         state = .readyToInstall(release, dmgURL)
         app.syncUpdatePromptControls()
         onStateChanged?()
@@ -175,6 +187,15 @@ final class AppUpdateManager {
     func simulateFailed(_ message: String) {
         downloadProgressPercent = nil
         state = .failed(message)
+        app.syncUpdatePromptControls()
+        onStateChanged?()
+    }
+
+    func simulateInstalling(_ release: AppReleaseInfo) {
+        availableRelease = release
+        downloadedDMGURL = nil
+        downloadProgressPercent = nil
+        state = .installing(release)
         app.syncUpdatePromptControls()
         onStateChanged?()
     }
@@ -206,11 +227,19 @@ final class AppUpdateManager {
         req.setValue("GravityBox/\(currentVersion)", forHTTPHeaderField: "User-Agent")
         req.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
 
+        let proxyResolution = app.currentProxyResolution()
+        let defaultTransport: (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void = { request, completion in
+            let session = Self.makeUpdateSession(resolution: proxyResolution, requestTimeout: 10, resourceTimeout: 20)
+            session.dataTask(with: request) { data, response, error in
+                defer { session.finishTasksAndInvalidate() }
+                completion(data, response, error)
+            }.resume()
+        }
         let transport: (URLRequest, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
         #if NATIVE_UI_TEST
-        transport = checkTransport ?? { request, completion in URLSession.shared.dataTask(with: request, completionHandler: completion).resume() }
+        transport = checkTransport ?? defaultTransport
         #else
-        transport = { request, completion in URLSession.shared.dataTask(with: request, completionHandler: completion).resume() }
+        transport = defaultTransport
         #endif
         transport(req) { [weak self] data, response, error in
           DispatchQueue.main.async {
@@ -265,7 +294,8 @@ final class AppUpdateManager {
             let body = (json["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let publishedRaw = (json["published_at"] as? String) ?? ""
             let publishedDate = publishedRaw.count >= 10 ? String(publishedRaw.prefix(10)) : L10n.t("update.latest_build", fallback: "最新构建")
-            let htmlURL = Self.httpsURL(from: json["html_url"] as? String) ?? Self.releasesPageURL
+            let parsedHtmlURL = Self.httpsURL(from: json["html_url"] as? String)
+            let htmlURL = parsedHtmlURL?.host?.lowercased() == "github.com" ? parsedHtmlURL! : Self.releasesPageURL
 
             let assetList = (json["assets"] as? [[String: Any]]) ?? []
             let assetNames = assetList.compactMap { $0["name"] as? String }
@@ -427,12 +457,117 @@ final class AppUpdateManager {
         try UpdatePackageIntegrity.verify(file, expected: expected)
     }
 
-    private static func makeUpdateDownloadSession() -> URLSession {
+    final class HttpsOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate {
+        private struct ProxyCredentialEntry {
+            let host: String
+            let port: Int
+            let user: String
+            let password: String
+        }
+
+        private let proxyCredentials: [ProxyCredentialEntry]
+
+        init(proxyResolution: ProxyResolution? = nil) {
+            var entries: [ProxyCredentialEntry] = []
+            if case let .active(httpUrl, httpsUrl, _, _) = proxyResolution {
+                for raw in [httpUrl, httpsUrl] {
+                    if let components = URLComponents(string: raw),
+                       let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       !host.isEmpty,
+                       let port = components.port,
+                       let user = components.user,
+                       !user.isEmpty {
+                        entries.append(ProxyCredentialEntry(
+                            host: host,
+                            port: port,
+                            user: user,
+                            password: components.password ?? ""
+                        ))
+                    }
+                }
+            }
+            self.proxyCredentials = entries
+            super.init()
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard request.url?.scheme?.lowercased() == "https" else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            let space = challenge.protectionSpace
+            let method = space.authenticationMethod
+            let allowedMethod = method == NSURLAuthenticationMethodHTTPBasic
+                || method == NSURLAuthenticationMethodHTTPDigest
+                || method == NSURLAuthenticationMethodDefault
+            guard space.isProxy(),
+                  challenge.previousFailureCount == 0,
+                  allowedMethod,
+                  !proxyCredentials.isEmpty else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let host = space.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let matched = proxyCredentials.first(where: { $0.host == host && $0.port == space.port }) else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            let credential = URLCredential(user: matched.user, password: matched.password, persistence: .forSession)
+            completionHandler(.useCredential, credential)
+        }
+    }
+
+    static func applyProxy(_ resolution: ProxyResolution, to config: URLSessionConfiguration) {
+        guard case let .active(httpUrl, httpsUrl, noProxy, _) = resolution else { return }
+        var dict: [AnyHashable: Any] = [:]
+        if let u = URL(string: httpUrl), let host = u.host, let port = u.port {
+            dict[kCFNetworkProxiesHTTPEnable as String] = 1
+            dict[kCFNetworkProxiesHTTPProxy as String] = host
+            dict[kCFNetworkProxiesHTTPPort as String] = port
+        }
+        if let u = URL(string: httpsUrl), let host = u.host, let port = u.port {
+            dict[kCFNetworkProxiesHTTPSEnable as String] = 1
+            dict[kCFNetworkProxiesHTTPSProxy as String] = host
+            dict[kCFNetworkProxiesHTTPSPort as String] = port
+        }
+        let exceptions = noProxy
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !exceptions.isEmpty {
+            dict[kCFNetworkProxiesExceptionsList as String] = exceptions
+        }
+        if !dict.isEmpty {
+            config.connectionProxyDictionary = dict
+        }
+    }
+
+    static func makeUpdateSession(
+        resolution: ProxyResolution,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.waitsForConnectivity = false
-        return URLSession(configuration: config)
+        applyProxy(resolution, to: config)
+        return URLSession(configuration: config, delegate: HttpsOnlyRedirectDelegate(proxyResolution: resolution), delegateQueue: nil)
     }
 
     private final class LockedDownloadHandle: @unchecked Sendable {
@@ -492,7 +627,7 @@ final class AppUpdateManager {
         session: URLSession,
         url: URL,
         destination: URL,
-        onProgress: @escaping @Sendable (Int) -> Void
+        onProgress: @escaping @Sendable (Int, Int64, Int64) -> Void
     ) async throws {
         let handle = LockedDownloadHandle()
         try await withTaskCancellationHandler {
@@ -522,7 +657,7 @@ final class AppUpdateManager {
                     guard progress.totalUnitCount > 0 else { return }
                     let pct = max(0, min(100, Int((progress.fractionCompleted * 100.0).rounded(.down))))
                     if handle.shouldReport(percent: pct) {
-                        onProgress(pct)
+                        onProgress(pct, progress.completedUnitCount, progress.totalUnitCount)
                     }
                 }
                 handle.bind(task: task, observation: observation)
@@ -538,15 +673,21 @@ final class AppUpdateManager {
         downloadInFlight = true
         downloadedDMGURL = nil
         downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
         transition(.downloading(release))
         let targetFile = cachedDMGPath(for: release.version)
+        let proxyResolution = app.currentProxyResolution()
         downloadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let reportProgress: @Sendable (Int) -> Void = { [weak self] pct in
+            let reportProgress: @Sendable (Int, Int64, Int64) -> Void = { [weak self] pct, completed, total in
                 Task { @MainActor [weak self] in
                     guard let self, self.downloadInFlight else { return }
                     if case .downloading = self.state {
                         self.downloadProgressPercent = pct
+                        self.downloadCompletedBytes = max(0, completed)
+                        self.downloadTotalBytes = max(0, total)
+                        self.app.syncUpdatePromptControls()
                         self.onStateChanged?()
                     }
                 }
@@ -566,7 +707,7 @@ final class AppUpdateManager {
                 guard let dmgURL = release.dmgURL, let shaURL = release.sha256URL else {
                     throw UpdatePackageIntegrity.failure(L10n.t("update.error.missing_assets", fallback: "该版本缺少安装包或 SHA-256 校验文件，已停止更新；当前版本仍可继续使用。"))
                 }
-                let session = Self.makeUpdateDownloadSession()
+                let session = Self.makeUpdateSession(resolution: proxyResolution, requestTimeout: 30, resourceTimeout: 300)
                 defer { session.invalidateAndCancel() }
                 let shaText: String
                 do { let (data, response) = try await session.data(from: shaURL); guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 65536, let decoded = String(data: data, encoding: .utf8) else { throw URLError(.badServerResponse) }; shaText = decoded }
@@ -599,6 +740,8 @@ final class AppUpdateManager {
             let result = await withTaskCancellationHandler { await preparation.value } onCancel: { preparation.cancel() }
                 self.downloadInFlight = false
                 self.downloadProgressPercent = nil
+                self.downloadCompletedBytes = 0
+                self.downloadTotalBytes = 0
                 let shouldAutoInstall = self.pendingInstallAfterDownload
                 self.pendingInstallAfterDownload = false
                 switch result {
@@ -617,7 +760,25 @@ final class AppUpdateManager {
         }
     }
 
-    func cancelDownload() { pendingInstallAfterDownload = false; downloadProgressPercent = nil; downloadTask?.cancel() }
+    func cancelDownload() {
+        pendingInstallAfterDownload = false
+        downloadProgressPercent = nil
+        downloadCompletedBytes = 0
+        downloadTotalBytes = 0
+        downloadTask?.cancel()
+    }
+
+    /// 显式下载并校验更新包，完成后停留在 .readyToInstall 由用户确认「重启并安装」。
+    /// 命中本地缓存时亦交由 preDownloadRelease 后台实用队列完成 SHA-256 校验，避免阻塞主线程。
+    func downloadRelease(_ release: AppReleaseInfo) {
+        guard !installationInFlight else { return }
+        if downloadInFlight {
+            transition(.downloading(release))
+            return
+        }
+        pendingInstallAfterDownload = false
+        preDownloadRelease(release, silent: false)
+    }
 
     func installRelease(_ release: AppReleaseInfo) {
         guard !installationInFlight else { return }
@@ -627,6 +788,12 @@ final class AppUpdateManager {
             return
         }
         installationInFlight = true
+        let cached = cachedDMGPath(for: release.version)
+        if FileManager.default.fileExists(atPath: cached.path),
+           FileManager.default.fileExists(atPath: cached.appendingPathExtension("sha256").path) {
+            executeInstall(release: release, dmgFile: cached)
+            return
+        }
         // The cached path must pass the same validation as a newly downloaded package.
         preDownloadRelease(release, silent: false) { [weak self] result in
             switch result {
@@ -720,6 +887,47 @@ final class AppUpdateManager {
         return DispatchQueue.main.sync(execute: build)
     }
 
+    static func hasPendingOrUnresolvedUpdateTransactions(stateDir: URL, fileManager: FileManager = .default) -> Bool {
+        let txRoot = stateDir.appendingPathComponent("updates/transactions", isDirectory: true)
+        guard let txEntries = try? fileManager.contentsOfDirectory(
+            at: txRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        var confirmedCount = 0
+        for txURL in txEntries {
+            let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard txValues?.isSymbolicLink != true,
+                  txValues?.isDirectory == true,
+                  txURL.lastPathComponent.hasPrefix("install-") else {
+                continue
+            }
+            let receiptURL = txURL.appendingPathComponent(UpdateInstaller.receiptName)
+            guard fileManager.fileExists(atPath: receiptURL.path) else {
+                return true
+            }
+            guard let rData = try? Data(contentsOf: receiptURL),
+                  let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData) else {
+                continue
+            }
+            if receipt.phase == "prepared" || receipt.phase == "rolled-back" {
+                return true
+            }
+            if receipt.phase == "confirmed" {
+                confirmedCount += 1
+                if confirmedCount > 1 { return true }
+                for stagedName in ["GravityBox.app", "installer", "mount", "i18n"] {
+                    if fileManager.fileExists(atPath: txURL.appendingPathComponent(stagedName).path) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// Invoked only after a successful backend status reply, never merely because the app started.
     func cleanupAfterSuccessfulLaunch() {
         #if !NATIVE_UI_TEST
@@ -730,7 +938,9 @@ final class AppUpdateManager {
         guard !cleanupInFlight, !launchCleanupCompleted, !installationInFlight else { return }
         let arguments = CommandLine.arguments, version = currentVersion, bundle = Bundle.main.bundleURL, stateDir = app.state
         let hasReceipt = arguments.contains("--update-receipt")
-        if !hasReceipt && app.configuration.value.lastCleanedVersion == version {
+        if !hasReceipt
+            && app.configuration.value.lastCleanedVersion == version
+            && !Self.hasPendingOrUnresolvedUpdateTransactions(stateDir: stateDir) {
             launchCleanupCompleted = true
             return
         }
@@ -774,7 +984,8 @@ final class AppUpdateManager {
         restartedAfterUpdate: Bool = false,
         currentVersionOverride: String? = nil,
         downloadsDirectory: URL? = nil,
-        detachMountedVolumes: Bool = false
+        detachMountedVolumes: Bool = false,
+        currentAppBundleOverride: URL? = nil
     ) -> Int {
         guard successfulLaunchConfirmed else { return 0 }
         let snapshot = captureCleanupSnapshot(currentVersionOverride: currentVersionOverride)
@@ -801,9 +1012,12 @@ final class AppUpdateManager {
 
                 if isDir && name == "transactions" {
                     if snapshot.isInstalling { continue }
-                    if let txEntries = try? fm.contentsOfDirectory(at: entryURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles]) {
+                    if let txEntries = try? fm.contentsOfDirectory(at: entryURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey], options: [.skipsHiddenFiles]) {
+                        let currentBundleURL = currentAppBundleOverride ?? Bundle.main.bundleURL
+                        let currentBundlePath = currentBundleURL.resolvingSymlinksInPath().standardizedFileURL.path
+                        var confirmedTransactions: [(txURL: URL, receipt: UpdateInstallReceipt, modifiedAt: Date)] = []
                         for txURL in txEntries {
-                            let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                            let txValues = try? txURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey])
                             guard txValues?.isSymbolicLink != true, txValues?.isDirectory == true, txURL.lastPathComponent.hasPrefix("install-") else { continue }
                             let receiptURL = txURL.appendingPathComponent(UpdateInstaller.receiptName)
                             if !fm.fileExists(atPath: receiptURL.path) {
@@ -811,13 +1025,91 @@ final class AppUpdateManager {
                                 continue
                             }
                             if let rData = try? Data(contentsOf: receiptURL),
-                               let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData),
-                               receipt.phase == "confirmed" {
-                                for stagedName in ["GravityBox.app", "installer", "mount"] {
-                                    let stagedItem = txURL.appendingPathComponent(stagedName)
-                                    if fm.fileExists(atPath: stagedItem.path), (try? fm.removeItem(at: stagedItem)) != nil {
+                               let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData) {
+                                if receipt.phase == "confirmed" {
+                                    for stagedName in ["GravityBox.app", "installer", "mount", "i18n"] {
+                                        let stagedItem = txURL.appendingPathComponent(stagedName)
+                                        if fm.fileExists(atPath: stagedItem.path), (try? fm.removeItem(at: stagedItem)) != nil {
+                                            cleanedCount += 1
+                                        }
+                                    }
+                                    let receiptMtime = (try? receiptURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                                        ?? txValues?.contentModificationDate
+                                        ?? .distantPast
+                                    confirmedTransactions.append((txURL: txURL, receipt: receipt, modifiedAt: receiptMtime))
+                                } else if receipt.phase == "rolled-back" {
+                                    // Rolled-back transactions leave the broken new bundle at `backupPath` and keep no valid recovery point.
+                                    let backupURL = URL(fileURLWithPath: receipt.backupPath)
+                                    let targetURL = URL(fileURLWithPath: receipt.targetPath)
+                                    let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
+                                    let backupIsSymlink = (try? backupURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                    var backupRemovalFailed = false
+                                    if !backupIsSymlink,
+                                       backupURL != targetURL,
+                                       backupResolved != currentBundlePath,
+                                       backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+                                       backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-"),
+                                       fm.fileExists(atPath: backupURL.path) {
+                                        if (try? fm.removeItem(at: backupURL)) != nil {
+                                            cleanedCount += 1
+                                        } else {
+                                            backupRemovalFailed = true
+                                        }
+                                    }
+                                    if !backupRemovalFailed, (try? fm.removeItem(at: txURL)) != nil {
                                         cleanedCount += 1
                                     }
+                                } else if receipt.phase == "prepared" {
+                                    // Pre-swap failed / aborted install: only evict when both running app & target still match oldAppHash.
+                                    let backupURL = URL(fileURLWithPath: receipt.backupPath)
+                                    let targetURL = URL(fileURLWithPath: receipt.targetPath)
+                                    let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
+                                    let backupIsSymlink = (try? backupURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+                                    let matchesOldApp: Bool = {
+                                        guard let oldHash = receipt.oldAppHash, !oldHash.isEmpty else { return false }
+                                        let runningHash = try? UpdatePackageIntegrity.appHash(currentBundleURL)
+                                        let targetHash = try? UpdatePackageIntegrity.appHash(targetURL)
+                                        return runningHash == oldHash && targetHash == oldHash
+                                    }()
+                                    guard matchesOldApp else { continue }
+                                    var backupRemovalFailed = false
+                                    if !backupIsSymlink,
+                                       backupURL != targetURL,
+                                       backupResolved != currentBundlePath,
+                                       backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+                                       backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-"),
+                                       fm.fileExists(atPath: backupURL.path) {
+                                        if (try? fm.removeItem(at: backupURL)) != nil {
+                                            cleanedCount += 1
+                                        } else {
+                                            backupRemovalFailed = true
+                                        }
+                                    }
+                                    if !backupRemovalFailed, (try? fm.removeItem(at: txURL)) != nil {
+                                        cleanedCount += 1
+                                    }
+                                }
+                            }
+                        }
+                        if confirmedTransactions.count > 1 {
+                            let sortedConfirmed = confirmedTransactions.sorted { lhs, rhs in
+                                if lhs.modifiedAt != rhs.modifiedAt { return lhs.modifiedAt > rhs.modifiedAt }
+                                return lhs.txURL.lastPathComponent > rhs.txURL.lastPathComponent
+                            }
+                            for obsolete in sortedConfirmed.dropFirst(1) {
+                                let backupURL = URL(fileURLWithPath: obsolete.receipt.backupPath)
+                                let targetURL = URL(fileURLWithPath: obsolete.receipt.targetPath)
+                                let backupResolved = backupURL.resolvingSymlinksInPath().standardizedFileURL.path
+                                if backupURL != targetURL,
+                                   backupResolved != currentBundlePath,
+                                   backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+                                   backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-"),
+                                   fm.fileExists(atPath: backupURL.path),
+                                   (try? fm.removeItem(at: backupURL)) != nil {
+                                    cleanedCount += 1
+                                }
+                                if (try? fm.removeItem(at: obsolete.txURL)) != nil {
+                                    cleanedCount += 1
                                 }
                             }
                         }
@@ -939,7 +1231,8 @@ final class AppUpdateManager {
         workDirPath: String,
         dmgFilePath _: String = "",
         i18nDirPath: String? = nil,
-        appLanguage: String? = nil
+        appLanguage: String? = nil,
+        expectedTeamID: String? = UpdateInstaller.configuredExpectedTeamID()
     ) -> String {
         let helper = URL(fileURLWithPath: workDirPath).appendingPathComponent("installer").path
         let receipt = URL(fileURLWithPath: workDirPath).appendingPathComponent(UpdateInstaller.receiptName).path
@@ -948,6 +1241,9 @@ final class AppUpdateManager {
         var envAssignments = ["GRAVITYBOX_I18N_DIR=" + shellQuote(resolvedI18n)]
         if let lang = appLanguage?.trimmingCharacters(in: .whitespacesAndNewlines), !lang.isEmpty {
             envAssignments.append("GRAVITYBOX_LANGUAGE=" + shellQuote(lang))
+        }
+        if let teamID = expectedTeamID?.trimmingCharacters(in: .whitespacesAndNewlines), !teamID.isEmpty {
+            envAssignments.append("GRAVITYBOX_EXPECTED_TEAM_ID=" + shellQuote(teamID))
         }
         let body = """
         trap "" HUP TERM INT QUIT PIPE
@@ -985,6 +1281,27 @@ final class AppUpdateManager {
         return candidates.first { dir in
             fileManager.fileExists(atPath: dir.appendingPathComponent("en.json").path)
         }
+    }
+
+    static func cleanupPreparedInstallArtifactsIfUnexchanged(workDir: URL, fileManager: FileManager = .default) {
+        let receiptURL = workDir.appendingPathComponent(UpdateInstaller.receiptName)
+        if !fileManager.fileExists(atPath: receiptURL.path) {
+            try? fileManager.removeItem(at: workDir)
+            return
+        }
+        guard let rData = try? Data(contentsOf: receiptURL),
+              let receipt = try? JSONDecoder().decode(UpdateInstallReceipt.self, from: rData),
+              receipt.phase == "prepared" else {
+            return
+        }
+        let backupURL = URL(fileURLWithPath: receipt.backupPath)
+        let targetURL = URL(fileURLWithPath: receipt.targetPath)
+        if backupURL != targetURL,
+           backupURL.deletingLastPathComponent() == targetURL.deletingLastPathComponent(),
+           backupURL.lastPathComponent.hasPrefix(".GravityBox-backup-") {
+            try? fileManager.removeItem(at: backupURL)
+        }
+        try? fileManager.removeItem(at: workDir)
     }
 
     private func executeInstall(release: AppReleaseInfo, dmgFile: URL) {
@@ -1074,6 +1391,7 @@ final class AppUpdateManager {
                         try updater.run()
                         updater.waitUntilExit()
                         guard updater.terminationStatus == 0 else {
+                            Self.cleanupPreparedInstallArtifactsIfUnexchanged(workDir: workDir)
                             self.installationInFlight = false
                             self.transition(.failed(L10n.t(
                                 "update.error.helper_launch_failed",
@@ -1084,12 +1402,13 @@ final class AppUpdateManager {
                         }
                         self.app.quitForUpdate()
                     } catch {
+                        Self.cleanupPreparedInstallArtifactsIfUnexchanged(workDir: workDir)
                         self.installationInFlight = false
                         self.transition(.failed(L10n.t("update.error.helper_launch_failed", ["error": error.localizedDescription], fallback: "无法启动安装辅助脚本，旧版本和恢复材料已保留：\(error.localizedDescription)")))
                     }
                 }
             } catch {
-                if !fm.fileExists(atPath: workDir.appendingPathComponent(UpdateInstaller.receiptName).path) { try? fm.removeItem(at: workDir) }
+                Self.cleanupPreparedInstallArtifactsIfUnexchanged(workDir: workDir, fileManager: fm)
                 DispatchQueue.main.async {
                     self.installationInFlight = false
                     if !fm.fileExists(atPath: dmgFile.path) {

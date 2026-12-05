@@ -1,3 +1,5 @@
+import type { ApiPricingEntry } from '../pricing.js';
+
 /**
  * 会话状态 HUD 与向上展开详情卡片 (Popover Panels) 核心类型与接口契约
  * 指标来源、统计范围与缺失值遵循 CONVERSATION_STATUS_HUD_ARCHITECTURE.md。
@@ -267,9 +269,9 @@ export interface ConversationHudMetrics {
     usedRatio: number;
     /** 上下文占比格式化 (如 "88%") */
     usedRatioFormatted: string;
-    /** 当前单步上下文缓存复用率 (0.0 ~ 1.0, 即 cachedContextTokens / usedTokens) */
-    stepCacheRatio?: number;
-    /** 当前单步上下文缓存复用率格式化 (如 "96%") */
+    /** 当前单步上下文缓存复用率 (0.0 ~ 1.0, 无实测 usage 时为 null) */
+    stepCacheRatio?: number | null;
+    /** 当前单步上下文缓存复用率格式化 (如 "96%", 无实测 usage 时为空串) */
     stepCacheRatioFormatted?: string;
     /**
      * 100% 真实底层上下文构成明细：
@@ -476,4 +478,68 @@ export interface ICdpHudBridge {
   broadcastMetrics(metrics: ConversationHudMetrics): Promise<void>;
   onClientEvent(handler: (event: HudClientEvent) => void): void;
   dispose(): void;
+}
+
+export interface ComputeHudMetricsInput {
+  conversationId?: string;
+  paneSlotId?: string;
+  sessionRevision?: number;
+  metricsSequence?: number;
+  availability?: HudDataAvailability;
+  observedAt?: number | null;
+  lastSuccessAt?: number | null;
+  failedChildCount?: number;
+  isStreaming?: boolean;
+  activityPhase?: HudActivityPhase;
+  isSubagentRunning?: boolean;
+  runningSubagentCount?: number;
+  subagentCount?: number;
+  subagentSteps?: number;
+  totalStepsOverride?: number;
+  allowDbActiveStepInference?: boolean;
+  isSubagentTrajectory?: boolean;
+  isBtwTrajectory?: boolean;
+  inheritedContextStep?: ComputeHudMetricsInput['steps'][number];
+  inheritedGenMetadata?: ParsedGenMetadata;
+  modelId?: string;
+  modelCapacity?: number;
+  pricingTable?: Record<string, ApiPricingEntry>;
+  genMetadata?: ParsedGenMetadata;
+  executorMetadata?: ParsedExecutorMetadata;
+  extraUsageGenerations?: Array<{
+    generation: ParsedGenMetadata;
+    isChildStep?: boolean;
+    timestampSeconds?: number | null;
+  }>;
+  contextSteps?: ComputeHudMetricsInput['steps'];
+  steps: Array<{
+    idx?: number;
+    step_type?: number;
+    stepType?: number;
+    status?: number;
+    t_start?: number | null;
+    startTimeSeconds?: number | null;
+    createdAtSeconds?: number | null;
+    t_first_token?: number | null;
+    firstTokenSeconds?: number | null;
+    t_end?: number | null;
+    endTimeSeconds?: number | null;
+    finishedGeneratingSeconds?: number | null;
+    completedAtSeconds?: number | null;
+    childConversationIds?: string[];
+    rawInput?: number;
+    rawInputTokens?: number;
+    cachedTokens?: number;
+    cachedReadTokens?: number;
+    cacheWriteTokens?: number;
+    outputTokens?: number;
+    reasoningTokens?: number;
+    candidateTokens?: number;
+    modelMaxTokens?: number;
+    modelName?: string;
+    toolCallName?: string;
+    isSubagentStep?: boolean;
+    hasUsage?: boolean;
+    generation?: ParsedGenMetadata;
+  }>;
 }

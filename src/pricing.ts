@@ -1,6 +1,8 @@
 import {
   normalizeModelId,
   stripModelProviderPrefix,
+  THINKING_EFFORT_DISPLAY_TOKENS,
+  THINKING_EFFORT_SUFFIX_TOKENS,
   TIERED_OR_THINKING_EFFORT_SUFFIX_RE,
 } from './model-identity.js';
 import {
@@ -81,7 +83,7 @@ export const PRICING_METADATA = {
   version: CATALOG_PRICING_VERSION || '2026-11-13',
   updatedAt: CATALOG_PRICING_UPDATED_AT || '',
   sourceUrl: 'https://cloud.google.com/vertex-ai/pricing',
-  effectiveDate: '2026-11-01',
+  effectiveDate: '2026-12-01',
   currency: 'USD',
   conditions: 'List prices for standard context tier, input caching enabled, per million tokens',
 };
@@ -92,7 +94,13 @@ function mergeIntervalProvenance(
   iv: ApiPricingInterval,
   baseProv?: ApiPricing['provenance']
 ): ApiPricing['provenance'] | undefined {
-  if (!baseProv) return iv.provenance;
+  if (!baseProv) {
+    if (!iv.provenance && !iv.validFrom && !iv.validUntil) return undefined;
+    const prov: NonNullable<ApiPricing['provenance']> = { ...(iv.provenance ?? {}) };
+    if (!prov.validUntil && iv.validUntil) prov.validUntil = iv.validUntil;
+    if (!prov.validFrom && iv.validFrom) prov.validFrom = iv.validFrom;
+    return prov;
+  }
   const mergedProv: NonNullable<ApiPricing['provenance']> = {
     ...baseProv,
     ...(iv.provenance ?? {}),
@@ -106,6 +114,62 @@ function mergeIntervalProvenance(
     else delete mergedProv.validFrom;
   }
   return mergedProv;
+}
+
+/**
+ * 计算当前时刻下价格表中所有时序条目的有效窗口指纹。
+ * 用于在跨越 UTC 零点调价/促销到期边界时自动触发 pricingRevision 与多层汇总缓存失效。
+ */
+export function computeActivePricingWindowSignature(
+  rawTable: Record<string, ApiPricingEntry> | null | undefined,
+  timestampSeconds = Math.floor(Date.now() / 1000)
+): string {
+  if (!rawTable || typeof rawTable !== 'object') return '';
+  const eventMs = timestampSeconds * 1000;
+  const parts: string[] = [];
+  const keys = Object.keys(rawTable).sort();
+  for (const key of keys) {
+    const entry = rawTable[key];
+    if (!entry || !isTemporalPricingEntry(entry)) continue;
+    const intervals = Array.isArray(entry)
+      ? entry
+      : (Array.isArray(entry.intervals) && entry.intervals.length > 0 ? entry.intervals : null);
+    if (intervals) {
+      let matchedIdx = -1;
+      for (let i = 0; i < intervals.length; i += 1) {
+        const iv = intervals[i]!;
+        const fromMs = iv.validFrom ? Date.parse(iv.validFrom) : Number.NEGATIVE_INFINITY;
+        const untilMs = iv.validUntil ? Date.parse(iv.validUntil) : Number.POSITIVE_INFINITY;
+        if (eventMs >= fromMs && eventMs < untilMs) {
+          matchedIdx = i;
+          break;
+        }
+      }
+      if (matchedIdx < 0) {
+        for (let i = 0; i < intervals.length; i += 1) {
+          const iv = intervals[i]!;
+          if (!iv.validUntil) continue;
+          const untilMs = Date.parse(iv.validUntil);
+          const fromMs = iv.validFrom ? Date.parse(iv.validFrom) : Number.NEGATIVE_INFINITY;
+          if (eventMs >= fromMs && eventMs >= untilMs && eventMs <= untilMs + 1000) {
+            matchedIdx = i;
+            break;
+          }
+        }
+      }
+      const matched = matchedIdx >= 0 ? intervals[matchedIdx] : null;
+      const untilRaw = matched?.provenance?.validUntil ?? matched?.validUntil ?? null;
+      const expired = Boolean(untilRaw && Date.parse(untilRaw) < eventMs);
+      parts.push(`${key}:${matchedIdx}:${expired ? 'e' : 'a'}`);
+    } else if (!Array.isArray(entry)) {
+      const untilRaw = entry.provenance?.validUntil ?? null;
+      const fromRaw = entry.provenance?.validFrom ?? null;
+      const beforeFrom = Boolean(fromRaw && eventMs < Date.parse(fromRaw));
+      const expired = Boolean(untilRaw && Date.parse(untilRaw) < eventMs);
+      parts.push(`${key}:${beforeFrom ? 'p' : expired ? 'e' : 'a'}`);
+    }
+  }
+  return parts.join(';');
 }
 
 export function isTemporalPricingEntry(entry: ApiPricingEntry | undefined): boolean {
@@ -187,6 +251,11 @@ export function resolvePricingForTimestamp(
 
   const baseProv = !Array.isArray(entry) ? entry.provenance : undefined;
   const mergedProvenance = mergeIntervalProvenance(match, baseProv);
+  const cwSource = match.cacheWrite !== undefined
+    ? match.cacheWrite
+    : !Array.isArray(entry) && entry.cacheWrite !== undefined
+      ? entry.cacheWrite
+      : undefined;
   const tierSource = match.contextTiers !== undefined
     ? match.contextTiers
     : !Array.isArray(entry) && entry.contextTiers !== undefined
@@ -194,19 +263,19 @@ export function resolvePricingForTimestamp(
       : undefined;
 
   return {
-    model: match.model ?? fallbackModelName ?? (!Array.isArray(entry) ? entry.model : ''),
+    model: match.model?.trim() || fallbackModelName?.trim() || (!Array.isArray(entry) ? entry.model : ''),
     input: match.input,
     output: match.output,
     cached: match.cached,
-    ...(match.cacheWrite !== undefined ? { cacheWrite: match.cacheWrite } : {}),
+    ...(cwSource !== undefined ? { cacheWrite: cwSource } : {}),
     ...(tierSource !== undefined ? { contextTiers: tierSource } : {}),
     provenance: mergedProvenance,
-    ...(entry && !Array.isArray(entry) && entry.intervals ? { intervals: entry.intervals } : {}),
   };
 }
 
 export function priceStatus(price: ApiPricing | ApiPricingInterval[], now = Date.now()) {
-  const p = Array.isArray(price) ? resolvePricingForTimestamp(price, Math.floor(now / 1000)) : price;
+  const hasIntervals = Array.isArray(price) || (Array.isArray(price?.intervals) && price.intervals.length > 0);
+  const p = hasIntervals ? resolvePricingForTimestamp(price, Math.floor(now / 1000)) : (price as ApiPricing);
   if (!p) return 'historical';
   if (p.provenance?.validUntil && Date.parse(p.provenance.validUntil) < now) return 'expired';
   return p.provenance?.verification === 'confirmed' ? 'confirmed' : p.provenance?.verification === 'user' ? 'user' : 'historical';
@@ -214,7 +283,9 @@ export function priceStatus(price: ApiPricing | ApiPricingInterval[], now = Date
 
 const SORTED_DEFAULT_PRICE_KEYS = Object.keys(DEFAULT_API_PRICES).sort((a, b) => b.length - a.length);
 const PRICING_TABLE_SORTED_KEYS_CACHE = new WeakMap<object, readonly string[]>();
-const SUFFIX_VARIANT_RE = /^(?:tiered(?:-(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking|latest|preview|trial))?|(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking|latest|preview|trial|\d{8}|\d{4}-\d{2}-\d{2}|\d{3}))(?:-thinking)?(?:-(?:\d{8}|\d{4}-\d{2}-\d{2}|\d{2}-\d{2}))?$/;
+const SUFFIX_VARIANT_RE = new RegExp(
+  `^(?:tiered(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial))?|(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest|preview|trial|\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{3}))(?:-thinking)?(?:-(?:\\d{8}|\\d{4}-\\d{2}-\\d{2}|\\d{2}-\\d{2}))?$`
+);
 
 function getSortedPricingTableKeys(pricingTable: Record<string, ApiPricingEntry>): readonly string[] {
   if (pricingTable === DEFAULT_API_PRICES) return SORTED_DEFAULT_PRICE_KEYS;
@@ -295,7 +366,7 @@ export function calculateEstimatedUsd(
   cacheWriteTokens = 0
 ): number {
   let resolvedPricing: ApiPricing;
-  if (Array.isArray(pricing)) {
+  if (Array.isArray(pricing) || (Array.isArray(pricing.intervals) && pricing.intervals.length > 0)) {
     const r = resolvePricingForTimestamp(pricing, Math.floor(Date.now() / 1000));
     if (!r) throw Error(bt('pricing.err.usage_or_rate_invalid'));
     resolvedPricing = r;
@@ -344,7 +415,7 @@ export function validatePricingIntervals(value: ApiPricingInterval[], key: strin
 
 export function validateRawPrices(table: unknown): Record<string, ApiPricingEntry> {
   if (!table || typeof table !== 'object' || Array.isArray(table)) throw Error(bt('pricing.err.table_invalid'));
-  const result: Record<string, ApiPricingEntry> = {};
+  const result: Record<string, ApiPricingEntry> = Object.create(null);
   for (const [key, value] of Object.entries(table)) {
     if (['__proto__', 'constructor', 'prototype'].includes(key)) throw Error(bt('pricing.err.illegal_entry_name', { key }));
     if (Array.isArray(value)) {
@@ -383,27 +454,50 @@ export function mergePricingEntries(
     try {
       const validated = validateRawPrices({ [key]: value });
       const incoming = validated[key];
-      const base = merged[key];
+      const base = Object.hasOwn(merged, key) ? merged[key] : undefined;
       const baseProv = base && !Array.isArray(base) ? base.provenance : undefined;
+      let nextEntry: ApiPricingEntry | undefined = incoming;
       if (incoming && baseProv) {
         if (Array.isArray(incoming)) {
-          for (const iv of incoming) {
-            iv.provenance = mergeIntervalProvenance(iv, baseProv);
-          }
+          nextEntry = incoming.map((iv) => ({
+            ...iv,
+            provenance: mergeIntervalProvenance(iv, baseProv),
+          }));
         } else {
-          if (incoming.provenance) {
-            incoming.provenance = { ...baseProv, ...incoming.provenance };
-          } else {
-            incoming.provenance = { ...baseProv };
+          const hasIncomingIntervals = Array.isArray(incoming.intervals) && incoming.intervals.length > 0;
+          const sanitizedBaseProv: NonNullable<ApiPricing['provenance']> = { ...baseProv };
+          if (!hasIncomingIntervals) {
+            delete sanitizedBaseProv.validFrom;
+            delete sanitizedBaseProv.validUntil;
           }
-          if (Array.isArray(incoming.intervals)) {
-            for (const iv of incoming.intervals) {
-              iv.provenance = mergeIntervalProvenance(iv, baseProv);
-            }
-          }
+          nextEntry = {
+            ...incoming,
+            provenance: incoming.provenance
+              ? { ...sanitizedBaseProv, ...incoming.provenance }
+              : sanitizedBaseProv,
+            ...(hasIncomingIntervals
+              ? {
+                  intervals: incoming.intervals!.map((iv) => ({
+                    ...iv,
+                    provenance: mergeIntervalProvenance(iv, baseProv),
+                  })),
+                }
+              : {}),
+          };
         }
+      } else if (incoming) {
+        nextEntry = Array.isArray(incoming)
+          ? incoming.map((iv) => ({ ...iv }))
+          : {
+              ...incoming,
+              ...(Array.isArray(incoming.intervals)
+                ? { intervals: incoming.intervals.map((iv) => ({ ...iv })) }
+                : {}),
+            };
       }
-      Object.assign(merged, validated);
+      if (nextEntry) {
+        merged[key] = nextEntry;
+      }
       if (acceptedKeys) acceptedKeys.add(key);
     } catch {
       warnings.push(warningPrefix + key);
@@ -565,8 +659,12 @@ export interface PricingCatalogModelInput {
 export interface PricingCatalogSourceInput {
   tier?: string | null;
   source?: string | null;
+  lastUpdated?: number | null;
   models?: readonly PricingCatalogModelInput[] | null;
 }
+
+export const POOL_ACCOUNT_LIVE_MAX_AGE_SEC = 12 * 3600;
+export const POOL_ACCOUNT_CLOUD_MAX_AGE_SEC = 24 * 3600;
 
 export interface ResolvePricingCatalogSnapshotInput {
   rawPricingTable?: Record<string, ApiPricingEntry>;
@@ -624,12 +722,13 @@ export function sanitizeFallbackTierLabel(rawTier: unknown): string {
 export function normalizeCatalogTierLabel(rawTier: unknown): string {
   const text = typeof rawTier === 'string' ? rawTier.trim() : '';
   if (!text) return '';
+  const tokenized = text.replace(/[_-]+/g, ' ');
   if (/ultra/i.test(text)) return 'ULTRA';
   if (/enterprise/i.test(text)) return 'ENTERPRISE';
-  if (/\b(?:team|teams|business|workspace)\b/i.test(text)) return 'TEAM';
-  if (/\bplus\b/i.test(text)) return 'PLUS';
-  if (/\b(?:pro|ai\s+premium)\b/i.test(text)) return 'PRO';
-  if (/\b(?:free|starter|trial)\b/i.test(text)) return 'FREE';
+  if (/\b(?:team|teams|business|workspace)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bplus\b/i.test(tokenized)) return 'PLUS';
+  if (/\b(?:pro|ai\s+premium)\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:free|starter|trial)\b/i.test(tokenized)) return 'FREE';
   return sanitizeFallbackTierLabel(text);
 }
 
@@ -667,10 +766,15 @@ interface ExtractedCatalogCandidate {
 const UNPRICED_THINKING_SUFFIX_LABELS: Record<string, string> = {
   minimal: 'Minimal',
   'extra-low': 'Extra Low',
+  extralow: 'Extra Low',
+  'x-low': 'Extra Low',
+  xlow: 'Extra Low',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
   xhigh: 'XHigh',
+  'x-high': 'XHigh',
+  extrahigh: 'XHigh',
   extra: 'Extra',
   'extra-high': 'Extra High',
   max: 'Max',
@@ -691,10 +795,23 @@ const UNPRICED_VARIANT_ORDER: Record<string, number> = {
   Orchestrator: 9,
 };
 
+const DISPLAY_TIER_PAREN_RE = new RegExp(
+  `\\s*[（(]\\s*(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*[）)]\\s*$`,
+  'i',
+);
+const DISPLAY_TIER_SPACE_RE = new RegExp(
+  `\\s+(?:${THINKING_EFFORT_DISPLAY_TOKENS})\\s*$`,
+  'i',
+);
+const UNPRICED_THINKING_SUFFIX_RE = new RegExp(
+  `^(.+?)(?:-tiered)?-(${THINKING_EFFORT_SUFFIX_TOKENS})$`,
+  'i',
+);
+
 function stripDisplayTierSuffix(displayName: string): string {
   const cleaned = displayName
-    .replace(/\s*[（(]\s*(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\s*[）)]\s*$/i, '')
-    .replace(/\s+(?:extra[\s-]*high|extra[\s-]*low|xhigh|extra|high|medium|low|minimal|max|thinking)\s*$/i, '')
+    .replace(DISPLAY_TIER_PAREN_RE, '')
+    .replace(DISPLAY_TIER_SPACE_RE, '')
     .trim();
   return cleaned || displayName;
 }
@@ -718,9 +835,7 @@ function foldUnpricedLiveCandidate(
     };
   }
   if (canonicalKey && !/^(?:chat_|tab_|model_placeholder_)/i.test(canonicalKey)) {
-    const suffixMatch = canonicalKey.match(
-      /^(.+?)(?:-tiered)?-(extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking)$/i
-    );
+    const suffixMatch = canonicalKey.match(UNPRICED_THINKING_SUFFIX_RE);
     if (suffixMatch) {
       const baseKey = suffixMatch[1]!;
       if (baseKey.length >= 2 && /[a-z0-9]/i.test(baseKey)) {
@@ -771,6 +886,23 @@ function isUserVisiblePreviewChatModel(
   return /(?:^|[-_])(?:flash[-_]lite|trial)(?:$|[-_])/i.test(id);
 }
 
+function isOrchestratorCatalogEntry(
+  baseId: string,
+  rawDisplayName: string,
+  siblingNormIds: ReadonlySet<string>
+): boolean {
+  if (resolveDynamicOrchestratorModel(baseId, rawDisplayName, siblingNormIds)) return true;
+  const strippedId = stripModelProviderPrefix(baseId).trim();
+  if (/^gemini-pro-orchestrator(?:[-_].*)?$/i.test(strippedId) || /^orchestrator$/i.test(strippedId)) {
+    return true;
+  }
+  const label = rawDisplayName.trim();
+  return (
+    /^orchestrator(?:\s*[(\uFF08]|\s+|$)/i.test(label) ||
+    /[(\uFF08]\s*orchestrator\s*[)\uFF09]$/i.test(label)
+  );
+}
+
 function extractCatalogModels(
   sourceKind: CatalogSourceKind,
   rawModels: readonly PricingCatalogModelInput[] | null | undefined,
@@ -779,7 +911,8 @@ function extractCatalogModels(
   effectiveActiveSet: Set<string>,
   feedModelSet: Set<string>,
   knownPricedKeys: ReadonlySet<string>,
-  timestampSeconds: number
+  timestampSeconds: number,
+  options?: { applyFamilySupersedeFilter?: boolean }
 ): ExtractedCatalogCandidate[] {
   if (!Array.isArray(rawModels) || rawModels.length === 0) return [];
   const siblingNormIds = new Set<string>();
@@ -848,8 +981,13 @@ function extractCatalogModels(
       continue;
     }
     const disabled = m.disabled === true || hasDisabledSuffix;
+    const isOrchestratorEntry = isOrchestratorCatalogEntry(baseId, rawDisplayName, siblingNormIds);
     const folded = resolvedPricing
-      ? { canonicalKey: initialKey, displayName: rawDisplayName }
+      ? {
+          canonicalKey: initialKey,
+          displayName: rawDisplayName,
+          ...(isOrchestratorEntry ? { isOrchestratorVariant: true } : {}),
+        }
       : foldUnpricedLiveCandidate(baseId, initialKey, rawDisplayName, siblingNormIds);
     if (!folded.canonicalKey || FORBIDDEN_CATALOG_KEYS.has(folded.canonicalKey)) continue;
 
@@ -863,23 +1001,35 @@ function extractCatalogModels(
     });
   }
 
-  if (sourceKind !== 'account_cloud') {
-    return parsed;
+  // 剔除已下架模型的孤立 Orchestrator 包装残留（如 language_server 残留 Orchestrator (Argon)，但同源无独立 gemini-4-argon 条目且不在 activeModels 中）
+  const standaloneCanonicalKeys = new Set<string>();
+  for (const c of parsed) {
+    if (!c.isOrchestratorVariant) {
+      standaloneCanonicalKeys.add(c.canonicalKey);
+    }
+  }
+  const withoutOrphanRetiredOrchestrators = parsed.filter((c) => {
+    if (!c.isOrchestratorVariant) return true;
+    return effectiveActiveSet.has(c.canonicalKey) || standaloneCanonicalKeys.has(c.canonicalKey);
+  });
+
+  if (sourceKind !== 'account_cloud' && options?.applyFamilySupersedeFilter !== true) {
+    return withoutOrphanRetiredOrchestrators;
   }
 
   const isOpenAiFamily = (key: string): boolean =>
     key.startsWith('gpt-') || /^o(?:[1-9]|[1-9]\d+)(?:$|[-_])/.test(key);
-  const hasEnabledActiveClaude = parsed.some(
+  const hasEnabledActiveClaude = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && c.canonicalKey.startsWith('claude-') && effectiveActiveSet.has(c.canonicalKey)
   );
-  const hasEnabledActiveGemini = parsed.some(
+  const hasEnabledActiveGemini = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && c.canonicalKey.startsWith('gemini-') && effectiveActiveSet.has(c.canonicalKey)
   );
-  const hasEnabledActiveOpenAi = parsed.some(
+  const hasEnabledActiveOpenAi = withoutOrphanRetiredOrchestrators.some(
     (c) => !c.disabled && isOpenAiFamily(c.canonicalKey) && effectiveActiveSet.has(c.canonicalKey)
   );
 
-  return parsed.filter((c) => {
+  return withoutOrphanRetiredOrchestrators.filter((c) => {
     if (effectiveActiveSet.has(c.canonicalKey)) return true;
     // 未出现在官方历史下架名录中的全新模型（如未来新增的 gemini-* / claude-* / gpt-*）在非禁用时直接放行，避免被历史前缀过滤误杀
     if (!feedModelSet.has(c.canonicalKey)) {
@@ -1063,6 +1213,14 @@ export function resolvePricingCatalogSnapshot(
     const accKind: CatalogSourceKind = acc.source === 'live' || acc.source === 'account_live'
       ? 'account_live'
       : 'account_cloud';
+    if (typeof acc.lastUpdated === 'number' && Number.isFinite(acc.lastUpdated)) {
+      const maxAgeSec = accKind === 'account_live'
+        ? POOL_ACCOUNT_LIVE_MAX_AGE_SEC
+        : POOL_ACCOUNT_CLOUD_MAX_AGE_SEC;
+      if (acc.lastUpdated <= 0 || timestampSeconds - acc.lastUpdated > maxAgeSec) {
+        continue;
+      }
+    }
     const accTier = normalizeCatalogTierLabel(acc.tier);
     const extracted = extractCatalogModels(
       accKind,
@@ -1072,7 +1230,8 @@ export function resolvePricingCatalogSnapshot(
       effectiveActiveSet,
       feedModelSet,
       knownPricedKeys,
-      timestampSeconds
+      timestampSeconds,
+      { applyFamilySupersedeFilter: true }
     );
     for (const c of extracted) {
       if (c.disabled || primaryPricedMap.has(c.canonicalKey)) continue;
@@ -1190,15 +1349,18 @@ export function lookupPricingEntry(
   if (!modelName || modelName.includes('未知模型') || modelName.toLowerCase().includes('unknown')) {
     return null;
   }
-  const direct = pricingTable[modelName];
-  if (direct) return { key: modelName, entry: direct };
+  if (Object.hasOwn(pricingTable, modelName)) {
+    const direct = pricingTable[modelName];
+    if (direct) return { key: modelName, entry: direct };
+  }
   const normalizedDirect = normalizeModelId(modelName);
-  if (normalizedDirect && pricingTable[normalizedDirect]) {
+  if (normalizedDirect && Object.hasOwn(pricingTable, normalizedDirect) && pricingTable[normalizedDirect]) {
     return { key: normalizedDirect, entry: pricingTable[normalizedDirect]! };
   }
   const canonicalKey = matchPricingKeysWithCandidates(modelName, getSortedPricingTableKeys(pricingTable));
-  const matched = pricingTable[canonicalKey];
-  if (matched) return { key: canonicalKey, entry: matched };
+  if (canonicalKey && Object.hasOwn(pricingTable, canonicalKey) && pricingTable[canonicalKey]) {
+    return { key: canonicalKey, entry: pricingTable[canonicalKey]! };
+  }
   return null;
 }
 

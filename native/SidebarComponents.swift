@@ -1,4 +1,5 @@
 import Cocoa
+import QuartzCore
 
 final class SidebarRowView: NSTableRowView {
     override var allowsVibrancy: Bool { false }
@@ -88,12 +89,43 @@ final class SidebarLaunchButton: NSButton {
             lastHighlighted = isHighlighted
             syncForegroundColors()
             pressMotion.animate(in: self, from: pressProgress, to: isHighlighted ? 1.0 : 0.0, curve: .press, threshold: 0.02) { [weak self] val in
-                self?.pressProgress = val
-                self?.needsDisplay = true
+                guard let self else { return }
+                self.pressProgress = val
+                self.applyPressTransform()
+                self.needsDisplay = true
             }
+            applyPressTransform()
         }
     }
     deinit { hoverMotion.cancel(); pressMotion.cancel() }
+
+    private func applyPressTransform() {
+        guard let layer else { return }
+        let allowMotion = Design.shouldAnimate(in: self)
+        let pp = allowMotion ? (isHighlighted ? max(pressProgress, 0.72) : pressProgress) : 0
+        let scale: CGFloat = 1.0 - 0.02 * pp
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if abs(scale - 1.0) > 0.001, bounds.width > 0, bounds.height > 0 {
+            let cx = bounds.midX
+            let cy = bounds.midY
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, cx, cy, 0)
+            t = CATransform3DScale(t, scale, scale, 1)
+            t = CATransform3DTranslate(t, -cx, -cy, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        if pressProgress > 0.001 || isHighlighted {
+            applyPressTransform()
+        }
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -103,6 +135,7 @@ final class SidebarLaunchButton: NSButton {
             hovered = false
             hoverProgress = 0
             pressProgress = 0
+            applyPressTransform()
             syncForegroundColors()
         }
     }
@@ -151,6 +184,7 @@ final class SidebarLaunchButton: NSButton {
         self.title = resolvedTitle
         self.target = target
         self.action = action
+        wantsLayer = true
         bezelStyle = .inline
         isBordered = false
         focusRingType = .none
@@ -202,17 +236,18 @@ final class SidebarLaunchButton: NSButton {
         let accentTint = Design.activeBlue
         if isUpdatePrompt {
             iconView.contentTintColor = accentTint
-            titleField.textColor = isDark ? .white : Design.blue
-            badgeLabel.textColor = accentTint.withAlphaComponent(isDark ? 0.88 : 0.82)
+            titleField.textColor = accentTint
+            badgeLabel.textColor = Design.dynamicAlpha(accentTint, 0.82, 0.88)
         } else {
             iconView.contentTintColor = active ? accentTint : Design.secondary
-            titleField.textColor = active ? (isDark ? .white : Design.blue) : Design.primary.withAlphaComponent(0.84)
+            titleField.textColor = active ? (isDark ? .white : Design.blue) : Design.dynamicAlpha(Design.primary, 0.84)
         }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         syncForegroundColors()
+        needsDisplay = true
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -239,15 +274,6 @@ final class SidebarLaunchButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let pp = isHighlighted ? max(pressProgress, 0.72) : pressProgress
-        let scale: CGFloat = 1.0 - 0.02 * pp
-        let gctx = NSGraphicsContext.current
-        gctx?.saveGraphicsState()
-        if abs(scale - 1.0) > 0.001, let cg = gctx?.cgContext {
-            cg.translateBy(x: bounds.midX, y: bounds.midY)
-            cg.scaleBy(x: scale, y: scale)
-            cg.translateBy(x: -bounds.midX, y: -bounds.midY)
-        }
         let rect = bounds.insetBy(dx: 0.5, dy: 1.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 9, yRadius: 9)
 
@@ -280,6 +306,5 @@ final class SidebarLaunchButton: NSButton {
             path.lineWidth = 2
             path.stroke()
         }
-        gctx?.restoreGraphicsState()
     }
 }

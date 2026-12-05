@@ -80,6 +80,11 @@ export interface Win32GracefulCloseOptions extends Win32HelperOptions {
    * Default `false`: strictly graceful WM_CLOSE only, zero TerminateProcess.
    */
   confirmBackgroundExit?: boolean;
+  /**
+   * Explicit user-confirmed opt-in to also include detached background daemons
+   * (`language_server` / `sidecar`) when `confirmBackgroundExit` is `true`.
+   */
+  includeDetachedDaemons?: boolean;
   graceMs?: number;
 }
 
@@ -249,12 +254,19 @@ async function invokeWin32Helper<T extends Record<string, unknown>>(
       resolveResult(val);
     };
 
+    let killed = false;
     const killChild = () => {
+      if (killed) return;
+      killed = true;
+      try { child.stdin?.destroy(); } catch {}
+      try { child.stdout?.destroy(); } catch {}
+      try { child.stderr?.destroy(); } catch {}
       try {
         child.kill();
       } catch {
         // ignore kill failures
       }
+      try { child.unref(); } catch {}
     };
 
     const onAbort = () => {
@@ -269,6 +281,7 @@ async function invokeWin32Helper<T extends Record<string, unknown>>(
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
       stdoutBytes += chunk.length;
       if (stdoutBytes > MAX_HELPER_OUTPUT_BYTES) {
         killChild();
@@ -279,10 +292,11 @@ async function invokeWin32Helper<T extends Record<string, unknown>>(
     });
 
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes < 8192) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
-      }
+      if (settled || stderrBytes >= 8192) return;
+      const remaining = 8192 - stderrBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrChunks.push(slice);
+      stderrBytes += slice.length;
     });
 
     child.once('error', (error: NodeJS.ErrnoException) => {
@@ -518,6 +532,9 @@ function windowsExeBasenameLower(exePath: string, cmdLine: string): string {
   return slash >= 0 ? normTok.slice(slash + 1) : normTok;
 }
 
+const WINDOWS_INSIDERS_PATH_RE = /\/antigravity(?:\s*-\s*|\s+)insiders(?:\/|$)/i;
+const WINDOWS_INSIDERS_EXE_RE = /^antigravity(?:\s*-\s*|\s+)insiders\.exe$/i;
+
 /**
  * Classify Windows Antigravity processes using the same isolation contract as macOS:
  * - Excludes `chrome_crashpad_handler.exe`
@@ -544,6 +561,11 @@ export function classifyWindowsProcesses(
       ];
     }),
   ));
+  const isInsidersProcess = (proc: Win32AppProcess, exeName: string): boolean => {
+    if (insidersRoots.some((root) => isPathUnder(proc.exePath, root, 'win32'))) return true;
+    const normExe = normalizePathForCompare(proc.exePath, 'win32');
+    return WINDOWS_INSIDERS_PATH_RE.test(normExe) || WINDOWS_INSIDERS_EXE_RE.test(exeName);
+  };
 
   const byPid = new Map<number, Win32AppProcess>();
   const uiRootPids = new Set<number>();
@@ -551,10 +573,7 @@ export function classifyWindowsProcesses(
     byPid.set(proc.pid, proc);
     const exeName = windowsExeBasenameLower(proc.exePath, proc.cmdLine);
     if (proc.role === 'crashpad' || exeName === 'chrome_crashpad_handler.exe') continue;
-    const normExe = normalizePathForCompare(proc.exePath, 'win32');
-    const isInsiders = insidersRoots.some((root) => isPathUnder(proc.exePath, root, 'win32'))
-      || /\/antigravity[- ]insiders\//.test(normExe);
-    if (isInsiders) continue;
+    if (isInsidersProcess(proc, exeName)) continue;
     if (proc.role === 'ui' || (proc.role === undefined && exeName === 'antigravity.exe')) {
       uiRootPids.add(proc.pid);
     }
@@ -587,10 +606,7 @@ export function classifyWindowsProcesses(
     ) {
       continue;
     }
-    const normExe = normalizePathForCompare(proc.exePath, 'win32');
-    const isInsiders = insidersRoots.some((root) => isPathUnder(proc.exePath, root, 'win32'))
-      || /\/antigravity[- ]insiders\//.test(normExe);
-    if (isInsiders) {
+    if (isInsidersProcess(proc, exeName)) {
       insidersRunning = true;
       continue;
     }
@@ -666,9 +682,13 @@ export async function appGracefulClose(
 ): Promise<Win32GracefulCloseResult> {
   const closeTimeoutMs = Math.max(200, Math.floor(options?.closeTimeoutMs ?? 8_000));
   const confirmBackgroundExit = options?.confirmBackgroundExit === true;
+  const includeDetachedDaemons = confirmBackgroundExit && options?.includeDetachedDaemons === true;
   const args = ['app-graceful-close', '--prefix', prefix, '--timeout-ms', String(closeTimeoutMs)];
   if (confirmBackgroundExit) {
     args.push('--confirm-background-exit');
+    if (includeDetachedDaemons) {
+      args.push('--include-detached-daemons');
+    }
   }
   const graceMs =
     typeof options?.graceMs === 'number' && Number.isFinite(options.graceMs)

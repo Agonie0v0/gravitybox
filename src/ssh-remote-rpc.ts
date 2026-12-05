@@ -143,7 +143,7 @@ export interface RemoteStepRecord {
 }
 
 export interface RemoteRpcClientLike {
-  probeUserAndQuota(): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
+  probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>>;
   getAllCascadeTrajectories(): Promise<RemoteRpcCallResult<RemoteTrajectorySummary[]>>;
   getGeneratorMetadata(cascadeId: string, offset?: number): Promise<RemoteRpcCallResult<RemoteGenMetadataRecord[]>>;
   getTrajectorySteps(cascadeId: string, stepOffset?: number, expectedTotal?: number): Promise<RemoteRpcCallResult<RemoteStepRecord[]>>;
@@ -287,12 +287,27 @@ export function mapCortexStepTypeToNumeric(rawType: unknown): number {
  */
 export function isStrictSubagentSummary(
   cascadeId: string,
-  summary: Pick<RemoteTrajectorySummary, 'parentConversationId' | 'rootConversationId' | 'trajectoryType'> | null | undefined
+  summary: Pick<
+    RemoteTrajectorySummary,
+    'parentConversationId' | 'rootConversationId' | 'trajectoryType' | 'trajectoryId' | 'forkStepIndex' | 'forkParentCascadeId' | 'parentReferences'
+  > | null | undefined
 ): boolean {
   if (!summary) return false;
   if (summary.trajectoryType !== undefined && summary.trajectoryType !== null) {
     if (summary.trajectoryType === 22 || String(summary.trajectoryType).trim() === '22') return false;
     if (String(summary.trajectoryType).toUpperCase().includes('SIDE_QUESTION')) return false;
+  }
+  if (summary.forkStepIndex !== undefined && summary.forkStepIndex !== null) {
+    return false;
+  }
+  const cascadeLower = cascadeId.trim().toLowerCase();
+  const trajLower = summary.trajectoryId?.trim().toLowerCase() ?? '';
+  const forkParentLower = summary.forkParentCascadeId?.trim().toLowerCase() ?? '';
+  if (forkParentLower && forkParentLower !== cascadeLower && (!trajLower || forkParentLower !== trajLower)) {
+    return false;
+  }
+  if (Array.isArray(summary.parentReferences) && summary.parentReferences.some(ref => ref && ref.forkStepIndex !== undefined && ref.forkStepIndex !== null)) {
+    return false;
   }
   if (summary.parentConversationId) return true;
   return Boolean(summary.rootConversationId && summary.rootConversationId !== cascadeId);
@@ -406,6 +421,13 @@ function convertRemoteGenMetadata(raw: RemoteGenMetadataRecord): ParsedGenMetada
   if (rawPlannerName) {
     out.plannerModelName = rawPlannerName;
   }
+  const createdAtSec =
+    parseConnectTimestampSeconds(raw.createdAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.createdAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.startTime) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.startedAt) ??
+    parseConnectTimestampSeconds(raw.chatStartMetadata?.timestamp);
+  if (createdAtSec !== null) out.startedAtSeconds = createdAtSec;
   const ttft = parseConnectDurationSeconds(raw.timeToFirstToken);
   if (ttft !== null) out.timeToFirstTokenSeconds = ttft;
   const stream = parseConnectDurationSeconds(raw.streamingDuration);
@@ -974,11 +996,15 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
   private readonly cdp: Pick<CDP, 'evaluate'>;
   private readonly getContextId: () => number | undefined;
   private readonly timeoutMs: number;
+  private readonly evalBudgetMs: number;
 
-  constructor(options: { cdp: Pick<CDP, 'evaluate'>; getContextId: () => number | undefined; timeoutMs?: number }) {
+  constructor(options: { cdp: Pick<CDP, 'evaluate'>; getContextId: () => number | undefined; timeoutMs?: number; evalBudgetMs?: number }) {
     this.cdp = options.cdp;
     this.getContextId = options.getContextId;
     this.timeoutMs = options.timeoutMs ?? 2500;
+    this.evalBudgetMs = typeof options.evalBudgetMs === 'number' && Number.isFinite(options.evalBudgetMs)
+      ? Math.max(300, Math.min(4500, Math.floor(options.evalBudgetMs)))
+      : 4500;
   }
 
   private buildInPageFetchExpression(callsSpecJs: string): string {
@@ -991,9 +1017,13 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       if (!token) {
         return { ok: false, reason: 'auth_expired', authExpired: true, status: 401, latencyMs: Date.now() - startedAt };
       }
-      const invoke = async (method, payload) => {
+      const perReqTimeoutMs = ${Math.max(200, Math.floor(this.timeoutMs))};
+      const invoke = async (method, payload, budgetOverrideMs) => {
+        const effectiveTimeoutMs = typeof budgetOverrideMs === 'number' && Number.isFinite(budgetOverrideMs)
+          ? Math.max(150, Math.min(perReqTimeoutMs, Math.floor(budgetOverrideMs)))
+          : perReqTimeoutMs;
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, ${Math.max(200, Math.floor(this.timeoutMs))}) : null;
+        const timer = controller ? setTimeout(() => { try { controller.abort(); } catch {} }, effectiveTimeoutMs) : null;
         try {
           const res = await fetch('/exa.language_server_pb.LanguageServerService/' + method, {
             method: 'POST',
@@ -1036,25 +1066,31 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       }
       return result;
     } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      const isTimeout = /timeout|超时/i.test(msg);
       return {
         ok: false,
-        reason: 'rpc_error',
+        reason: isTimeout ? 'timeout' : 'rpc_error',
         authExpired: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: msg,
       };
     }
   }
 
-  async probeUserAndQuota(): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
+  async probeUserAndQuota(options?: { includeQuota?: boolean }): Promise<RemoteRpcCallResult<LiveLanguageServerStatus>> {
+    const includeQuota = options?.includeQuota !== false;
     const script = `
-      const [userRes, quotaRes] = await Promise.all([
-        invoke('GetUserStatus', {}),
-        invoke('RetrieveUserQuotaSummary', {}),
-      ]);
+      const includeQuota = ${includeQuota ? 'true' : 'false'};
+      const [userRes, quotaRes] = includeQuota
+        ? await Promise.all([
+            invoke('GetUserStatus', {}),
+            invoke('RetrieveUserQuotaSummary', {}),
+          ])
+        : [await invoke('GetUserStatus', {}), { ok: false, skipped: true }];
       if (!userRes.ok) {
         return { ok: false, reason: userRes.reason, authExpired: Boolean(userRes.authExpired), status: userRes.status, latencyMs: Date.now() - startedAt };
       }
-      if (!quotaRes.ok && quotaRes.authExpired) {
+      if (includeQuota && !quotaRes.ok && quotaRes.authExpired) {
         return { ok: false, reason: 'auth_expired', authExpired: true, status: quotaRes.status, latencyMs: Date.now() - startedAt };
       }
       const us = (userRes.data && (userRes.data.userStatus || userRes.data)) || {};
@@ -1064,14 +1100,14 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
         userTier: us.userTier,
         paidTier: us.paidTier,
         planStatus: us.planStatus,
-        cascadeModelConfigData: us.cascadeModelConfigData,
+        cascadeModelConfigData: includeQuota ? us.cascadeModelConfigData : undefined,
         g1Tier: us.g1Tier,
         g1_tier: us.g1_tier,
         cloudaicompanionProject: us.cloudaicompanionProject,
         projectId: us.projectId,
       };
-      const quotaPayload = quotaRes.ok && quotaRes.data ? (quotaRes.data.response || quotaRes.data) : null;
-      const quotaSummaryError = !quotaRes.ok ? (quotaRes.reason || (quotaRes.status ? 'HTTP ' + quotaRes.status : 'rpc_error')) : undefined;
+      const quotaPayload = includeQuota && quotaRes.ok && quotaRes.data ? (quotaRes.data.response || quotaRes.data) : null;
+      const quotaSummaryError = includeQuota && !quotaRes.ok ? (quotaRes.reason || (quotaRes.status ? 'HTTP ' + quotaRes.status : 'rpc_error')) : undefined;
       return {
         ok: true,
         latencyMs: Date.now() - startedAt,
@@ -1333,12 +1369,22 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
+      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
+        const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
+        if (remainingMs < 250) {
+          if (page === 0) {
+            return { ok: false, reason: 'timeout', authExpired: false, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'timeout';
+          break;
+        }
         const res = await invoke('GetCascadeTrajectoryGeneratorMetadata', {
           cascadeId: ${cidJson},
           includeMessages: false,
           generatorMetadataOffset: curOffset,
-        });
+        }, remainingMs);
         if (!res.ok) {
           if (page === 0) {
             return { ok: false, reason: res.reason, authExpired: Boolean(res.authExpired), status: res.status, latencyMs: Date.now() - startedAt };
@@ -1567,12 +1613,22 @@ export class SshRemoteRpcClient implements RemoteRpcClientLike {
       let partialReason = undefined;
       let partialStatus = undefined;
       let partialAuthExpired = false;
+      const MAX_EVAL_BUDGET_MS = ${this.evalBudgetMs};
       for (let page = 0; page < MAX_PAGES; page++) {
+        const remainingMs = MAX_EVAL_BUDGET_MS - (Date.now() - startedAt);
+        if (remainingMs < 250) {
+          if (page === 0) {
+            return { ok: false, reason: 'timeout', authExpired: false, latencyMs: Date.now() - startedAt };
+          }
+          complete = false;
+          partialReason = 'timeout';
+          break;
+        }
         const res = await invoke('GetCascadeTrajectorySteps', {
           cascadeId: ${cidJson},
           stepOffset: curOffset,
           disableRehydration: true,
-        });
+        }, remainingMs);
         if (!res.ok) {
           if (page === 0) {
             return { ok: false, reason: res.reason, authExpired: Boolean(res.authExpired), status: res.status, latencyMs: Date.now() - startedAt };

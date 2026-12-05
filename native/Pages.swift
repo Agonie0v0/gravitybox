@@ -251,6 +251,7 @@ final class DashboardPage: NSObject {
     private var requestGeneration: Int = 0
     var lastMetricsFetchTime: Date = .distantPast
     var lastSuccessfulSummary: [String: Any]?
+    private var lastRenderedSummary: [String: Any]?
     private var cachedSummariesByEnv: [String: [String: Any]] = [:]
     private var cachedSummaryFetchTimeByEnv: [String: Date] = [:]
     private var lastRenderedContextKey: String = "all"
@@ -286,12 +287,18 @@ final class DashboardPage: NSObject {
         debugPortTitleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         debugPortTitleLabel.lineBreakMode = .byTruncatingTail
         debugPortBodyLabel.font = .systemFont(ofSize: 11, weight: .regular)
-        debugPortBodyLabel.maximumNumberOfLines = 1
-        debugPortBodyLabel.lineBreakMode = .byTruncatingTail
+        debugPortBodyLabel.maximumNumberOfLines = 2
+        debugPortBodyLabel.lineBreakMode = .byWordWrapping
+        debugPortBodyLabel.usesSingleLineMode = false
+        debugPortBodyLabel.cell?.wraps = true
+        debugPortBodyLabel.cell?.truncatesLastVisibleLine = true
         debugPortBodyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        debugPortBodyLabel.setContentCompressionResistancePriority(.required, for: .vertical)
         let debugCopyCol = vertical([debugPortTitleLabel, debugPortBodyLabel], spacing: 2)
         debugCopyCol.alignment = .leading
+        debugCopyCol.setContentHuggingPriority(.defaultLow, for: .horizontal)
         debugCopyCol.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fillWidth(debugPortBodyLabel, in: debugCopyCol)
         safeRelaunchButton.controlSize = .small
         safeRelaunchButton.font = .systemFont(ofSize: 11.5, weight: .medium)
         safeRelaunchButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
@@ -299,7 +306,9 @@ final class DashboardPage: NSObject {
         safeRelaunchButton.setContentHuggingPriority(.required, for: .horizontal)
         safeRelaunchButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         safeRelaunchButton.toolTip = nil
-        let debugRow = horizontal([debugIconBox, debugCopyCol, flexibleSpace(), safeRelaunchButton], spacing: 10)
+        let debugSpacer = flexibleSpace()
+        debugSpacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+        let debugRow = horizontal([debugIconBox, debugCopyCol, debugSpacer, safeRelaunchButton], spacing: 10)
         debugRow.alignment = .centerY
         debugRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
         let debugBanner = group([debugRow], inset: 14)
@@ -347,6 +356,9 @@ final class DashboardPage: NSObject {
         heroLocalScopeBadge.toolTip = nil
         heroRemoteHostBadge.isHidden = true
         heroRemoteHostBadge.toolTip = nil
+        let heroRemoteMaxWidth = heroRemoteHostBadge.widthAnchor.constraint(lessThanOrEqualToConstant: 220)
+        heroRemoteMaxWidth.priority = NSLayoutConstraint.Priority(750)
+        heroRemoteMaxWidth.isActive = true
         let titleRow = horizontal([activeAccountLabel, tierBadge, heroLocalScopeBadge, heroRemoteHostBadge, privacyEyeButton, titleSpacer], spacing: 6)
         titleRow.alignment = .centerY
         titleRow.detachesHiddenViews = true
@@ -535,7 +547,14 @@ final class DashboardPage: NSObject {
             }
         }
         bento.onHeightChanged = { [weak self] height in
-            self?.syncBentoModelLimit(forBentoHeight: height)
+            guard let self, height > 1 else { return }
+            let nextLimit: Int = (self.activeModelDisplayLimit == 2)
+                ? (height >= Self.tallBentoExpandThreshold ? 3 : 2)
+                : (height < Self.tallBentoCollapseThreshold ? 2 : 3)
+            guard nextLimit != self.activeModelDisplayLimit else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.syncBentoModelLimit(forBentoHeight: height)
+            }
         }
         refreshQuotaButton.target = self
         privacyEyeButton.target = self
@@ -1045,6 +1064,14 @@ final class DashboardPage: NSObject {
         EnvironmentScope(rawEnvironmentId: app.overviewEnvironmentKey)
     }
 
+    /// 当用户点击总览「刷新配额」遇到失败或恢复时，立即将前端刷新错误状态同步到总览状态行（零额外 RPC）。
+    func syncLiveQuotaRefreshStatus() {
+        guard app.selectedOverviewRemoteSession() == nil else { return }
+        let envId = currentOverviewEnvironmentId()
+        guard let summary = cachedSummariesByEnv[envId] ?? lastSuccessfulSummary ?? lastRenderedSummary else { return }
+        renderSummary(summary, isStaleFallback: false)
+    }
+
     @objc func refreshActiveQuota() {
         if let remote = app.selectedOverviewRemoteSession() {
             app.refreshRemoteQuota(
@@ -1367,8 +1394,11 @@ final class DashboardPage: NSObject {
             self.activeEmailLabel.stringValue = AccountIdentity.displayEmail(email, masked: masked)
             enableTextCopy(self.activeEmailLabel, value: email, title: L10n.t("common.copy_full_email"))
         } else {
-            privacyEyeButton.isHidden = true
-            self.activeAccountLabel.stringValue = !name.isEmpty ? name : host
+            applyPrivacyEyeButtonState(privacyEyeButton, masked: masked, symbolSize: 13)
+            privacyEyeButton.isHidden = name.isEmpty
+            self.activeAccountLabel.stringValue = !name.isEmpty
+                ? (masked ? AccountIdentity.maskDisplayName(name) : name)
+                : host
             self.activeEmailLabel.stringValue = L10n.t("ssh.context.remote_switch_hint", fallback: "远程主机账号由远端独立管理，此处仅供只读查看与刷新。")
             self.activeEmailLabel.menu = nil
         }
@@ -1482,7 +1512,10 @@ final class DashboardPage: NSObject {
         requestGeneration += 1
         let gen = requestGeneration
 
-        var payload: [String: Any] = ["command": "dashboard_summary"]
+        var payload: [String: Any] = [
+            "command": "dashboard_summary",
+            "skipLiveQuotaProbe": (app.configuration?.value.quotaRefreshMinutes ?? 0) == 0
+        ]
         if requestedEnvId != "all" {
             payload["environmentId"] = requestedEnvId
         }
@@ -1504,7 +1537,7 @@ final class DashboardPage: NSObject {
                     self.renderSummary(old, isStaleFallback: true)
                 } else {
                     self.dataTimestampLabel.isHidden = false
-                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": error.localizedDescription])
+                    self.dataTimestampLabel.stringValue = L10n.t("overview.status.fetch_failed", ["error": self.app.maskSensitiveText(error.localizedDescription)])
                     self.dataTimestampLabel.textColor = accessibleWarningColor()
                 }
             case .success(let result):
@@ -1936,7 +1969,7 @@ final class DashboardPage: NSObject {
     // account identity; the usage KPI area is rendered independently below.
     private func renderAccountsError(_ error: String, bothFailed: Bool) {
         clearCompanionSection()
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         self.activeAccountLabel.stringValue = bothFailed ? L10n.t("overview.status.error_both") : L10n.t("overview.status.error_accounts")
         self.privacyEyeButton.isHidden = true
         self.tierBadge.isHidden = true
@@ -1963,7 +1996,7 @@ final class DashboardPage: NSObject {
     }
     // B12: usage half failed. Show an explicit error instead of 0 / $0.00 / 0 次.
     private func renderUsageError(_ error: String) {
-        let detail = Self.shortError(error)
+        let detail = Self.shortError(app.maskSensitiveText(error))
         let retryDetail = L10n.t("overview.status.retry_later", ["detail": detail])
         usageQualityLabel.isHidden = false
         usageQualityLabel.stringValue = L10n.t("overview.status.usage_error_banner"); usageQualityLabel.textColor = accessibleWarningColor()
@@ -1994,6 +2027,9 @@ final class DashboardPage: NSObject {
     }()
 
     func renderSummary(_ result: [String: Any], isStaleFallback: Bool) {
+        if !isStaleFallback {
+            lastRenderedSummary = result
+        }
         let signpost = PerformanceSignpost.begin("DashboardRenderSummary")
         defer { PerformanceSignpost.end("DashboardRenderSummary", signpost) }
         let resultEnvId = summaryEnvironmentId(result)
@@ -2021,7 +2057,8 @@ final class DashboardPage: NSObject {
         var quotaTime = ""
         var quotaUpdateDisplay = ""
         let nestedQuotaTs = ((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Double) ?? (((accountsDict?["quota"] as? [String: Any])?["last_updated"] as? Int).map(Double.init))
-        if !accountsFailed, let acc = accountsDict, let quotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), quotaTs > 0 {
+        if !accountsFailed, let acc = accountsDict, let rawQuotaTs = (acc["quotaLastUpdated"] as? Double ?? (acc["quotaLastUpdated"] as? Int).map(Double.init) ?? nestedQuotaTs), rawQuotaTs > 0 {
+            let quotaTs = rawQuotaTs > 10_000_000_000 ? rawQuotaTs / 1000.0 : rawQuotaTs
             let qDate = Date(timeIntervalSince1970: quotaTs)
             quotaTime = L10n.t("overview.status.quota_sampled", ["time": formatter.string(from: qDate)])
             quotaUpdateDisplay = L10n.t("accounts.updated_at", ["time": Self.quotaObservedFormatter.string(from: qDate)])
@@ -2061,7 +2098,7 @@ final class DashboardPage: NSObject {
         } else if let acc = accountsDict, !accountsFailed {
             let email = acc["activeEmail"] as? String ?? ""
             let name = acc["activeName"] as? String ?? ""
-            let tier = acc["activeTier"] as? String ?? "FREE"
+            let tier = acc["activeTier"] as? String ?? ""
 
             let quotaContract = QuotaPresentation.contract(acc)
 
@@ -2082,7 +2119,14 @@ final class DashboardPage: NSObject {
                 let isStale = acc["isStale"] as? Bool == true
 
                 let isConnected = acc["isLiveVerified"] as? Bool == true
-                let refreshErr = acc["quotaRefreshError"] as? String ?? ""
+                let activeAccId = ((acc["currentAccountId"] as? String) ?? (acc["activeAccountId"] as? String) ?? (acc["id"] as? String) ?? app.activeAccountId)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let serverRefreshErr = (acc["quotaRefreshError"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let singleErr = (!activeAccId.isEmpty ? (app.singleAccountRefreshErrors[activeAccId] ?? "") : "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErrRaw = (app.quotaRefreshError ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let globalErr = (!globalErrRaw.isEmpty && !InterfaceText.isMultiAccountSummary(globalErrRaw)) ? globalErrRaw : ""
+                let refreshErr = !singleErr.isEmpty ? singleErr : (!serverRefreshErr.isEmpty ? serverRefreshErr : globalErr)
                 let liveEmail = (acc["liveAccountEmail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                 // B02: one source of truth for the badge title, its tint and the visible status

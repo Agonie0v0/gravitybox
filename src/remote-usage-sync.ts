@@ -108,6 +108,7 @@ export interface RemoteIdentityObservedInfo {
   remoteKey: string;
   live: LiveLanguageServerStatus;
   observedAtMs: number;
+  quotaIncluded?: boolean;
 }
 
 export interface RemoteUsageSyncLedgerPort {
@@ -129,11 +130,13 @@ export interface SyncRemoteSessionUsageOptions {
   onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   knownParentExecutionIds?: ReadonlySet<string>;
   onParentExecutionIdsObserved?: (executionIds: ReadonlySet<string>) => void;
+  orphanParentNotFoundCounts?: Map<string, number>;
   nowMs?: number;
   maxTrajectories?: number;
   concurrency?: number;
   budgetMs?: number;
   identityVerifyCooldownMs?: number;
+  includeQuotaInIdentityProbe?: boolean;
   force?: boolean;
   signal?: AbortSignal;
 }
@@ -166,6 +169,7 @@ export interface RemoteUsageSyncCoordinatorOptions {
   perTargetBudgetMs?: number;
   targetConcurrency?: number;
   identityVerifyCooldownMs?: number;
+  includeQuotaInIdentityProbe?: boolean | (() => boolean);
   onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   onCommitted?: (info: { revision: number; eventsSaved: number; receiptsUpdated: number }) => void;
 }
@@ -553,11 +557,10 @@ export class RemoteAccountObservationStore {
     const last = rec.segments.at(-1);
     if (last && last.disconnectedAt === undefined) {
       if (last.accountKey === accountKey) {
-        if (nowSec >= last.startedAt) {
+        if (nowSec >= last.lastObservedAt) {
           last.lastObservedAt = Math.max(last.lastObservedAt, nowSec);
-        } else {
-          last.startedAt = nowSec;
         }
+        // 时钟回拨（nowSec < last.lastObservedAt）时不倒拉 startedAt，避免与历史闭合段重叠破坏归属状态机
         if (accountId && !last.accountId) last.accountId = accountId;
         if (email && !last.email) last.email = email;
         if (accountType !== 'unknown' && last.accountType === 'unknown') {
@@ -566,9 +569,10 @@ export class RemoteAccountObservationStore {
       } else {
         // 连接期检测到账号变化时立即截断上一段观测窗口，避免跨切号窗口继续向后延展。
         last.disconnectedAt = last.lastObservedAt;
+        const nextStart = Math.max(nowSec, last.disconnectedAt);
         rec.segments.push({
-          startedAt: nowSec,
-          lastObservedAt: nowSec,
+          startedAt: nextStart,
+          lastObservedAt: nextStart,
           accountKey,
           ...(accountId ? { accountId } : {}),
           ...(email ? { email } : {}),
@@ -576,9 +580,12 @@ export class RemoteAccountObservationStore {
         });
       }
     } else {
+      const nextStart = last
+        ? Math.max(nowSec, last.disconnectedAt ?? last.lastObservedAt)
+        : nowSec;
       rec.segments.push({
-        startedAt: nowSec,
-        lastObservedAt: nowSec,
+        startedAt: nextStart,
+        lastObservedAt: nextStart,
         accountKey,
         ...(accountId ? { accountId } : {}),
         ...(email ? { email } : {}),
@@ -586,7 +593,12 @@ export class RemoteAccountObservationStore {
       });
     }
 
-    rec.segments.sort((a, b) => a.startedAt - b.startedAt);
+    rec.segments.sort((a, b) => {
+      const aOpen = a.disconnectedAt === undefined ? 1 : 0;
+      const bOpen = b.disconnectedAt === undefined ? 1 : 0;
+      if (aOpen !== bOpen) return aOpen - bOpen;
+      return a.startedAt - b.startedAt;
+    });
     if (rec.segments.length > this.maxSegmentsPerEnvironment) {
       rec.segments = rec.segments.slice(-this.maxSegmentsPerEnvironment);
     }
@@ -923,6 +935,23 @@ function isGenerationBeforeOrAtForkCutoff(
   );
 }
 
+const ORPHAN_PARENT_NOT_FOUND_MAX_RETRIES = 3;
+
+function isPermanentParentNotFoundResult(res: {
+  ok: boolean;
+  reason?: string;
+  status?: number;
+  error?: string;
+  authExpired?: boolean;
+}): boolean {
+  if (res.ok || res.authExpired || res.reason === 'auth_expired' || res.reason === 'timeout') {
+    return false;
+  }
+  if (res.status === 404) return true;
+  const text = `${res.reason ?? ''} ${res.error ?? ''}`;
+  return /\bnot[_\s-]?found\b|\b404\b|does not exist|no such (?:cascade|trajectory)/i.test(text);
+}
+
 function shouldSyncTrajectory(
   prevReceipt: RemoteUsageSyncReceipt | undefined,
   lastModifiedSec: number,
@@ -1017,7 +1046,11 @@ export async function syncRemoteSessionUsage(
     (!effectiveEmail && Boolean(observationStore));
 
   if (shouldVerifyIdentity && typeof target.rpcClient.probeUserAndQuota === 'function') {
-    const probeRaced = await raceWithRemainingBudget(target.rpcClient.probeUserAndQuota());
+    const includeQuota = options.includeQuotaInIdentityProbe !== false;
+    const probeCall = includeQuota
+      ? target.rpcClient.probeUserAndQuota()
+      : target.rpcClient.probeUserAndQuota({ includeQuota: false });
+    const probeRaced = await raceWithRemainingBudget(probeCall);
     if (probeRaced.timedOut) {
       return emptyFailure(false, true, 'aborted_by_budget');
     }
@@ -1036,6 +1069,7 @@ export async function syncRemoteSessionUsage(
         remoteKey: target.remoteKey,
         live: probeRes.data,
         observedAtMs: nowMs,
+        quotaIncluded: includeQuota,
       });
     }
   } else if (effectiveEmail && !effectiveLocalAccountId && options.resolveMatchedLocalAccountId) {
@@ -1127,11 +1161,15 @@ export async function syncRemoteSessionUsage(
   const newlyObservedNonSideQuestionExecIds = new Set<string>();
   const parentExecIdsByCascadeId = new Map<string, Set<string>>();
   const scannedFullFromZeroCascadeIds = new Set<string>();
+  const permanentlyMissingParentCascadeIds = new Set<string>();
   const scannedBatches: Array<{
+    sourceId: string;
     isSideQuestion: boolean;
     hasForkCutoff: boolean;
     parentCascadeIds: string[];
     events: RemoteGenerationEvent[];
+    receipt: RemoteUsageSyncReceipt;
+    isComplete: boolean;
   }> = [];
 
   const recordCascadeExecutionIds = (
@@ -1169,7 +1207,9 @@ export async function syncRemoteSessionUsage(
     const { summary, trajectoryId, remoteSourceId, prevReceipt, lastModifiedSec, stepCount } = item;
     const prevCursor = prevReceipt?.cursor_offset ?? 0;
     const prevStepOffset = prevReceipt?.step_offset ?? 0;
-    const genFetchOffset = Math.max(0, prevCursor - 1);
+    const trajectoryShortened = Boolean(prevReceipt && stepCount < prevReceipt.step_count);
+    let genFetchOffset = trajectoryShortened ? 0 : Math.max(0, prevCursor - 1);
+    let rescannedFromZero = trajectoryShortened;
     const sideQuestion = isSideQuestionTrajectory(summary);
     const forkCutoff = resolveRemoteForkCutoff(summary);
     const parentCascadeIds = sideQuestion
@@ -1177,7 +1217,7 @@ export async function syncRemoteSessionUsage(
       : [];
     const cascadeIdLower = summary.cascadeId.trim().toLowerCase();
 
-    const genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset);
+    let genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, genFetchOffset);
     if (finalized || abortedByBudget || options.signal?.aborted) return;
     if (!genRes.ok) {
       if (isAuthExpiredResult(genRes)) {
@@ -1190,14 +1230,43 @@ export async function syncRemoteSessionUsage(
       return;
     }
 
-    const genRecords = Array.isArray(genRes.data) ? genRes.data : [];
-    const genComplete = genRes.complete !== false;
+    let genRecords = Array.isArray(genRes.data) ? genRes.data : [];
+    let genComplete = genRes.complete !== false;
+    if (
+      genFetchOffset > 0 &&
+      prevReceipt &&
+      genComplete &&
+      !genRes.authExpired &&
+      genRecords.length === 0 &&
+      (stepCount < prevReceipt.step_count || lastModifiedSec > prevReceipt.last_modified_sec)
+    ) {
+      if (Date.now() >= deadlineAt) {
+        abortedByBudget = true;
+        return;
+      }
+      genFetchOffset = 0;
+      rescannedFromZero = true;
+      genRes = await target.rpcClient.getGeneratorMetadata(summary.cascadeId, 0);
+      if (finalized || abortedByBudget || options.signal?.aborted) return;
+      if (!genRes.ok) {
+        if (isAuthExpiredResult(genRes)) {
+          authExpired = true;
+          firstError = firstError ?? 'auth_expired';
+        } else {
+          trajectoriesFailed++;
+          firstError = firstError ?? genRes.reason;
+        }
+        return;
+      }
+      genRecords = Array.isArray(genRes.data) ? genRes.data : [];
+      genComplete = genRes.complete !== false;
+    }
     if (genRes.authExpired) {
       authExpired = true;
       firstError = firstError ?? 'auth_expired';
     }
     recordCascadeExecutionIds(cascadeIdLower, genRecords, !sideQuestion);
-    if (genFetchOffset === 0 && genComplete && cascadeIdLower) {
+    if (genFetchOffset === 0 && genComplete && !genRes.authExpired && cascadeIdLower) {
       scannedFullFromZeroCascadeIds.add(cascadeIdLower);
     }
 
@@ -1226,8 +1295,9 @@ export async function syncRemoteSessionUsage(
       }
     }
 
-    const stepFetchOffset =
-      minReferencedStepIdx !== undefined && minReferencedStepIdx < prevStepOffset
+    const stepFetchOffset = rescannedFromZero
+      ? 0
+      : minReferencedStepIdx !== undefined && minReferencedStepIdx < prevStepOffset
         ? Math.max(0, minReferencedStepIdx)
         : Math.max(0, prevStepOffset - 1);
 
@@ -1309,7 +1379,7 @@ export async function syncRemoteSessionUsage(
 
       const genIdx = genFetchOffset + i;
       const linkedStep = resolveLinkedStep(rec, stepsByIdx, stepsByExecId);
-      const isLatestRecord = i === genRecords.length - 1;
+      const isLatestRecord = genComplete && i === genRecords.length - 1;
       const rawTs =
         extractGenRecordTimestampSeconds(rec) ??
         extractStepTimestampSeconds(linkedStep) ??
@@ -1370,25 +1440,49 @@ export async function syncRemoteSessionUsage(
     if (finalized || abortedByBudget || options.signal?.aborted) return;
 
     const isComplete = genComplete && stepsComplete && !genRes.authExpired;
+    let firstUnresolvedTsGenIdx: number | undefined;
+    if (!stepsComplete) {
+      for (const ev of localEvents) {
+        if (ev.timestamp_seconds <= 0) {
+          firstUnresolvedTsGenIdx =
+            firstUnresolvedTsGenIdx === undefined
+              ? ev.generation_index
+              : Math.min(firstUnresolvedTsGenIdx, ev.generation_index);
+        }
+      }
+    }
     const confirmedGenEnd =
       typeof genRes.nextOffset === 'number' && Number.isSafeInteger(genRes.nextOffset) && genRes.nextOffset >= genFetchOffset
         ? genRes.nextOffset
         : genFetchOffset + genRecords.length;
-    const nextCursorOffset = Math.max(prevCursor, confirmedGenEnd);
-    const nextStepOffset = isComplete
-      ? Math.max(prevStepOffset, stepCount, maxFetchedStepOffset)
-      : Math.max(prevStepOffset, maxFetchedStepOffset);
+    const boundedGenEnd =
+      firstUnresolvedTsGenIdx !== undefined
+        ? Math.min(confirmedGenEnd, firstUnresolvedTsGenIdx)
+        : confirmedGenEnd;
+    const resetWatermarkOnShortened = rescannedFromZero && isComplete;
+    const nextCursorOffset = resetWatermarkOnShortened
+      ? boundedGenEnd
+      : Math.max(prevCursor, boundedGenEnd);
+    const nextStepOffset = resetWatermarkOnShortened
+      ? Math.max(stepCount, maxFetchedStepOffset)
+      : isComplete
+        ? Math.max(prevStepOffset, stepCount, maxFetchedStepOffset)
+        : Math.max(prevStepOffset, maxFetchedStepOffset);
     const nextReceipt: RemoteUsageSyncReceipt = {
       source_id: remoteSourceId,
       environment_id: environmentId,
       cursor_offset: nextCursorOffset,
       step_offset: nextStepOffset,
-      last_modified_sec: isComplete
-        ? Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec)
-        : (prevReceipt?.last_modified_sec ?? 0),
-      step_count: isComplete
-        ? Math.max(prevReceipt?.step_count ?? 0, stepCount)
-        : (prevReceipt?.step_count ?? 0),
+      last_modified_sec: resetWatermarkOnShortened
+        ? (lastModifiedSec > 0 ? lastModifiedSec : (prevReceipt?.last_modified_sec ?? 0))
+        : isComplete
+          ? Math.max(prevReceipt?.last_modified_sec ?? 0, lastModifiedSec)
+          : (prevReceipt?.last_modified_sec ?? 0),
+      step_count: resetWatermarkOnShortened
+        ? stepCount
+        : isComplete
+          ? Math.max(prevReceipt?.step_count ?? 0, stepCount)
+          : (prevReceipt?.step_count ?? 0),
       committed_at: nowSec,
       ...(isComplete ? {} : { incomplete: true }),
     };
@@ -1401,12 +1495,14 @@ export async function syncRemoteSessionUsage(
     }
 
     scannedBatches.push({
+      sourceId: remoteSourceId,
       isSideQuestion: sideQuestion,
       hasForkCutoff: Boolean(forkCutoff),
       parentCascadeIds,
       events: localEvents,
+      receipt: nextReceipt,
+      isComplete,
     });
-    nextReceipts.push(nextReceipt);
   };
 
   const runWorkers = async (): Promise<void> => {
@@ -1452,13 +1548,23 @@ export async function syncRemoteSessionUsage(
           firstError = firstError ?? 'auth_expired';
           break;
         }
+        if (isPermanentParentNotFoundResult(parentGenRes)) {
+          permanentlyMissingParentCascadeIds.add(parentCidLower);
+        }
         continue;
+      }
+      if (parentGenRes.authExpired) {
+        authExpired = true;
+        firstError = firstError ?? 'auth_expired';
+        break;
       }
       const parentGenRecords = Array.isArray(parentGenRes.data) ? parentGenRes.data : [];
       const parentSummary = summaryByCascadeIdLower.get(parentCidLower);
       const isParentNonSideQuestion = !parentSummary || !isSideQuestionTrajectory(parentSummary);
       recordCascadeExecutionIds(parentCidLower, parentGenRecords, isParentNonSideQuestion);
-      scannedFullFromZeroCascadeIds.add(parentCidLower);
+      if (parentGenRes.complete !== false) {
+        scannedFullFromZeroCascadeIds.add(parentCidLower);
+      }
     }
   };
 
@@ -1497,6 +1603,55 @@ export async function syncRemoteSessionUsage(
 
   const events: RemoteGenerationEvent[] = [];
   for (const batch of scannedBatches) {
+    const needsParentDedup =
+      batch.isSideQuestion &&
+      !batch.hasForkCutoff &&
+      batch.parentCascadeIds.length > 0 &&
+      batch.events.some(ev => Boolean(ev.execution));
+    if (needsParentDedup) {
+      const unresolvedParents = batch.parentCascadeIds.filter(
+        cid => !scannedFullFromZeroCascadeIds.has(cid.toLowerCase())
+      );
+      if (unresolvedParents.length > 0) {
+        const retryMap = options.orphanParentNotFoundCounts;
+        let allOrphanExhausted = Boolean(retryMap);
+        for (const cid of unresolvedParents) {
+          const cidLower = cid.toLowerCase();
+          if (!permanentlyMissingParentCascadeIds.has(cidLower)) {
+            allOrphanExhausted = false;
+            continue;
+          }
+          if (retryMap) {
+            const key = `${batch.sourceId}:${cidLower}`;
+            const nextCount = (retryMap.get(key) ?? 0) + 1;
+            retryMap.set(key, nextCount);
+            if (nextCount < ORPHAN_PARENT_NOT_FOUND_MAX_RETRIES) {
+              allOrphanExhausted = false;
+            }
+          }
+        }
+        if (!allOrphanExhausted) {
+          // 延迟至下轮重扫：不提交未去重的克隆父事件，也不推进侧边提问游标
+          if (batch.isComplete) {
+            trajectoriesScanned = Math.max(0, trajectoriesScanned - 1);
+            trajectoriesFailed++;
+          }
+          firstError = firstError ?? 'side_question_parent_dedup_incomplete';
+          continue;
+        }
+        if (retryMap) {
+          for (const cid of unresolvedParents) {
+            retryMap.delete(`${batch.sourceId}:${cid.toLowerCase()}`);
+          }
+        }
+      } else if (options.orphanParentNotFoundCounts) {
+        for (const cid of batch.parentCascadeIds) {
+          options.orphanParentNotFoundCounts.delete(`${batch.sourceId}:${cid.toLowerCase()}`);
+        }
+      }
+    }
+
+    nextReceipts.push(batch.receipt);
     if (!batch.isSideQuestion || batch.hasForkCutoff) {
       events.push(...batch.events);
       continue;
@@ -1563,12 +1718,15 @@ export class RemoteUsageSyncCoordinator {
   private readonly perTargetBudgetMs: number;
   private readonly targetConcurrency: number;
   private readonly identityVerifyCooldownMs: number;
+  private readonly includeQuotaInIdentityProbe: boolean | (() => boolean);
   private readonly onIdentityObserved?: (info: RemoteIdentityObservedInfo) => void;
   private readonly onCommitted?: (info: { revision: number; eventsSaved: number; receiptsUpdated: number }) => void;
   private readonly lastIdentityVerifiedAtByEnv = new Map<string, number>();
   private readonly knownExecutionIdsByEnv = new Map<string, Set<string>>();
+  private readonly orphanParentNotFoundCountsByEnv = new Map<string, Map<string, number>>();
   private inFlight?: Promise<RemoteSyncRoundResult>;
   private revision = 0;
+  private stopped = false;
 
   constructor(options: RemoteUsageSyncCoordinatorOptions) {
     this.getTargets = options.getTargets;
@@ -1582,6 +1740,7 @@ export class RemoteUsageSyncCoordinator {
     this.perTargetBudgetMs = Math.max(50, options.perTargetBudgetMs ?? options.budgetMs ?? DEFAULT_PER_TARGET_BUDGET_MS);
     this.targetConcurrency = Math.max(1, Math.min(4, Math.floor(options.targetConcurrency ?? DEFAULT_TARGET_CONCURRENCY)));
     this.identityVerifyCooldownMs = Math.max(0, options.identityVerifyCooldownMs ?? DEFAULT_IDENTITY_VERIFY_COOLDOWN_MS);
+    this.includeQuotaInIdentityProbe = options.includeQuotaInIdentityProbe ?? true;
     this.onIdentityObserved = options.onIdentityObserved;
     this.onCommitted = options.onCommitted;
   }
@@ -1625,7 +1784,7 @@ export class RemoteUsageSyncCoordinator {
    * 触发后台非阻塞同步；若已有轮次在途则直接复用，不重复拉起。
    */
   triggerSync(options?: { force?: boolean; nowMs?: number; signal?: AbortSignal }): boolean {
-    if (this.inFlight) return false;
+    if (this.stopped || this.inFlight) return false;
     void this.syncNow(options).catch(() => {});
     return true;
   }
@@ -1635,6 +1794,18 @@ export class RemoteUsageSyncCoordinator {
    */
   syncNow(options?: { force?: boolean; nowMs?: number; signal?: AbortSignal }): Promise<RemoteSyncRoundResult> {
     if (this.inFlight) return this.inFlight;
+    if (this.stopped) {
+      return Promise.resolve({
+        ok: true,
+        revision: this.revision,
+        targetCount: 0,
+        eventsSaved: 0,
+        receiptsUpdated: 0,
+        authExpiredTargets: [],
+        abortedByBudget: false,
+        errors: [],
+      });
+    }
     const task = this.runRound(options).finally(() => {
       if (this.inFlight === task) {
         this.inFlight = undefined;
@@ -1642,6 +1813,26 @@ export class RemoteUsageSyncCoordinator {
     });
     this.inFlight = task;
     return task;
+  }
+
+  /** Wait for any in-flight sync round up to `timeoutMs` and flush observations to disk. */
+  async shutdown(timeoutMs = 2000): Promise<void> {
+    this.stopped = true;
+    if (this.inFlight) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          this.inFlight.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, Math.max(0, Math.floor(timeoutMs)));
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    await this.observationStore.flush().catch(() => {});
   }
 
   private recordKnownParentExecutionIds(envId: string, executionIds: ReadonlySet<string>): void {
@@ -1671,11 +1862,14 @@ export class RemoteUsageSyncCoordinator {
     signal?: AbortSignal;
   }): Promise<RemoteSyncRoundResult> {
     const rawTargets = this.getTargets();
+    const stateRank = (s?: RemoteRpcTargetLike['state']) =>
+      s === 'connected' || s === undefined ? 3 : s === 'unverified' ? 2 : s === 'auth_expired' ? 1 : 0;
     const dedupByEnv = new Map<string, RemoteRpcTargetLike>();
     for (const target of rawTargets) {
       const hostLabel = cleanHostLabel(target.hostLabel) || 'ssh-host';
       const envId = target.environmentId || buildRemoteEnvironmentId(hostLabel);
-      if (!dedupByEnv.has(envId)) {
+      const existing = dedupByEnv.get(envId);
+      if (!existing || stateRank(target.state) > stateRank(existing.state)) {
         dedupByEnv.set(envId, { ...target, hostLabel, environmentId: envId });
       }
     }
@@ -1715,13 +1909,29 @@ export class RemoteUsageSyncCoordinator {
               ? { ...rawTarget, lastIdentityVerifiedAt: effectiveLastVerified }
               : rawTarget;
 
+          let orphanCounts = this.orphanParentNotFoundCountsByEnv.get(envId);
+          if (!orphanCounts) {
+            orphanCounts = new Map<string, number>();
+            this.orphanParentNotFoundCountsByEnv.set(envId, orphanCounts);
+          }
+          if (orphanCounts.size > 500) {
+            orphanCounts.clear();
+          }
+
+          const includeQuota =
+            typeof this.includeQuotaInIdentityProbe === 'function'
+              ? Boolean(this.includeQuotaInIdentityProbe())
+              : this.includeQuotaInIdentityProbe;
+
           results[idx] = await syncRemoteSessionUsage({
             target: targetForSync,
             receipts: receiptsSnapshot,
             observationStore: this.observationStore,
             resolveMatchedLocalAccountId: this.resolveMatchedLocalAccountId,
             identityVerifyCooldownMs: this.identityVerifyCooldownMs,
+            includeQuotaInIdentityProbe: includeQuota,
             knownParentExecutionIds: this.knownExecutionIdsByEnv.get(envId),
+            orphanParentNotFoundCounts: orphanCounts,
             onParentExecutionIdsObserved: ids => {
               this.recordKnownParentExecutionIds(envId, ids);
             },

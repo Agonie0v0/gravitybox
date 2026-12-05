@@ -147,7 +147,7 @@ enum QuotaPresentation {
             return countdown
         }
         var resetText: String {
-            if known && stale { return resetCountdown.isEmpty ? staleResetText : "\(resetCountdown) · \(staleResetText)" }
+            if known && stale { return resetCountdown.isEmpty ? staleResetText : "\(staleResetText) · \(resetCountdown)" }
             if known { return resetCountdown }
             return ""
         }
@@ -207,7 +207,7 @@ enum QuotaPresentation {
                 countdown = resetCountdown
             }
             if isStale {
-                return countdown.isEmpty ? staleResetText : "\(countdown) · \(staleResetText)"
+                return countdown.isEmpty ? staleResetText : "\(staleResetText) · \(countdown)"
             }
             return countdown
         }
@@ -223,7 +223,7 @@ enum QuotaPresentation {
 
         var resetText: String {
             if percentage != nil && stale {
-                return resetCountdown.isEmpty ? staleResetText : "\(resetCountdown) · \(staleResetText)"
+                return resetCountdown.isEmpty ? staleResetText : "\(staleResetText) · \(resetCountdown)"
             }
             if percentage != nil {
                 return resetCountdown
@@ -280,6 +280,13 @@ enum QuotaPresentation {
         var primaryPercentage: Int? {
             windows.first(where: { $0.percentage != nil && !$0.stale })?.percentage
                 ?? windows.first(where: { $0.percentage != nil })?.percentage
+        }
+
+        var isDisplayableGroup: Bool {
+            guard isStandalone else { return true }
+            let normAvail = availability.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let normState = quotaState.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normAvail != "disabled" && !(normState == "not_reported" && primaryPercentage == nil)
         }
 
         func barTitle(for window: GroupWindow) -> String {
@@ -415,7 +422,8 @@ enum QuotaPresentation {
         var geminiPrimary: PrimaryWindow { primaryWindow(gemini5h, model: geminiModel) }
         var claudePrimary: PrimaryWindow { primaryWindow(claude5h, model: claudeModel) }
         var displayGroups: [QuotaGroup] {
-            !quotaGroups.isEmpty ? quotaGroups : synthesizedGroups
+            let groups = !quotaGroups.isEmpty ? quotaGroups : synthesizedGroups
+            return groups.filter(\.isDisplayableGroup)
         }
         var coreGroups: [QuotaGroup] {
             displayGroups.filter { !$0.isStandalone }
@@ -1069,6 +1077,7 @@ enum QuotaPresentation {
         let staleTxt = L10n.t("quota.stale", fallback: "已过期")
         let exhaustedTxt = L10n.t("quota.exhausted", fallback: "已耗尽")
         let fiveHourLabel = L10n.t("common.period.5h", fallback: "5 小时")
+        let now = Date()
         var lines: [String] = []
         for group in value.displayGroups {
             let name = group.summaryLabel.isEmpty ? group.displayName : group.summaryLabel
@@ -1077,7 +1086,7 @@ enum QuotaPresentation {
                     lines.append("\(name) \(unknownTxt)")
                     continue
                 }
-                if win.stale {
+                if win.effectiveStale(at: now) {
                     lines.append("\(name) \(staleTxt)")
                     continue
                 }
@@ -1091,7 +1100,7 @@ enum QuotaPresentation {
                     : locLabel.replacingOccurrences(of: " ", with: "")
                 lines.append("\(name) \(periodShort) \(pct == 0 ? exhaustedTxt : "\(pct)%")")
             } else if let win = group.primaryWindow, let pct = win.percentage {
-                if win.stale {
+                if win.effectiveStale(at: now) {
                     lines.append("\(name) \(staleTxt)")
                 } else {
                     lines.append("\(name) \(pct == 0 ? exhaustedTxt : "\(pct)%")")

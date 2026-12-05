@@ -41,6 +41,7 @@ export type ExecFileLike = (
 
 export type ProbeLiveLanguageServerOptions = {
   forceRefresh?: boolean;
+  identityOnly?: boolean;
   execFileImpl?: ExecFileLike;
   lsInspectImpl?: () => Promise<Win32LsProcess[]>;
 };
@@ -126,7 +127,7 @@ async function resolveCandidateCsrfToken(
     const { stdout: psEnvOut } = await execFileFn(
       '/bin/ps',
       ['-E', '-p', String(candidate.pid), '-ww', '-o', 'args='],
-      { timeout: 3000 }
+      { timeout: 3000, maxBuffer: 16 * 1024 * 1024 }
     );
     return extractCsrfTokenFromPsEnv(psEnvOut, candidate.cmd);
   } catch {
@@ -349,17 +350,27 @@ export function isEnterpriseVertexUserStatus(userStatus: any): boolean {
   );
 }
 
-function classifySubscriptionTierCandidate(raw: unknown): string {
+export function classifySubscriptionTierCandidate(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const text = raw.trim();
   if (!text) return '';
-  if (/ultra/i.test(text)) return 'ULTRA';
-  if (/enterprise/i.test(text)) return 'ENTERPRISE';
-  if (/\b(?:business|team|teams|workspace)\b/i.test(text)) return 'TEAM';
-  if (/\bplus\b/i.test(text)) return 'PLUS';
-  if (/\b(?:pro|ai\s+premium)\b/i.test(text)) return 'PRO';
-  if (/\b(?:free|starter|trial)\b/i.test(text)) return 'FREE';
+  const normalized = text.replace(/[_-]+/g, ' ');
+  if (/ultra/i.test(text) || /\bultra\b/i.test(normalized)) return 'ULTRA';
+  if (/enterprise/i.test(text) || /\benterprise\b/i.test(normalized)) return 'ENTERPRISE';
+  if (/\b(?:business|team|teams|workspace)\b/i.test(normalized)) return 'TEAM';
+  if (/\bplus\b/i.test(normalized)) return 'PLUS';
+  if (/\b(?:pro|ai\s+premium)\b/i.test(normalized)) return 'PRO';
+  if (/\b(?:free|starter|trial)\b/i.test(normalized)) return 'FREE';
   return '';
+}
+
+export function isFreeSubscriptionTier(raw: unknown): boolean {
+  return classifySubscriptionTierCandidate(raw) === 'FREE';
+}
+
+export function isPaidSubscriptionTier(raw: unknown): boolean {
+  const tier = classifySubscriptionTierCandidate(raw);
+  return tier === 'ULTRA' || tier === 'ENTERPRISE' || tier === 'TEAM' || tier === 'PLUS' || tier === 'PRO';
 }
 
 /**
@@ -445,7 +456,7 @@ export function mergeSubscriptionTier(
   if (!fresh) return saved || freshTier;
   const allowFreeDowngrade =
     typeof options === 'boolean' ? options : options?.allowFreeDowngrade !== false;
-  if (/^(?:FREE|STARTER|TRIAL)$/i.test(fresh) && !allowFreeDowngrade) {
+  if (isFreeSubscriptionTier(fresh) && !allowFreeDowngrade) {
     return saved || 'FREE';
   }
   return fresh;
@@ -620,26 +631,28 @@ export async function probeLiveLanguageServerOnce(
     }
 
     let quotaSummaryData: any = null;
-    if (fetchImpl !== globalThis.fetch) {
-      try {
-        const respQ = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
-          body: '{}',
-        });
-        if (respQ.ok) {
-          const qRes = await respQ.json() as any;
-          quotaSummaryData = qRes.response || qRes;
-        }
-      } catch {}
-    } else {
-      const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
-      // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
-      const summaryTimeoutMs = options?.forceRefresh === true ? 4500 : 2200;
-      try {
-        const qRes = await localRpcFetch(activeProtocol, port, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', csrfToken, reqBody, summaryTimeoutMs);
-        quotaSummaryData = qRes?.response || qRes;
-      } catch {}
+    if (options?.identityOnly !== true) {
+      if (fetchImpl !== globalThis.fetch) {
+        try {
+          const respQ = await fetchImpl(`http://127.0.0.1:${port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': csrfToken },
+            body: '{}',
+          });
+          if (respQ.ok) {
+            const qRes = await respQ.json() as any;
+            quotaSummaryData = qRes.response || qRes;
+          }
+        } catch {}
+      } else {
+        const reqBody = JSON.stringify({ forceRefresh: options?.forceRefresh === true });
+        // GetUserStatus 已验证端口传输协议，严禁反向协议重试以免超时翻倍；被动探测收紧预算防止拖慢冷启动
+        const summaryTimeoutMs = options?.forceRefresh === true ? 4500 : 2200;
+        try {
+          const qRes = await localRpcFetch(activeProtocol, port, '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', csrfToken, reqBody, summaryTimeoutMs);
+          quotaSummaryData = qRes?.response || qRes;
+        } catch {}
+      }
     }
 
     return buildLiveProbeResultFromRpc(userStatusData, quotaSummaryData, mappers);
@@ -710,7 +723,10 @@ export async function probeLiveLanguageServerOnce(
     }
 
     const execFileFn = options?.execFileImpl ?? defaultExecFile;
-    const { stdout: psOut } = await execFileFn('/bin/ps', ['-ax', '-ww', '-o', 'pid=,args='], { timeout: 3000 });
+    const { stdout: psOut } = await execFileFn('/bin/ps', ['-ax', '-ww', '-o', 'pid=,args='], {
+      timeout: 3000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     const candidates = collectLanguageServerCandidates(psOut, target);
 
     for (const candidate of candidates) {

@@ -134,10 +134,7 @@ test('S2 并发事务: setCurrentAccount 并发切换保证索引原子性与一
 test('S2 并发优化: refreshQuota 并发调用由 Single-Flight 合并 (H8)', async () => {
   const sandbox = await mkdtemp(join(tmpdir(), 'gb-race-refresh-'));
   try {
-    const mgr = new AccountsManager(sandbox, {
-      providerContext: { origin: 'https://daily-cloudcode-pa.googleapis.com', userAgent: 'antigravity/2.25.0', appVersion: '2.25.0' },
-    });
-    mgr.probeLiveLanguageServer = async () => null;
+    const mgr = new AccountsManager(sandbox);
     const acc = await mgr.upsertAccount({
       email: 'refresh-singleflight@test.com',
       refreshToken: 'tok-singleflight',
@@ -145,15 +142,17 @@ test('S2 并发优化: refreshQuota 并发调用由 Single-Flight 合并 (H8)', 
       expiresIn: 3600,
     });
     let quotaCalls = 0;
-    const fetchImpl = async url => {
+    const liveQuota = mgr.fuseQuota(
+      { models: { 'gemini-test': { displayName: 'Gemini Test', quotaInfo: { remainingFraction: 0.7 } } } },
+      { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.7 }] }] },
+    );
+    mgr.probeLiveLanguageServer = async () => {
+      quotaCalls++;
       await new Promise(r => setTimeout(r, 20));
-      if (url.includes('loadCodeAssist')) return Response.json({ cloudaicompanionProject: { id: 'proj-1' }, paidTier: { id: 'PRO' } });
-      if (url.includes('fetchAvailableModels')) return Response.json({ models: { 'gemini-test': { displayName: 'Gemini Test', quotaInfo: { remainingFraction: 0.7 } } } });
-      if (url.includes('retrieveUserQuotaSummary')) {
-        quotaCalls++;
-        return Response.json({ response: { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.7 }] }] } });
-      }
-      return Response.json({});
+      return { email: acc.email, name: 'SF', tier: 'PRO', quota: liveQuota };
+    };
+    const fetchImpl = async () => {
+      throw new Error('unexpected cloud call');
     };
 
     const [r1, r2, r3] = await Promise.all([
@@ -162,7 +161,7 @@ test('S2 并发优化: refreshQuota 并发调用由 Single-Flight 合并 (H8)', 
       mgr.refreshQuota(acc.id, fetchImpl),
     ]);
 
-    assert.equal(quotaCalls, 1, '同账号并发 refreshQuota 应只发起一次上游配额请求');
+    assert.equal(quotaCalls, 1, '同账号并发 refreshQuota 应只发起一次上游配额探针');
     assert.equal(r1.quota?.models[0]?.percentage, 70);
     assert.equal(r2.quota?.models[0]?.percentage, 70);
     assert.equal(r3.quota?.models[0]?.percentage, 70);
@@ -187,6 +186,113 @@ test('S2 原子持久化: commitAccountAndIndex 成对写入并 fsync (M2/H10)',
 
     assert.equal(readAcc.email, 'pair@test.com');
     assert.equal(readIdx.current_account_id, 'test-pair');
+  } finally {
+    await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('Core-P2-2: Tasks.cancel 与非 AbortError 外部取消并发复用时，未取消请求自动剔除 inFlight 并重试成功', async () => {
+  const { Tasks } = await import('../dist/tasks.js');
+  const sandbox = await mkdtemp(join(tmpdir(), 'gb-race-cancel-reuse-'));
+  try {
+    const mgr = new AccountsManager(sandbox);
+    const acc = await mgr.upsertAccount({
+      email: 'cancel-reuse@test.com',
+      refreshToken: 'tok-cancel-reuse',
+      accessToken: 'access-cancel-reuse',
+      expiresIn: 3600,
+    });
+    const liveQuota = mgr.fuseQuota(
+      { models: { 'gemini-test': { displayName: 'Gemini Test', quotaInfo: { remainingFraction: 0.85 } } } },
+      { groups: [{ displayName: 'Gemini', buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.85 }] }] },
+    );
+
+    const origLoadIndex = mgr.loadIndex.bind(mgr);
+    const waitForNthLoadIndex = (targetCount) => {
+      let seen = 0;
+      let resolveWait;
+      const ready = new Promise(r => { resolveWait = r; });
+      mgr.loadIndex = async (...args) => {
+        const res = await origLoadIndex(...args);
+        seen += 1;
+        if (seen === targetCount) {
+          queueMicrotask(() => setTimeout(resolveWait, 10));
+        }
+        return res;
+      };
+      return ready;
+    };
+
+    // 场景 A: Tasks.begin + Tasks.cancel 取消首路刷新（模拟底层探针未监听 signal 而抛出普通 Error），
+    //         并发未取消 refreshQuota 仍能识别共享探测已取消，立即剔除 inFlight 并重探成功且不产生 UnhandledPromiseRejection
+    let probeAttempt = 0;
+    let firstProbeStarted;
+    let releaseFirstProbe;
+    const firstProbeReady = new Promise(r => { firstProbeStarted = r; });
+    const firstProbeGate = new Promise(r => { releaseFirstProbe = r; });
+    const secondCallerEnteredInFlight = waitForNthLoadIndex(2);
+    mgr.probeLiveLanguageServer = async () => {
+      probeAttempt += 1;
+      if (probeAttempt === 1) {
+        firstProbeStarted();
+        await firstProbeGate;
+        throw new Error('should have been cancelled');
+      }
+      return { email: acc.email, name: 'CancelReuse', tier: 'PRO', quota: liveQuota };
+    };
+    const tasks = new Tasks(sandbox, () => {});
+    const taskId = tasks.begin('quota-refresh', 'Test Quota', async (signal) => {
+      return await mgr.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud'); }, { signal });
+    });
+    await firstProbeReady;
+    const concurrentCall = mgr.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud'); });
+    const [refreshedBySecondCaller] = await Promise.all([
+      concurrentCall,
+      (async () => {
+        await secondCallerEnteredInFlight;
+        assert.equal(tasks.cancel(taskId), true);
+        releaseFirstProbe();
+        await tasks.stop();
+      })(),
+    ]);
+    assert.equal(tasks.list()[0].state, 'cancelled');
+    assert.equal(refreshedBySecondCaller.quota?.models[0]?.percentage, 85);
+    assert.equal(probeAttempt, 2, 'Tasks.cancel 后并发非取消请求必须剔除 inFlight 并重新探针');
+
+    // 场景 B: 底层探针显式响应 signal 并以非 AbortError 的自定义 reason 拒绝，取消方保留真实 reason，并发非取消方重试成功
+    probeAttempt = 0;
+    let secondStarted;
+    const secondReady = new Promise(r => { secondStarted = r; });
+    const secondUncancelledEnteredInFlight = waitForNthLoadIndex(2);
+    const controller = new AbortController();
+    mgr.probeLiveLanguageServer = async () => {
+      probeAttempt += 1;
+      if (probeAttempt === 1) {
+        secondStarted();
+        await new Promise((_, reject) => {
+          controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true });
+        });
+      }
+      return { email: acc.email, name: 'CancelReuse', tier: 'PRO', quota: liveQuota };
+    };
+    const abortedCaller = mgr.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud'); }, {
+      signal: controller.signal,
+    });
+    await secondReady;
+    const uncancelledCaller = mgr.refreshQuota(acc.id, async () => { throw new Error('unexpected cloud'); });
+    const [abortedSettled, uncancelledSettled] = await Promise.allSettled([
+      abortedCaller,
+      uncancelledCaller,
+      (async () => {
+        await secondUncancelledEnteredInFlight;
+        controller.abort(new Error('plain custom abort error'));
+      })(),
+    ]);
+    assert.equal(abortedSettled.status, 'rejected');
+    assert.match(String(abortedSettled.reason?.message ?? abortedSettled.reason), /plain custom abort error/);
+    assert.equal(uncancelledSettled.status, 'fulfilled');
+    assert.equal(uncancelledSettled.value.quota?.models[0]?.percentage, 85);
+    assert.equal(probeAttempt, 2);
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }

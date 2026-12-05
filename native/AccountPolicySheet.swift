@@ -52,7 +52,7 @@ final class PolicyNumberField: NSTextField {
 final class AccountPolicySheet: NSObject {
     static let sheetWidth: CGFloat = 520
 
-    unowned let app: Assistant
+    private weak var app: Assistant?
     let activeAccount: [String: Any]?
     let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: AccountPolicySheet.sheetWidth, height: 340), styleMask: [.titled], backing: .buffered, defer: false)
     let strategyPopup = DesignPopUpButton(frame: .zero, pullsDown: false)
@@ -65,6 +65,7 @@ final class AccountPolicySheet: NSObject {
     private var contentViewRef: NSView!
     private var popupWidthConstraints: [NSLayoutConstraint] = []
     private var languageObserver: NSObjectProtocol?
+    private var isClosed = false
     private var titleLabel: NSTextField!
     private var strategyTitleLabel: NSTextField!
     private var strategySubLabel: NSTextField!
@@ -82,8 +83,28 @@ final class AccountPolicySheet: NSObject {
     let saveButton = button(L10n.t("common.save", fallback: "保存"), target: nil, action: #selector(save))
 
     deinit {
+        unregisterObservers()
+    }
+
+    private func registerObservers() {
+        guard languageObserver == nil else { return }
+        languageObserver = NotificationCenter.default.addObserver(
+            forName: L10n.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                self?.syncLocalizedChrome()
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
+            }
+        }
+    }
+
+    private func unregisterObservers() {
         if let languageObserver {
             NotificationCenter.default.removeObserver(languageObserver)
+            self.languageObserver = nil
         }
     }
 
@@ -233,7 +254,13 @@ final class AccountPolicySheet: NSObject {
         window.backgroundColor = .clear
         window.contentView = surface
         Design.applyControls(surface)
-        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup), Design.fittedPopUpWidth(modelPopup)))
+        for popup in [strategyPopup, modelPopup] {
+            popup.constraints.filter { $0.identifier == "design-control-width" || $0.identifier == "design-control-max-width" }.forEach {
+                $0.isActive = false
+                popup.removeConstraint($0)
+            }
+        }
+        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup, maxWidth: 216), Design.fittedPopUpWidth(modelPopup, maxWidth: 216)))
         popupWidthConstraints = [
             strategyPopup.widthAnchor.constraint(equalToConstant: unifiedPopupWidth),
             modelPopup.widthAnchor.constraint(equalToConstant: unifiedPopupWidth)
@@ -244,20 +271,11 @@ final class AccountPolicySheet: NSObject {
             popup.cell?.focusRingType = .none
         }
         resizeSheetToFit()
-        languageObserver = NotificationCenter.default.addObserver(
-            forName: L10n.didChangeNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                self?.syncLocalizedChrome()
-            } else {
-                DispatchQueue.main.async { [weak self] in self?.syncLocalizedChrome() }
-            }
-        }
+        registerObservers()
     }
 
     private func syncLocalizedChrome() {
+        guard !isClosed, app != nil else { return }
         let title = L10n.t("policy.title", fallback: "备用推荐配置")
         window.title = title
         titleLabel.stringValue = title
@@ -298,7 +316,7 @@ final class AccountPolicySheet: NSObject {
         saveButton.title = L10n.t("common.save", fallback: "保存")
         strategyPopup.invalidateIntrinsicContentSize()
         modelPopup.invalidateIntrinsicContentSize()
-        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup), Design.fittedPopUpWidth(modelPopup)))
+        let unifiedPopupWidth = min(216, max(104, Design.fittedPopUpWidth(strategyPopup, maxWidth: 216), Design.fittedPopUpWidth(modelPopup, maxWidth: 216)))
         for constraint in popupWidthConstraints {
             constraint.constant = unifiedPopupWidth
         }
@@ -327,7 +345,8 @@ final class AccountPolicySheet: NSObject {
         Self.syncWrappingLabelWidths(in: surface)
         surface.layoutSubtreeIfNeeded()
         let targetHeight = max(260, ceil(content.fittingSize.height))
-        if abs(window.frame.width - Self.sheetWidth) > 0.5 || abs(window.frame.height - targetHeight) > 0.5 {
+        let currentContent = window.contentLayoutRect.size
+        if abs(currentContent.width - Self.sheetWidth) > 0.5 || abs(currentContent.height - targetHeight) > 0.5 {
             window.setContentSize(NSSize(width: Self.sheetWidth, height: targetHeight))
         }
         surface.layoutSubtreeIfNeeded()
@@ -347,20 +366,39 @@ final class AccountPolicySheet: NSObject {
     }
 
     func show(in parent: NSWindow, onDismiss: @escaping () -> Void) {
+        guard let app else { return }
+        isClosed = false
+        registerObservers()
         self.onDismiss = onDismiss
         resizeSheetToFit()
         app.presentRetainedSheet(controller: self, sheet: window, in: parent) { [weak self] _ in
-            self?.onDismiss?()
+            guard let self else { return }
+            self.isClosed = true
+            self.unregisterObservers()
+            let cb = self.onDismiss
+            self.onDismiss = nil
+            cb?()
         }
     }
 
     @objc func cancel() {
         guard !saving else { return }
+        isClosed = true
+        unregisterObservers()
         window.sheetParent?.endSheet(window)
     }
 
+    private func setFormControlsEnabled(_ enabled: Bool) {
+        saveButton.isEnabled = enabled
+        cancelButton.isEnabled = enabled
+        strategyPopup.isEnabled = enabled
+        modelPopup.isEnabled = enabled
+        reserve.isEnabled = enabled
+        candidate.isEnabled = enabled
+    }
+
     @objc func save() {
-        guard !saving else { return }
+        guard !isClosed, !saving, let app else { return }
         guard let low = Int(reserve.stringValue.trimmingCharacters(in: .whitespaces)), (1...98).contains(low) else {
             errorLabel.stringValue = L10n.t("policy.error.reserve_range", fallback: "触发阈值请输入 1–98 之间的整数。")
             errorLabel.isHidden = false
@@ -386,8 +424,7 @@ final class AccountPolicySheet: NSObject {
         let selectedModel = modelPopup.selectedItem?.representedObject as? String ?? "all"
         let model = (!userChangedMonitoredScope && !initialRawMonitoredModel.isEmpty) ? initialRawMonitoredModel : selectedModel
         saving = true
-        saveButton.isEnabled = false
-        cancelButton.isEnabled = false
+        setFormControlsEnabled(false)
         let onSaved = self.saved
         app.bridge.send([
             "command": "auto_switch_set",
@@ -401,17 +438,19 @@ final class AccountPolicySheet: NSObject {
             switch response {
             case .success:
                 onSaved()
-                guard let self else { return }
+                guard let self, !self.isClosed else { return }
                 self.saving = false
-                self.saveButton.isEnabled = true
-                self.cancelButton.isEnabled = true
+                self.setFormControlsEnabled(true)
                 self.cancel()
             case .failure(let error):
-                guard let self else { return }
+                guard let self, !self.isClosed else { return }
                 self.saving = false
-                self.saveButton.isEnabled = true
-                self.cancelButton.isEnabled = true
-                self.errorLabel.stringValue = error.localizedDescription
+                self.setFormControlsEnabled(true)
+                self.errorLabel.stringValue = AccountIdentity.maskEmailsInText(
+                    error.localizedDescription,
+                    knownEmails: [],
+                    masked: AccountIdentity.isPrivacyMaskEnabled
+                )
                 self.errorLabel.isHidden = false
                 self.resizeSheetToFit()
             }

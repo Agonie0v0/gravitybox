@@ -12,6 +12,7 @@ import {
   resolveDatabaseModelFullName,
   type FileCacheEntry,
   type GenerationEvent,
+  type LocalSourceReceipt,
   type TokenUsageSummary,
 } from './usage-types.js';
 import { bt } from './i18n.js';
@@ -32,7 +33,7 @@ export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | u
     const tagRes = ProtobufReader.readVarint(rawBuf, offset);
     if (!tagRes) return undefined;
     const [tag, afterTag] = tagRes;
-    if (!Number.isSafeInteger(tag) || tag <= 0) return undefined;
+    if (!Number.isSafeInteger(tag) || tag < 8 || tag > 0xffffffff) return undefined;
     const fieldNum = tag >>> 3;
     const wireType = tag & 0x07;
     if (wireType === 0) {
@@ -48,7 +49,7 @@ export function parseProtobufDurationSeconds(buf: Buffer | Uint8Array | null | u
       offset = cursor.pos;
     }
   }
-  if (!Number.isFinite(seconds) || !Number.isFinite(nanos) || seconds < 0 || nanos < 0 || seconds > MAX_DURATION_SECONDS) {
+  if (!Number.isFinite(seconds) || !Number.isFinite(nanos) || seconds < 0 || nanos < 0 || nanos >= 1_000_000_000 || seconds > MAX_DURATION_SECONDS) {
     return undefined;
   }
   const total = seconds + nanos / 1e9;
@@ -79,6 +80,15 @@ export type UsageWorkerScanner = (
   }
 >;
 
+export interface LocalSourceFingerprint {
+  sourceId: string;
+  mtimeMs: number;
+  size: number;
+  walMtimeMs: number;
+  walSize: number;
+  projectionVersion: number;
+}
+
 export interface UsageScanContext {
   discoveredStats: Map<string, DiscoveredDbStat>;
   fileCache: Map<string, FileCacheEntry>;
@@ -88,6 +98,7 @@ export interface UsageScanContext {
   loadUsageLedger: () => Promise<void>;
   upsertLedger: (event: LedgerEvent) => void;
   getLedgerEvent: (eventKey: string) => LedgerEvent | undefined;
+  allowLedgerFlushedCacheHit?: (fingerprint: LocalSourceFingerprint) => boolean;
   scanDbWorker?: UsageWorkerScanner;
 }
 
@@ -240,17 +251,20 @@ export async function discoverDatabaseFiles(
     try {
       const st = await lstat(archivePath);
       if (st.isFile() && !st.isSymbolicLink()) {
+        const wal = await lstat(archivePath + '-wal').catch(() => null);
+        const walMtimeMs = wal?.mtimeMs ?? 0;
+        const walSize = wal?.size ?? 0;
         discoveredStats.set(archivePath, {
           dev: st.dev,
           ino: st.ino,
           birthtimeMs: st.birthtimeMs,
           mtimeMs: st.mtimeMs,
           size: st.size,
-          walMtimeMs: 0,
-          walSize: 0,
+          walMtimeMs,
+          walSize,
           at: now,
         });
-        list.push({ path: archivePath, mtime: st.mtimeMs });
+        list.push({ path: archivePath, mtime: Math.max(st.mtimeMs, walMtimeMs) });
       }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && (error as NodeJS.ErrnoException).code !== 'ENOTDIR') issue(archivePath, error); }
   }
@@ -277,6 +291,7 @@ export async function scanDatabaseEvents(ctx: UsageScanContext, dbPath: string, 
   generationsScanned: number;
   skippedLargeRecords: number;
   excludedForkedGenIndices?: number[];
+  sourceReceipt?: LocalSourceReceipt;
   hasError?: boolean;
   error?: string;
   usedCached?: boolean;
@@ -305,11 +320,19 @@ export async function scanDatabaseEvents(ctx: UsageScanContext, dbPath: string, 
   return lastResult;
 }
 
+function cancelledUsageScan() {
+  return {
+    events: [], generationsScanned: 0, skippedLargeRecords: 0, hasError: true,
+    error: bt('scanner.err.cancelled', undefined, 'Scan cancelled'),
+  };
+}
+
 async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, bypassCache = false, signal?: AbortSignal): Promise<{
   events: GenerationEvent[];
   generationsScanned: number;
   skippedLargeRecords: number;
   excludedForkedGenIndices?: number[];
+  sourceReceipt?: LocalSourceReceipt;
   hasError?: boolean;
   error?: string;
   usedCached?: boolean;
@@ -352,19 +375,43 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       if (
         cached &&
         isFileCacheEntryReusable(cached) &&
-        cached.events.every(event => event.source_id === sourceId) &&
         cached.mtimeMs === fileStat.mtimeMs &&
         cached.size === fileStat.size &&
         cached.walMtimeMs === walMtimeMs &&
         cached.walSize === walSize
       ) {
-        return {
-          events: cached.events,
-          generationsScanned: cached.generationsScanned,
-          skippedLargeRecords: cached.skippedLargeRecords,
-          hasError: cached.hasError ?? false, error: cached.error,
-          cacheHit: true,
-        };
+        const isFlushedHit = Boolean(
+          cached.ledgerFlushed &&
+          cached.sourceId === sourceId &&
+          ctx.allowLedgerFlushedCacheHit?.({
+            sourceId,
+            mtimeMs: fileStat.mtimeMs,
+            size: fileStat.size,
+            walMtimeMs,
+            walSize,
+            projectionVersion: cached.projectionVersion ?? USAGE_PROJECTION_VERSION,
+          })
+        );
+        const isFullHit = !cached.ledgerFlushed && cached.events.every(event => event.source_id === sourceId);
+        if (isFlushedHit || isFullHit) {
+          const receipt: LocalSourceReceipt = {
+            source_id: sourceId,
+            mtime_ms: fileStat.mtimeMs,
+            size: fileStat.size,
+            wal_mtime_ms: walMtimeMs,
+            wal_size: walSize,
+            projection_version: cached.projectionVersion ?? USAGE_PROJECTION_VERSION,
+            committed_at: Math.floor(Date.now() / 1000),
+          };
+          return {
+            events: isFlushedHit ? [] : cached.events,
+            generationsScanned: cached.generationsScanned,
+            skippedLargeRecords: cached.skippedLargeRecords,
+            ...(cached.hasError ? {} : { sourceReceipt: receipt }),
+            hasError: cached.hasError ?? false, error: cached.error,
+            cacheHit: true,
+          };
+        }
       }
     }
   } catch {
@@ -406,11 +453,14 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     };
   }
 
+  if (signal?.aborted) return cancelledUsageScan();
+
   const events: GenerationEvent[] = [];
   let generationsScanned = 0;
   let skippedLargeRecords = 0;
   if (workerScan.genRows.length === 0) {
     const afterEmpty = await lstat(dbPath).catch(() => null);
+    if (signal?.aborted) return cancelledUsageScan();
     if (!afterEmpty || afterEmpty.dev !== fileStat?.dev || afterEmpty.ino !== fileStat?.ino) {
       const previous = ctx.fileCache.get(dbPath);
       return {
@@ -422,6 +472,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
         error: bt('scanner.err.changed_across_batches'),
       };
     }
+    let emptyReceipt: LocalSourceReceipt | undefined;
     if (fileStat) {
       ctx.setFileCacheEntry(dbPath, {
         mtimeMs: fileStat.mtimeMs,
@@ -432,12 +483,30 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
         generationsScanned: 0,
         skippedLargeRecords: 0,
         projectionVersion: USAGE_PROJECTION_VERSION,
+        sourceId,
         hasError: false,
         lastSuccessAt: Math.floor(Date.now() / 1000),
       });
       ctx.markFileCacheDirty();
+      if (sourceId) {
+        emptyReceipt = {
+          source_id: sourceId,
+          mtime_ms: fileStat.mtimeMs,
+          size: fileStat.size,
+          wal_mtime_ms: walMtimeMs,
+          wal_size: walSize,
+          projection_version: USAGE_PROJECTION_VERSION,
+          committed_at: Math.floor(Date.now() / 1000),
+        };
+      }
     }
-    return { events: [], generationsScanned: 0, skippedLargeRecords: 0, hasError: false };
+    return {
+      events: [],
+      generationsScanned: 0,
+      skippedLargeRecords: 0,
+      ...(emptyReceipt ? { sourceReceipt: emptyReceipt } : {}),
+      hasError: false,
+    };
   }
 
   const forkScan = workerScan as {
@@ -615,9 +684,12 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       error: bt('scanner.err.changed_across_batches'),
     };
   }
-  const observedAt = performance.timeOrigin + performance.now();
+  if (signal?.aborted) return cancelledUsageScan();
+
+  const observedAt = Date.now();
   for (const event of events) event.source_observed_at = observedAt;
   await ctx.loadUsageLedger();
+  if (signal?.aborted) return cancelledUsageScan();
   for (const event of events) {
     ctx.upsertLedger({ ...event, db_file: basename(dbPath) });
     Object.assign(event, ctx.getLedgerEvent(event.event_key!));
@@ -633,6 +705,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       (afterWal?.size ?? 0) !== walSize
     )
   );
+  let scannedReceipt: LocalSourceReceipt | undefined;
   if (changedDuringScan) {
     // Do not bind a snapshot read before/during a WAL append to the newer file fingerprint.
     ctx.fileCache.delete(dbPath);
@@ -646,11 +719,25 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
       generationsScanned,
       skippedLargeRecords,
       projectionVersion: USAGE_PROJECTION_VERSION,
+      sourceId,
       hasError,
       error: timeError,
       lastSuccessAt: hasError ? ctx.fileCache.get(dbPath)?.lastSuccessAt : Math.floor(Date.now() / 1000),
     });
-    if (!hasError) ctx.markFileCacheDirty();
+    if (!hasError) {
+      ctx.markFileCacheDirty();
+      if (sourceId) {
+        scannedReceipt = {
+          source_id: sourceId,
+          mtime_ms: after.mtimeMs,
+          size: after.size,
+          wal_mtime_ms: afterWal?.mtimeMs ?? 0,
+          wal_size: afterWal?.size ?? 0,
+          projection_version: USAGE_PROJECTION_VERSION,
+          committed_at: Math.floor(Date.now() / 1000),
+        };
+      }
+    }
   }
 
   return {
@@ -658,6 +745,7 @@ async function scanDatabaseEventsOnce(ctx: UsageScanContext, dbPath: string, byp
     generationsScanned,
     skippedLargeRecords,
     ...(excludedForkedGenIndices.length > 0 ? { excludedForkedGenIndices } : {}),
+    ...(scannedReceipt ? { sourceReceipt: scannedReceipt } : {}),
     hasError,
     error: timeError,
     ...(changedDuringScan ? { changedDuringScan: true } : {}),

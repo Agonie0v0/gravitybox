@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
   DollarSign,
@@ -35,9 +35,7 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import {
-  indexWeeklyAttributionByPool,
   parseQuotaContract,
-  resolveWeeklyAttributionForAccount,
 } from '../lib/quota';
 import {
   normalizeSshEnvironment,
@@ -46,6 +44,7 @@ import {
   sshStateSortOrder,
 } from '../lib/ssh';
 import { MaintenanceModal } from '../sheets/MaintenanceModal';
+import type { DashboardSummaryReply } from '../lib/types';
 
 export function OverviewPage() {
   const {
@@ -57,14 +56,15 @@ export function OverviewPage() {
     reachable,
     status,
     dashboard,
-    activeAccountId,
-    weeklyAttributionList,
+    accounts,
     usageByPeriod,
     maintenanceScan,
     sshEnvironments,
     remoteSyncing,
     quotaRefreshing,
     relaunching,
+    maskText,
+    fetchDashboard,
     refreshAllQuotas,
     refreshRemoteEnvironments,
     toggleLocalization,
@@ -76,6 +76,12 @@ export function OverviewPage() {
 
   const [hoveredPt, setHoveredPt] = useState<TrendBarPoint | null>(null);
   const [maintenanceOpen, setMaintenanceOpen] = useState(false);
+  const [selectedEnvId, setSelectedEnvId] = useState<string>('all');
+  const [scopedDashboard, setScopedDashboard] = useState<DashboardSummaryReply | null>(null);
+  const [liveQuotaRefreshError, setLiveQuotaRefreshError] = useState<string>('');
+  const [scopedEnvKey, setScopedEnvKey] = useState<string>('');
+  const envFetchSeqRef = useRef(0);
+  const prevScopedEnvRef = useRef<string>('all');
 
   const normalizedSshHosts = useMemo(() => {
     const fallback = t('ssh.remote_fallback');
@@ -88,52 +94,130 @@ export function OverviewPage() {
     [normalizedSshHosts],
   );
   const offlineSshCount = normalizedSshHosts.length - onlineSshHosts.length;
+  const selectedSshHost = useMemo(
+    () => (selectedEnvId !== 'all' && selectedEnvId !== 'local' ? normalizedSshHosts.find((h) => h.id === selectedEnvId) ?? null : null),
+    [normalizedSshHosts, selectedEnvId],
+  );
 
-  const dashAccounts = dashboard?.accounts ?? null;
-  const dashUsage = dashboard?.usage ?? null;
-  const todayReport = usageByPeriod.today;
+  // Auto-fallback to 'all' if the currently selected SSH host disappears from normalizedSshHosts
+  useEffect(() => {
+    if (
+      selectedEnvId !== 'all' &&
+      selectedEnvId !== 'local' &&
+      !normalizedSshHosts.some((h) => h.id === selectedEnvId)
+    ) {
+      prevScopedEnvRef.current = 'all';
+      envFetchSeqRef.current += 1;
+      setSelectedEnvId('all');
+      setScopedDashboard(null);
+      setScopedEnvKey('');
+      setHoveredPt(null);
+    }
+  }, [normalizedSshHosts, selectedEnvId]);
+
+  // Keep scoped dashboard isolated from global 'all' dashboard and refresh smoothly when global dashboard updates
+  useEffect(() => {
+    if (selectedEnvId === 'all') {
+      prevScopedEnvRef.current = 'all';
+      envFetchSeqRef.current += 1;
+      setScopedDashboard(null);
+      setScopedEnvKey('');
+      return;
+    }
+    if (!reachable) return;
+    const seq = ++envFetchSeqRef.current;
+    const targetEnv = selectedEnvId;
+    if (prevScopedEnvRef.current !== targetEnv) {
+      prevScopedEnvRef.current = targetEnv;
+      setScopedDashboard(null);
+      setScopedEnvKey('');
+    }
+    let cancelled = false;
+    void fetchDashboard(false, targetEnv).then((res) => {
+      if (cancelled || envFetchSeqRef.current !== seq || !res) return;
+      setScopedDashboard(res);
+      setScopedEnvKey(targetEnv);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedEnvId, reachable, dashboard, fetchDashboard]);
+
+  const handleSelectEnv = (nextEnv: string) => {
+    setSelectedEnvId(nextEnv);
+    setHoveredPt(null);
+  };
+
+  const effectiveDashboard =
+    selectedEnvId === 'all'
+      ? dashboard
+      : scopedEnvKey === selectedEnvId
+      ? scopedDashboard
+      : null;
+  const dashAccounts = effectiveDashboard?.accounts ?? dashboard?.accounts ?? null;
+  const dashUsage = effectiveDashboard?.usage ?? null;
+  const todayReport = selectedEnvId === 'all' ? usageByPeriod.today : undefined;
   const masked = Boolean(config.privacyMaskAccounts);
 
-  const activeName = dashAccounts
+  const activeName = selectedSshHost
+    ? selectedSshHost.email || selectedSshHost.name
+      ? displayAccountIdentity(selectedSshHost.name, selectedSshHost.email, locale, masked).name
+      : selectedSshHost.hostLabel
+    : dashAccounts
     ? displayAccountIdentity(dashAccounts.activeName, dashAccounts.activeEmail, locale, masked).name
     : reachable
     ? t('overview.account.no_saved')
     : t('overview.loading_account');
-  const rawActiveEmail = (dashAccounts?.activeEmail ?? status.activeAccountEmail ?? '').trim();
+  const rawActiveEmail = selectedSshHost
+    ? selectedSshHost.email
+    : (dashAccounts?.activeEmail ?? status.activeAccountEmail ?? '').trim();
   const activeEmail = rawActiveEmail ? (masked ? maskEmail(rawActiveEmail) : rawActiveEmail) : '';
-  const activeTier = normalizeTier(dashAccounts?.activeTier ?? status.activeSubscriptionTier, locale);
+  const activeTier = normalizeTier(
+    selectedSshHost ? selectedSshHost.tier : (dashAccounts?.activeTier ?? status.activeSubscriptionTier),
+    locale,
+  );
   const privacyActionTitle = masked
     ? t('accounts.privacy.show', undefined, locale === 'en' ? 'Show Account Info' : '显示账号信息')
     : t('accounts.privacy.hide', undefined, locale === 'en' ? 'Hide Account Info' : '隐藏账号信息');
   const privacyLabel = `${privacyActionTitle} (Ctrl+Shift+M)`;
 
   const contract = useMemo(
-    () => parseQuotaContract(dashAccounts as Record<string, unknown> | null, locale, { compact: true }),
-    [dashAccounts, locale],
+    () =>
+      parseQuotaContract(
+        (selectedSshHost ? selectedSshHost.raw : dashAccounts) as Record<string, unknown> | null,
+        locale,
+        { compact: true },
+      ),
+    [dashAccounts, locale, selectedSshHost],
   );
 
-  const activeWeeklyAttributionByPool = useMemo(() => {
-    const attr = resolveWeeklyAttributionForAccount(
-      dashAccounts?.weeklyAttribution,
-      weeklyAttributionList,
-      {
-        accountId: dashAccounts?.currentAccountId ?? dashAccounts?.id ?? activeAccountId,
-        email: dashAccounts?.activeEmail ?? dashAccounts?.email ?? status.activeAccountEmail,
-      },
-    );
-    return indexWeeklyAttributionByPool(attr);
-  }, [
-    activeAccountId,
-    dashAccounts?.activeEmail,
-    dashAccounts?.currentAccountId,
-    dashAccounts?.email,
-    dashAccounts?.id,
-    dashAccounts?.weeklyAttribution,
-    status.activeAccountEmail,
-    weeklyAttributionList,
-  ]);
+  const quotaUpdatedTs = selectedSshHost
+    ? selectedSshHost.quotaLastUpdated
+    : Number(dashAccounts?.quotaLastUpdated ?? dashAccounts?.lastUpdated ?? 0);
 
-  const quotaUpdatedTs = Number(dashAccounts?.quotaLastUpdated ?? dashAccounts?.lastUpdated ?? 0);
+  const heroQuotaRefreshError = selectedSshHost
+    ? selectedSshHost.lastError
+    : (liveQuotaRefreshError || dashAccounts?.quotaRefreshError || dashAccounts?.quota_refresh_error || '');
+  const heroStaleGroups = selectedSshHost
+    ? []
+    : (dashAccounts?.staleGroups ?? dashAccounts?.stale_groups ?? []);
+  const usageQualityNotice = useMemo(() => {
+    if (effectiveDashboard?.usageError) return maskText(effectiveDashboard.usageError);
+    if (dashUsage?.availability === 'unavailable') return t('overview.usage.stats_unavailable');
+    const failed = dashUsage?.failedDatabasesCount ?? 0;
+    const skipped = dashUsage?.skippedLargeRecords ?? 0;
+    const unknown = dashUsage?.unknownTimeRecords ?? 0;
+    if (failed > 0 || skipped > 0 || unknown > 0) {
+      return [
+        failed > 0 ? t('usage.scope.failed_dbs', { count: failed }) : '',
+        skipped > 0 ? t('usage.scope.skipped_records', { count: skipped }) : '',
+        unknown > 0 ? t('usage.scope.unknown_time', { count: unknown }) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    return '';
+  }, [dashUsage, effectiveDashboard?.usageError, maskText, t]);
 
   // Build 24h hourly points
   const hourlyPoints = useMemo<TrendBarPoint[]>(() => {
@@ -242,7 +326,7 @@ export function OverviewPage() {
             disabled={!reachable}
             style={
               translationOn
-                ? { background: 'var(--blue-soft)', color: 'var(--blue)', borderColor: 'var(--blue-border)' }
+                ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', borderColor: 'var(--blue-border)' }
                 : undefined
             }
             onClick={() => void toggleLocalization(!translationOn)}
@@ -258,7 +342,7 @@ export function OverviewPage() {
             disabled={!reachable}
             style={
               hudOn
-                ? { background: 'var(--blue-soft)', color: 'var(--blue)', borderColor: 'var(--blue-border)' }
+                ? { background: 'var(--blue-soft)', color: 'var(--blue-text)', borderColor: 'var(--blue-border)' }
                 : undefined
             }
             onClick={() => void toggleHud(!hudOn)}
@@ -296,73 +380,111 @@ export function OverviewPage() {
         />
       )}
 
-      {/* SSH Remote Companion Strip (v1.2.0) */}
-      {normalizedSshHosts.length > 0 && (
-        <div
-          className="gb-card"
-          style={{
-            padding: '10px 14px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, flex: 1 }}>
-            <div
-              className="gb-icon-badge gb-icon-badge-sm"
-              style={{
-                background: onlineSshHosts.length > 0 ? 'var(--success-soft)' : 'var(--subcard)',
-                border: `0.5px solid ${onlineSshHosts.length > 0 ? 'var(--success-border)' : 'var(--border-strong)'}`,
-                color: onlineSshHosts.length > 0 ? 'var(--success)' : 'var(--text-secondary)',
-              }}
-            >
-              <Server size={11.5} />
+      {/* SSH Remote Companion & Compact Environment Picker Strip */}
+      {normalizedSshHosts.length > 0 && (() => {
+        const offlineSshHosts = normalizedSshHosts.filter((h) => h.state !== 'online' && h.state !== 'auth_expired');
+        const envSummaryText = `${
+          selectedSshHost
+            ? t('overview.ssh.remote_summary', { host: selectedSshHost.hostLabel })
+            : selectedEnvId === 'local'
+            ? t('overview.ssh.local_only_summary')
+            : onlineSshHosts.length > 0
+            ? t('overview.ssh.companion_summary', { online: onlineSshHosts.length })
+            : t('overview.ssh.local_only_summary')
+        }${
+          selectedEnvId === 'all' && offlineSshCount > 0
+            ? t('overview.ssh.companion_offline_suffix', { count: offlineSshCount })
+            : ''
+        }`;
+        return (
+          <div
+            className="gb-card"
+            data-testid="win-overview-ssh-strip"
+            style={{
+              padding: '8px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+              <div
+                className="gb-icon-badge gb-icon-badge-sm"
+                style={{
+                  background: onlineSshHosts.length > 0 ? 'var(--success-soft)' : 'var(--subcard)',
+                  border: `0.5px solid ${onlineSshHosts.length > 0 ? 'var(--success-border)' : 'var(--border-strong)'}`,
+                  color: onlineSshHosts.length > 0 ? 'var(--success)' : 'var(--text-secondary)',
+                }}
+              >
+                <Server size={11.5} />
+              </div>
+              <select
+                className="gb-select"
+                data-testid="win-overview-env-select"
+                aria-label={t('ssh.picker.a11y')}
+                style={{ height: 26, fontSize: 11.5, maxWidth: 196, minWidth: 108, flexShrink: 0 }}
+                value={selectedEnvId}
+                onChange={(e) => handleSelectEnv(e.target.value)}
+              >
+                <option value="all">{t('usage.env.all')}</option>
+                <option value="local">{t('ssh.scope.local')}</option>
+                {onlineSshHosts.length > 0 && (
+                  <optgroup label={t('ssh.picker.group.online')}>
+                    {onlineSshHosts.map((host) => (
+                      <option key={host.id} value={host.id}>
+                        {host.state === 'auth_expired'
+                          ? `${host.hostLabel} · ${t(sshStateI18nKey(host.state))}`
+                          : host.hostLabel}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {offlineSshHosts.length > 0 && (
+                  <optgroup label={t('ssh.picker.group.offline')}>
+                    {offlineSshHosts.map((host) => (
+                      <option key={host.id} value={host.id}>
+                        {host.hostLabel} · {t(sshStateI18nKey(host.state))}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <span
+                className="gb-ellipsis-text"
+                title={envSummaryText}
+                style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-secondary)', flex: 1, minWidth: 0 }}
+              >
+                {envSummaryText}
+              </span>
             </div>
-            <span style={{ fontSize: 12, fontWeight: 600 }}>
-              {onlineSshHosts.length > 0
-                ? t('overview.ssh.companion_summary', { online: onlineSshHosts.length })
-                : t('overview.ssh.local_only_summary')}
-              {offlineSshCount > 0 ? t('overview.ssh.companion_offline_suffix', { count: offlineSshCount }) : ''}
-            </span>
-            {normalizedSshHosts.slice(0, 3).map((host) => (
-              <span key={host.id || host.hostLabel} className={`gb-pill ${sshStatePillClass(host.state)}`}>
-                {host.hostLabel} · {t(sshStateI18nKey(host.state))}
-              </span>
-            ))}
-            {normalizedSshHosts.length > 3 && (
-              <span className="gb-pill gb-pill-neutral">
-                {t('overview.ssh.more_hosts', { count: normalizedSshHosts.length - 3 })}
-              </span>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={!reachable || remoteSyncing}
+                onClick={() => void refreshRemoteEnvironments(selectedSshHost?.id)}
+              >
+                <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
+                <span>{t('common.refresh')}</span>
+              </button>
+              <button
+                type="button"
+                className="gb-btn gb-btn-ghost gb-btn-sm"
+                onClick={() => setActivePage('usage')}
+              >
+                <span>{t('overview.ssh.view_btn')}</span>
+              </button>
+            </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="gb-btn gb-btn-sm"
-              disabled={!reachable || remoteSyncing}
-              onClick={() => void refreshRemoteEnvironments()}
-            >
-              <RotateCw size={11.5} className={remoteSyncing ? 'gb-spin' : undefined} />
-              <span>{t('common.refresh')}</span>
-            </button>
-            <button
-              type="button"
-              className="gb-btn gb-btn-ghost gb-btn-sm"
-              onClick={() => setActivePage('usage')}
-            >
-              <span>{t('overview.ssh.view_btn')}</span>
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Hero Account & Quota Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
           <div style={{ minWidth: 0, flex: 1 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flexWrap: 'wrap' }}>
               <span
                 key={`name-${masked ? 'm' : 'p'}`}
                 className="gb-privacy-text-fade"
@@ -377,6 +499,16 @@ export function OverviewPage() {
                 {activeName}
               </span>
               <TierBadge tier={activeTier} />
+              {selectedSshHost && (
+                <span
+                  className={`gb-pill gb-pill-truncate ${sshStatePillClass(selectedSshHost.state)}`}
+                  title={selectedSshHost.hostLabel}
+                >
+                  <span className="gb-ellipsis-text">
+                    {t('ssh.context.remote', { host: selectedSshHost.hostLabel })} · {t(sshStateI18nKey(selectedSshHost.state))}
+                  </span>
+                </span>
+              )}
               {rawActiveEmail && (
                 <button
                   type="button"
@@ -397,28 +529,43 @@ export function OverviewPage() {
                 </button>
               )}
             </div>
-            <div
-              key={`email-${masked ? 'm' : 'p'}`}
-              className="selectable gb-privacy-text-fade"
-              style={{
-                fontSize: 12,
-                color: 'var(--text-secondary)',
-                marginTop: 2,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-            >
-              {activeEmail || t('overview.account.add_hint')}
-            </div>
+            {(activeEmail || selectedSshHost || contract.displayGroups.length > 0 || Boolean(dashboard?.accountsError) || !reachable) && (
+              <div
+                key={`email-${masked ? 'm' : 'p'}`}
+                className="selectable gb-privacy-text-fade"
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  marginTop: 2,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {activeEmail || (selectedSshHost ? t('ssh.context.remote_readonly_badge') : t('overview.account.add_hint'))}
+              </div>
+            )}
           </div>
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            disabled={!reachable || quotaRefreshing}
-            onClick={() => void refreshAllQuotas()}
+            disabled={!reachable || (selectedSshHost ? remoteSyncing : quotaRefreshing)}
+            onClick={() => {
+              setLiveQuotaRefreshError('');
+              void (selectedSshHost
+                ? refreshRemoteEnvironments(selectedSshHost.id, { rethrow: true })
+                : refreshAllQuotas({ rethrow: true })
+              ).catch(
+                (err: unknown) => {
+                  setLiveQuotaRefreshError(err instanceof Error ? err.message : String(err));
+                },
+              );
+            }}
           >
-            <RotateCw size={12} className={quotaRefreshing ? 'gb-spin' : undefined} />
+            <RotateCw
+              size={12}
+              className={(selectedSshHost ? remoteSyncing : quotaRefreshing) ? 'gb-spin' : undefined}
+            />
             <span>{t('common.refresh_quota')}</span>
           </button>
         </div>
@@ -432,32 +579,65 @@ export function OverviewPage() {
             locale={locale}
             isDark={isDark}
             compact
-            weeklyAttributionByPool={activeWeeklyAttributionByPool}
           />
         ) : (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '6px 0' }}>
-            {dashboard?.accountsError ||
-              (!reachable
-                ? t('overview.status.offline')
-                : t('overview.account.add_hint'))}
+            {dashboard?.accountsError
+              ? maskText(dashboard.accountsError)
+              : selectedSshHost
+              ? t('ssh.context.remote_no_quota')
+              : !reachable
+              ? t('overview.status.offline')
+              : t('overview.account.add_hint')}
+          </div>
+        )}
+
+        {/* Hero Quota Alerts: quotaRefreshError / quotaWarnings / stale_groups / standbyMode (VC-P2-33, VC-P1-32) */}
+        {(heroQuotaRefreshError || heroStaleGroups.length > 0 || contract.quotaWarnings.length > 0) && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 11, color: 'var(--warning)' }}>
+            {heroQuotaRefreshError && <div>{maskText(heroQuotaRefreshError)}</div>}
+            {heroStaleGroups.length > 0 && (
+              <div>{t('overview.status.stale_groups', { count: heroStaleGroups.length })}</div>
+            )}
+            {contract.quotaWarnings.slice(0, 2).map((w, i) => (
+              <div key={`warn-${i}`}>{maskText(w)}</div>
+            ))}
           </div>
         )}
 
         {quotaUpdatedTs > 0 && (
           <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-            {t('common.updated_at', { time: formatShortDateTime(quotaUpdatedTs) })}
+            {contract.standbyMode === 'snapshot_cooldown_elapsed'
+              ? t('accounts.standby.reset_passed')
+              : contract.standbyMode === 'snapshot_cooling'
+              ? t('accounts.standby.recorded_at', { time: formatShortDateTime(quotaUpdatedTs) })
+              : t('common.updated_at', { time: formatShortDateTime(quotaUpdatedTs) })}
           </div>
         )}
       </div>
 
+      {usageQualityNotice && (
+        <div
+          className="gb-subcard"
+          style={{
+            padding: '8px 12px',
+            fontSize: 11.5,
+            color: 'var(--warning)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <span>{usageQualityNotice}</span>
+          <button type="button" className="gb-btn gb-btn-ghost gb-btn-sm" onClick={() => setActivePage('usage')}>
+            {t('overview.ssh.view_btn')}
+          </button>
+        </div>
+      )}
+
       {/* 3 KPI Metric Cards */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
-          gap: 12,
-        }}
-      >
+      <div className="gb-overview-kpi-grid">
         <div
           className="gb-card gb-card-interactive"
           style={{ padding: '14px 16px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
@@ -538,13 +718,7 @@ export function OverviewPage() {
       </div>
 
       {/* 2-Column Bento Row: Hourly Trend + Active Models */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
-          gap: 12,
-        }}
-      >
+      <div className="gb-overview-bento-grid">
         {/* Left: Today's Hourly Usage */}
         <div className="gb-card" style={{ padding: 15, display: 'flex', flexDirection: 'column', gap: 9 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -658,7 +832,7 @@ export function OverviewPage() {
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        <BrandIcons fallbackName={localizedModelLabel(item.model, locale)} size={14} isDark={isDark} />
+                        <BrandIcons modelId={item.modelId} fallbackName={localizedModelLabel(item.model, locale)} size={14} isDark={isDark} />
                         <span
                           style={{
                             fontSize: 12.5,

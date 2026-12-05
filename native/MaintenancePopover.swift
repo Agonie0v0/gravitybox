@@ -36,6 +36,7 @@ extension CachePage {
 
         detailPopover = pop
         activePopoverKind = kind
+        lastPopoverAnchor = anchor
         syncPopoverActiveStates()
 
         #if NATIVE_UI_TEST
@@ -52,13 +53,18 @@ extension CachePage {
         }
     }
 
-    func dismissDetailPopover() {
+    func dismissDetailPopover(restoreFocus: Bool = false) {
         let existing = detailPopover
+        let anchorToRestore = lastPopoverAnchor
         detailPopover = nil
         activePopoverKind = nil
+        lastPopoverAnchor = nil
         syncPopoverActiveStates()
         if let existing, existing.isShown {
             existing.performClose(nil)
+        }
+        if restoreFocus, let anchor = anchorToRestore, let win = anchor.window {
+            win.makeFirstResponder(anchor)
         }
     }
 
@@ -66,6 +72,7 @@ extension CachePage {
         guard let closed = notification.object as? NSPopover, closed === detailPopover else { return }
         detailPopover = nil
         activePopoverKind = nil
+        lastPopoverAnchor = nil
         syncPopoverActiveStates()
     }
 
@@ -377,7 +384,8 @@ extension CachePage {
                         trailingSecondary: nil
                     ))
                 } else {
-                    for titleStr in itemTitles.prefix(6) {
+                    let visibleLimit = 6
+                    for titleStr in itemTitles.prefix(visibleLimit) {
                         bodyRows.append(makePopoverEntryRow(
                             icon: "checkmark.circle",
                             tint: Design.blue,
@@ -385,6 +393,12 @@ extension CachePage {
                             subtitle: "",
                             trailingPrimary: nil,
                             trailingSecondary: nil
+                        ))
+                    }
+                    if itemTitles.count > visibleLimit {
+                        let more = itemTitles.count - visibleLimit
+                        bodyRows.append(makePopoverEmptyRow(
+                            L10n.t("maintenance.popover.more_items", ["count": more], fallback: "另有 \(more) 项已包含在本次快照中")
                         ))
                     }
                 }

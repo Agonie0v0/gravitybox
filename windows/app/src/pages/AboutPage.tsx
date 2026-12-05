@@ -1,18 +1,35 @@
-import { Box, Copy, Cpu, ExternalLink, Folder, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Copy, Cpu, Folder, RotateCw, ShieldCheck, Star } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { ToggleSwitch } from '../components/ToggleSwitch';
 import { useApp } from '../context/AppContext';
 import { openExternalUrl, openFolder } from '../lib/tauri';
 
-const RELEASES_URL = 'https://github.com/Enzoo404/gravitybox/releases';
+const REPO_URL = 'https://github.com/Enzoo404/gravitybox';
+const ISSUES_URL = 'https://github.com/Enzoo404/gravitybox/issues';
 
 export function AboutPage() {
-  const { t, locale, config, updateConfig, appInfo, status, showToast } = useApp();
+  const {
+    t,
+    locale,
+    config,
+    updateConfig,
+    appInfo,
+    reachable,
+    status,
+    updateCheck,
+    checkForUpdates,
+    openUpdateModal,
+    starPromptDismissed,
+    markStarClicked,
+    maskText,
+    showToast,
+  } = useApp();
 
-  const version = appInfo?.version ?? '1.2.1';
+  const version = appInfo?.version ?? (typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.3.1');
   const agVersion = appInfo?.antigravity?.version || (status.appVersion && status.appVersion !== 'fixture' ? status.appVersion : '');
   const targetAppDisplay = agVersion ? `Antigravity ${agVersion}` : t('about.antigravity_stable');
   const stateDir = appInfo?.stateDir ?? '';
+  const checkingUpdate = updateCheck.status === 'checking';
 
   const copyText = async (text: string) => {
     try {
@@ -23,6 +40,11 @@ export function AboutPage() {
     }
   };
 
+  const handleOpenStarRepo = () => {
+    markStarClicked();
+    void openExternalUrl(REPO_URL).catch((e) => showToast(String(e), true));
+  };
+
   return (
     <div className="gb-page-inner gb-fade-in">
       <div className="gb-page-header">
@@ -31,8 +53,8 @@ export function AboutPage() {
 
       {/* Hero Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
             <div
               style={{
                 width: 48,
@@ -43,11 +65,12 @@ export function AboutPage() {
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
+                flexShrink: 0,
               }}
             >
               <BrandMark size={30} />
             </div>
-            <div>
+            <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span style={{ fontSize: 18, fontWeight: 700 }}>GravityBox</span>
                 <span className="gb-pill gb-pill-blue">v{version}</span>
@@ -62,12 +85,78 @@ export function AboutPage() {
           <button
             type="button"
             className="gb-btn gb-btn-sm"
-            onClick={() => void openExternalUrl(RELEASES_URL)}
+            disabled={!reachable || checkingUpdate}
+            onClick={() => void checkForUpdates({ silent: false })}
           >
+            <RotateCw size={11.5} className={checkingUpdate ? 'gb-spin' : undefined} />
             <span>{t('about.check_update')}</span>
-            <ExternalLink size={11} />
           </button>
         </div>
+
+        {/* Controlled Release Update Check Status Row (VC-P1-29) */}
+        {updateCheck.status !== 'idle' && (
+          <div
+            className="gb-subcard"
+            style={{
+              padding: '9px 12px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              fontSize: 11.5,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0, flex: 1 }}>
+              {updateCheck.status === 'checking' && (
+                <>
+                  <RotateCw size={12} className="gb-spin" style={{ color: 'var(--blue)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--text-secondary)' }}>{t('about.status.checking')}</span>
+                </>
+              )}
+              {updateCheck.status === 'upToDate' && (
+                <>
+                  <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />
+                  <span style={{ color: 'var(--success)', fontWeight: 500 }}>{t('about.status.up_to_date')}</span>
+                </>
+              )}
+              {updateCheck.status === 'available' && (
+                <span style={{ color: 'var(--blue-text)', fontWeight: 600 }}>
+                  {t('about.status.available', {
+                    tag: updateCheck.latestVersion
+                      ? (updateCheck.latestVersion.startsWith('v') ? updateCheck.latestVersion : `v${updateCheck.latestVersion}`)
+                      : '',
+                  })}
+                </span>
+              )}
+              {updateCheck.status === 'failed' && (
+                <span style={{ color: 'var(--warning)' }}>
+                  {t('about.status.failed', { message: maskText(updateCheck.error || '') })}
+                </span>
+              )}
+            </div>
+
+            {updateCheck.status === 'available' && (
+              <button
+                type="button"
+                className="gb-btn gb-btn-primary gb-btn-sm"
+                onClick={openUpdateModal}
+              >
+                <span>{t('about.view_update')}</span>
+              </button>
+            )}
+            {updateCheck.status === 'failed' && (
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                disabled={!reachable || checkingUpdate}
+                onClick={() => void checkForUpdates({ silent: false })}
+              >
+                {t('about.status.retry_meta')}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="gb-divider" />
 
@@ -105,6 +194,7 @@ export function AboutPage() {
                 type="button"
                 className="gb-btn gb-btn-ghost gb-icon-btn"
                 title={t('about.copy_version_info')}
+                aria-label={t('about.copy_version_info')}
                 onClick={() =>
                   void copyText(
                     `GravityBox v${version} · ${targetAppDisplay} · ${appInfo?.osLabel ?? 'Windows'}`,
@@ -122,7 +212,7 @@ export function AboutPage() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 11, flexShrink: 0 }}>
               <div
                 className="gb-icon-badge"
-                style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
+                style={{ background: 'rgba(13, 148, 136, 0.12)', border: '0.5px solid rgba(13, 148, 136, 0.25)', color: '#0d9488' }}
               >
                 <Folder size={14} />
               </div>
@@ -155,45 +245,70 @@ export function AboutPage() {
         </div>
       </div>
 
-      {/* Open Source & Privacy Card */}
-      <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+      {/* Open Source & Support Card */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)', paddingLeft: 2 }}>
+          {t('about.section.open_source')}
+        </div>
+        <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 11, minWidth: 0, flex: '1 1 240px' }}>
+              <div
+                className="gb-icon-badge"
+                style={{ background: 'var(--warning-soft)', border: '0.5px solid var(--warning-border)', color: 'var(--warning)' }}
+              >
+                <Star size={14} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 13, fontWeight: 600 }}>{t('about.project.title')}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  {t('about.project.subtitle')}
+                </div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                onClick={() => void openExternalUrl(ISSUES_URL).catch((e) => showToast(String(e), true))}
+              >
+                <span>Issues</span>
+              </button>
+              <button
+                type="button"
+                className="gb-btn gb-btn-sm"
+                onClick={handleOpenStarRepo}
+                style={
+                  starPromptDismissed
+                    ? undefined
+                    : {
+                        background: 'var(--warning-soft)',
+                        borderColor: 'var(--warning-border)',
+                        color: 'var(--warning)',
+                        fontWeight: 600,
+                      }
+                }
+              >
+                {!starPromptDismissed && <Star size={11.5} fill="currentColor" />}
+                <span>Star</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="gb-divider" />
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
             <div
               className="gb-icon-badge"
-              style={{ background: 'var(--blue-soft)', border: '0.5px solid var(--blue-border)', color: 'var(--blue)' }}
+              style={{ background: 'var(--success-soft)', border: '0.5px solid var(--success-border)', color: 'var(--success)' }}
             >
-              <Box size={14} />
+              <ShieldCheck size={14} />
             </div>
-            <div>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>GitHub Releases</div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                MIT License · github.com/Enzoo404/gravitybox
-              </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+              {locale === 'en'
+                ? 'Zero third-party telemetry. Antigravity binaries and app.asar are never modified; credentials remain stored locally in Windows Credential Manager.'
+                : '零第三方遥测外联。绝不修改官方 Antigravity.exe 与 app.asar，所有账号凭据均仅安全存储于本机 Windows Credential Manager。'}
             </div>
-          </div>
-          <button
-            type="button"
-            className="gb-btn gb-btn-sm"
-            onClick={() => void openExternalUrl(RELEASES_URL)}
-          >
-            <span>GitHub ↗</span>
-          </button>
-        </div>
-
-        <div className="gb-divider" />
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 11 }}>
-          <div
-            className="gb-icon-badge"
-            style={{ background: 'var(--success-soft)', border: '0.5px solid var(--success-border)', color: 'var(--success)' }}
-          >
-            <ShieldCheck size={14} />
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-            {locale === 'en'
-              ? 'Zero third-party telemetry. Antigravity binaries and app.asar are never modified; credentials remain stored locally in Windows Credential Manager.'
-              : '零第三方遥测外联。绝不修改官方 Antigravity.exe 与 app.asar，所有账号凭据均仅安全存储于本机 Windows Credential Manager。'}
           </div>
         </div>
       </div>

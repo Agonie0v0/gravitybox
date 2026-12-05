@@ -65,17 +65,8 @@ async function fixture(fn) {
 test('草稿必须完整且只含该版本安装包、校验文件和清单（支持可选 Windows 标准发行包）', () => fixture(async ({ directory, context, hash, release }) => {
   assert.equal(validateDraft(release, tag), release);
   const winNames = optionalReleaseAssetNames(version);
-  const winAssets = [];
-  for (const [i, name] of winNames.entries()) {
-    if (name.endsWith('.sha256')) continue;
-    await writeFile(join(directory, name), `synthetic windows asset ${name}`);
-    const winSidecar = await writeSha256Sidecar(join(directory, name));
-    winAssets.push(
-      { id: 100 + i * 2, name, state: 'uploaded', size: (await readFile(join(directory, name))).length, digest: `sha256:${winSidecar.hash}`, updated_at: '2026-11-07T00:00:00Z' },
-      { id: 101 + i * 2, name: `${name}.sha256`, state: 'uploaded', size: (await readFile(winSidecar.sidecarPath)).length, digest: `sha256:${await fileSha256(winSidecar.sidecarPath)}`, updated_at: '2026-11-07T00:00:00Z' },
-    );
-  }
-  const combined = { ...release, assets: [...release.assets, ...winAssets] };
+  const combined = await addWindowsAssets(directory, release);
+  const winAssets = combined.assets.slice(release.assets.length);
   assert.equal(validateDraft(combined, tag), combined);
   assert.equal(await verifyAcceptedFiles(directory, context, hash), hash);
   const badSidecarOnly = { ...release, assets: [...release.assets, winAssets[1]] };
@@ -104,18 +95,42 @@ test('验收文件绑定 DMG、sidecar、清单、标签、提交和人工验收
   await assert.rejects(verifyAcceptedFiles(directory, context, hash), /SHA-256 不一致/);
 }));
 
-test('通过验收后仅修改草稿的发布状态，不上传或重新构建文件（兼容含可选 Windows 包草稿）', () => fixture(async ({ directory, context, hash, release }) => {
-  const winZip = optionalReleaseAssetNames(version)[0];
-  await writeFile(join(directory, winZip), 'synthetic windows zip');
-  const winSidecar = await writeSha256Sidecar(join(directory, winZip));
-  const combinedRelease = {
-    ...release,
-    assets: [
-      ...release.assets,
-      { id: 201, name: winZip, state: 'uploaded', size: 21, digest: `sha256:${winSidecar.hash}`, updated_at: '2026-11-07T00:00:00Z' },
-      { id: 202, name: `${winZip}.sha256`, state: 'uploaded', size: (await readFile(winSidecar.sidecarPath)).length, digest: `sha256:${await fileSha256(winSidecar.sidecarPath)}`, updated_at: '2026-11-07T00:00:00Z' },
-    ],
+async function addWindowsAssets(directory, release, windowsCommit = commit) {
+  const names = optionalReleaseAssetNames(version);
+  const [zip, , installer, , manifest] = names;
+  async function fixtureAsset(name) {
+    await writeFile(join(directory, name), `synthetic Windows asset ${name}`);
+    return { name, sha256: (await writeSha256Sidecar(join(directory, name))).hash };
+  }
+  await writeFile(join(directory, manifest), JSON.stringify({
+    schema: 1, version, commit: windowsCommit, windowsDigest: 'd'.repeat(64),
+    assets: { zip: await fixtureAsset(zip), installer: await fixtureAsset(installer) },
+  }));
+  const assets = await Promise.all(names.map(async (name, i) => ({
+    id: 201 + i, name, state: 'uploaded', size: (await readFile(join(directory, name))).length,
+    digest: `sha256:${await fileSha256(join(directory, name))}`,
+  })));
+  return { ...release, assets: [...release.assets, ...assets] };
+}
+
+test('只有三个 macOS 附件可创建草稿，但双端终验和公开均需要八件及有效摘要', () => fixture(async ({ directory, context, hash, release }) => {
+  assert.equal(validateDraft(release, tag), release);
+  assert.throws(() => validateDraft(release, tag, { requireAllPlatforms: true }), /不完整/);
+  const api = async (path, options) => {
+    assert.equal(options, undefined);
+    assert.match(path, /^releases\?/);
+    return [release];
   };
+  await assert.rejects(publishAcceptedDraft({ api, directory, context, expectedHash: hash }), /不完整/);
+  const combined = await addWindowsAssets(directory, release);
+  assert.equal(validateDraft(combined, tag, { requireAllPlatforms: true }), combined);
+  assert.throws(() => validateDraft({ ...combined, assets: combined.assets.slice(0, 7) }, tag, { requireAllPlatforms: true }), /不完整/);
+  const invalid = { ...combined, assets: combined.assets.map((a, i) => i === 6 ? { ...a, digest: null } : a) };
+  assert.throws(() => validateDraft(invalid, tag, { requireAllPlatforms: true }), /SHA-256/);
+}));
+
+test('通过双端八件验收后只更新草稿状态', () => fixture(async ({ directory, context, hash, release }) => {
+  const combinedRelease = await addWindowsAssets(directory, release);
   const calls = [];
   const api = async (path, options) => {
     calls.push({ path, options });
@@ -130,6 +145,7 @@ test('通过验收后仅修改草稿的发布状态，不上传或重新构建�
 }));
 
 test('哈希不符、远端附件替换或标签移动均禁止发布', () => fixture(async ({ directory, context, hash, release }) => {
+  release = await addWindowsAssets(directory, release);
   for (const scenario of ['wrong-hash', 'remote-digest', 'changed-assets', 'moved-tag', 'already-published']) {
     let mutations = 0;
     const api = async (path, options) => {
@@ -154,9 +170,13 @@ test('发布上下文读取标签对应的版本，拒绝脏工作区和远端�
     await writeFile(join(root, 'package.json'), JSON.stringify(pkg));
     await writeFile(join(root, 'package-lock.json'), JSON.stringify(lock));
     await git('add', 'package.json', 'package-lock.json');
-    await git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture');
-    await git('tag', tag);
-    const sha = await git('rev-parse', 'HEAD');
+    const tree = await git('write-tree');
+    const object = join(root, '.git', 'fixture-object');
+    const identity = 'Fixture <test@example.invalid> 1700000000 +0000';
+    await writeFile(object, `tree ${tree}\nauthor ${identity}\ncommitter ${identity}\n\nfixture\n`);
+    const sha = await git('hash-object', '-w', '-t', 'commit', object);
+    await writeFile(join(root, '.git', 'HEAD'), `${sha}\n`);
+    await writeFile(join(root, '.git', 'refs', 'tags', tag), `${sha}\n`);
     const api = async () => ({ sha });
     assert.equal((await releaseContext(root, tag, api, { requireHead: true })).commit, sha);
     await writeFile(join(root, 'package.json'), JSON.stringify({ version: '1.1.0' }));
@@ -188,3 +208,16 @@ test('生成清单要求包内版本、验证记录及实际源码一致', async
     await assert.rejects(writeReleaseManifest(root, { tag, version, commit }), /源码摘要/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('[06] Windows 同版本异提交的自洽附件无法通过验收或公开', () => fixture(async ({ directory, context, hash, release }) => {
+  const wrong = await addWindowsAssets(directory, release, 'f'.repeat(40));
+  assert.equal(validateDraft(wrong, tag, { requireAllPlatforms: true }), wrong);
+  await assert.rejects(verifyAcceptedFiles(directory, context, hash), /Windows 构建提交与标签提交不一致/);
+  let patched = false;
+  const api = async (path, options) => {
+    if (options?.method === 'PATCH') patched = true;
+    return path.startsWith('releases?') ? [wrong] : wrong;
+  };
+  await assert.rejects(publishAcceptedDraft({ api, directory, context, expectedHash: hash }), /Windows 构建提交与标签提交不一致/);
+  assert.equal(patched, false);
+}));

@@ -1,13 +1,9 @@
 import { translate, type ResolvedLocale } from './i18n';
 import {
-  formatCompactTokens,
-  formatInteger,
-  formatShortDateTime,
   inferredBrands,
   localizeCountdown,
   modelDisplayName,
 } from './format';
-import type { AccountWeeklyAttribution, WeeklyPoolAttribution } from './types';
 
 export interface QuotaWindowView {
   id: string;
@@ -45,6 +41,8 @@ export interface QuotaContractView {
   refreshComplete: boolean | null;
   refreshMessage: string;
   standbyMode: string | null;
+  argonPooledInFamily?: string | null;
+  carbonPooledInFamily?: string | null;
 }
 
 const ORCHESTRATOR_RE = /^orchestrator(?:[-_].+|\s*\([^)]*\)|\s+.+)?$/i;
@@ -186,7 +184,7 @@ function buildResetText(
     : localizeCountdown(resetCountdown, locale);
   if (effectiveStale) {
     const staleWord = translate(locale, 'quota.stale_data');
-    return countdown ? `${countdown} · ${staleWord}` : staleWord;
+    return countdown ? `${staleWord} · ${countdown}` : staleWord;
   }
   return countdown;
 }
@@ -424,6 +422,17 @@ export function parseQuotaContract(
   const refreshComplete = typeof refreshState?.complete === 'boolean' ? refreshState.complete : null;
   const refreshMessage = String(refreshState?.error ?? refreshState?.message ?? '').trim();
 
+  const argonObj = asObj(raw.argonStatus) ?? asObj(nested?.argonStatus);
+  const carbonObj = asObj(raw.carbonStatus) ?? asObj(nested?.carbonStatus);
+  const argonPooledInFamily =
+    String(argonObj?.mode ?? '').trim().toLowerCase() === 'unified'
+      ? String(argonObj?.pooledInFamily ?? '').trim().toLowerCase() || null
+      : null;
+  const carbonPooledInFamily =
+    String(carbonObj?.mode ?? '').trim().toLowerCase() === 'unified'
+      ? String(carbonObj?.pooledInFamily ?? '').trim().toLowerCase() || null
+      : null;
+
   return {
     hasContract: displayGroups.length > 0 || familyWindows !== null,
     displayGroups: [...coreGroups, ...standaloneGroups],
@@ -433,21 +442,35 @@ export function parseQuotaContract(
     refreshComplete,
     refreshMessage,
     standbyMode,
+    argonPooledInFamily,
+    carbonPooledInFamily,
   };
 }
 
-export function formatBarTitle(group: QuotaGroupView, win: QuotaWindowView, locale: ResolvedLocale): string {
+export function formatBarTitleParts(
+  group: QuotaGroupView,
+  win: QuotaWindowView,
+): { modelName: string; periodLabel: string | null } {
   const name = group.displayName || group.summaryLabel || group.key;
   if (!group.isStandalone) {
-    return `${name} · ${win.label}`;
+    return { modelName: name, periodLabel: win.label || null };
   }
   if (group.windows.length > 1 || win.percentage !== null || group.quotaState === 'known' || group.quotaState === 'stale') {
     const p = win.period.toLowerCase();
     if (['weekly', '5h', 'fivehour', 'daily', '24h', 'day'].includes(p)) {
-      return translate(locale, 'quota.model_with_period', { model: name, period: win.label });
+      return { modelName: name, periodLabel: win.label || null };
     }
   }
-  return name;
+  return { modelName: name, periodLabel: null };
+}
+
+export function formatBarTitle(group: QuotaGroupView, win: QuotaWindowView, locale: ResolvedLocale): string {
+  const { modelName, periodLabel } = formatBarTitleParts(group, win);
+  if (!periodLabel) return modelName;
+  if (!group.isStandalone) {
+    return `${modelName} · ${periodLabel}`;
+  }
+  return translate(locale, 'quota.model_with_period', { model: modelName, period: periodLabel });
 }
 
 export function formatCollapsedQuotaSummary(contract: QuotaContractView, locale: ResolvedLocale): string {
@@ -469,142 +492,190 @@ export interface MonitoredScopeChoice {
   title: string;
 }
 
-export function monitoredScopeChoices(locale: ResolvedLocale): MonitoredScopeChoice[] {
-  return [
-    { key: 'all', title: translate(locale, 'accounts.smart_switch.monitored.all_core') },
-    { key: 'gemini_all', title: translate(locale, 'accounts.smart_switch.monitored.gemini_all') },
-    { key: 'gemini', title: translate(locale, 'accounts.smart_switch.monitored.gemini_base') },
-    { key: 'claude', title: 'Claude/GPT' },
-    { key: 'argon', title: 'Gemini 4 Argon' },
-  ];
+export function normalizeMonitoredAlias(raw: string | undefined | null): string {
+  const trimmed = (raw ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  switch (lower) {
+    case '':
+    case 'all':
+      return 'all';
+    case 'gemini_all':
+      return 'gemini_all';
+    case 'gemini':
+      return 'gemini';
+    case 'claude':
+    case '3p':
+    case 'claude/gpt':
+      return 'claude';
+    case 'argon':
+    case 'gemini 4 argon':
+    case 'gemini-4-argon':
+      return 'argon';
+    case 'carbon':
+    case 'gemini 4 carbon':
+    case 'gemini-4-carbon':
+      return 'carbon';
+    default:
+      return trimmed;
+  }
 }
 
-export function monitoredModelDisplayName(raw: string | undefined | null, locale: ResolvedLocale): string {
-  const key = (raw ?? 'all').trim().toLowerCase();
+export function monitoredScopeChoices(
+  locale: ResolvedLocale,
+  activeAccount?: Record<string, unknown> | null,
+  currentRawValue?: string,
+): MonitoredScopeChoice[] {
+  const contract = activeAccount ? parseQuotaContract(activeAccount, locale) : null;
+  const standalones: Array<{ key: string; title: string; isGemini: boolean }> = [];
+  const seenStandalone = new Set<string>();
+
+  const pushStandalone = (rawKey: string, rawTitle: string) => {
+    const key = rawKey.trim();
+    const title = (rawTitle || modelDisplayName(key)).trim();
+    const low = key.toLowerCase();
+    if (!low || low === 'gemini' || low === 'claude' || seenStandalone.has(low)) return;
+    if (isOrchestratorMetaModel(key, title)) return;
+    seenStandalone.add(low);
+    const brands = inferredBrands(`${key} ${title}`);
+    standalones.push({
+      key,
+      title,
+      isGemini: brands.includes('gemini') || low === 'argon' || low === 'carbon',
+    });
+  };
+
+  if (contract && contract.hasContract) {
+    for (const grp of contract.standaloneGroups) {
+      pushStandalone(grp.key, grp.displayName || grp.key);
+    }
+    const rawStandalones = Array.isArray(activeAccount?.standaloneModels)
+      ? activeAccount.standaloneModels
+      : [];
+    for (const item of rawStandalones) {
+      const obj = asObj(item);
+      if (!obj) continue;
+      if (String(obj.availability ?? '').trim().toLowerCase() === 'disabled') continue;
+      const k = String(obj.key ?? obj.id ?? '').trim();
+      const name = String(obj.displayName ?? obj.modelName ?? '').trim();
+      if (k) pushStandalone(k, name);
+    }
+    const argonObj = asObj(activeAccount?.argonStatus);
+    if (
+      argonObj &&
+      String(argonObj.availability ?? '').trim().toLowerCase() !== 'disabled' &&
+      String(argonObj.mode ?? '').trim().toLowerCase() !== 'unified'
+    ) {
+      pushStandalone('argon', String(argonObj.modelName ?? 'Gemini 4 Argon'));
+    }
+    const carbonObj = asObj(activeAccount?.carbonStatus);
+    if (
+      carbonObj &&
+      String(carbonObj.availability ?? '').trim().toLowerCase() !== 'disabled' &&
+      String(carbonObj.mode ?? '').trim().toLowerCase() !== 'unified'
+    ) {
+      pushStandalone('carbon', String(carbonObj.modelName ?? 'Gemini 4 Carbon'));
+    }
+  } else {
+    pushStandalone('argon', 'Gemini 4 Argon');
+    pushStandalone('carbon', 'Gemini 4 Carbon');
+  }
+
+  const hasStandalonePool = standalones.length > 0;
+  const geminiStandalones = standalones.filter((s) => s.isGemini);
+  const hasGeminiStandalonePool = geminiStandalones.length > 0;
+  const hasOnlyArgonStandalone =
+    geminiStandalones.length === 1 && geminiStandalones[0].key.toLowerCase() === 'argon';
+
+  const choices: MonitoredScopeChoice[] = [
+    {
+      key: 'all',
+      title: translate(
+        locale,
+        hasStandalonePool
+          ? 'accounts.smart_switch.monitored.all_core'
+          : 'accounts.smart_switch.monitored.all_available',
+      ),
+    },
+  ];
+
+  if (hasGeminiStandalonePool || !contract?.hasContract) {
+    choices.push({
+      key: 'gemini_all',
+      title: translate(
+        locale,
+        hasOnlyArgonStandalone
+          ? 'accounts.smart_switch.monitored.gemini_all_argon'
+          : 'accounts.smart_switch.monitored.gemini_all',
+      ),
+    });
+  }
+
+  choices.push({
+    key: 'gemini',
+    title: hasGeminiStandalonePool
+      ? translate(locale, 'accounts.smart_switch.monitored.gemini_base')
+      : 'Gemini',
+  });
+  choices.push({ key: 'claude', title: 'Claude/GPT' });
+
+  const seenKeys = new Set(choices.map((c) => c.key.toLowerCase()));
+  const seenTitles = new Set(choices.map((c) => c.title.toLowerCase()));
+  for (const s of standalones) {
+    const kl = s.key.toLowerCase();
+    const tl = s.title.toLowerCase();
+    if (seenKeys.has(kl) || seenTitles.has(tl)) continue;
+    seenKeys.add(kl);
+    seenTitles.add(tl);
+    choices.push({ key: s.key, title: s.title });
+  }
+
+  // Preserve unknown saved monitored_model value so opening & saving won't drop it
+  const normalizedRaw = normalizeMonitoredAlias(currentRawValue);
+  if (normalizedRaw && !seenKeys.has(normalizedRaw.toLowerCase())) {
+    choices.push({
+      key: normalizedRaw,
+      title: monitoredModelDisplayName(normalizedRaw, locale, activeAccount ? [activeAccount] : []),
+    });
+  }
+
+  return choices;
+}
+
+export function monitoredModelDisplayName(
+  raw: string | undefined | null,
+  locale: ResolvedLocale,
+  accounts: Array<Record<string, unknown>> = [],
+): string {
+  const key = normalizeMonitoredAlias(raw).toLowerCase();
   if (key === 'all' || !key) return translate(locale, 'accounts.smart_switch.monitored.all_core');
   if (key === 'gemini_all') return translate(locale, 'accounts.smart_switch.monitored.gemini_all');
   if (key === 'gemini') return translate(locale, 'accounts.smart_switch.monitored.gemini_base');
   if (key === 'claude') return 'Claude/GPT';
   if (key === 'argon') return 'Gemini 4 Argon';
+  if (key === 'carbon') return 'Gemini 4 Carbon';
+  for (const acc of accounts) {
+    const matched = parseQuotaContract(acc, locale).standaloneGroups.find(
+      (g) => g.key.toLowerCase() === key || g.displayName.toLowerCase() === key,
+    );
+    if (matched) return matched.displayName;
+  }
   return modelDisplayName(raw ?? '');
 }
 
-export function monitoredScopeSubtitle(key: string, locale: ResolvedLocale): string {
-  const k = key.trim().toLowerCase();
+export function monitoredScopeSubtitle(
+  key: string,
+  locale: ResolvedLocale,
+  activeAccount?: Record<string, unknown> | null,
+): string {
+  const k = normalizeMonitoredAlias(key).toLowerCase();
   if (k === 'all' || !k) return translate(locale, 'policy.row.monitored.sub.dyn_all');
   if (k === 'gemini_all') return translate(locale, 'policy.row.monitored.sub.dyn_gemini_all');
   if (k === 'gemini') return translate(locale, 'policy.row.monitored.sub.dyn_gemini_base');
   if (k === 'claude') return translate(locale, 'policy.row.monitored.sub.claude');
   if (k === 'argon') return translate(locale, 'policy.row.monitored.sub.pro_argon');
-  return translate(locale, 'policy.row.monitored.sub.standalone', { model: modelDisplayName(key) });
-}
-
-export function formatPctNumber(value: number): string {
-  const clamped = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
-  const rounded = Math.round(clamped * 10) / 10;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
-}
-
-export function indexWeeklyAttributionByPool(
-  attr?: AccountWeeklyAttribution | null,
-): Map<string, WeeklyPoolAttribution> {
-  const map = new Map<string, WeeklyPoolAttribution>();
-  if (!attr || !Array.isArray(attr.pools)) return map;
-  for (const pool of attr.pools) {
-    const key = String(pool?.poolKey ?? '').trim().toLowerCase();
-    if (key) {
-      map.set(key, pool);
-    }
+  if (k === 'carbon') {
+    return translate(locale, 'policy.row.monitored.sub.standalone', { model: 'Gemini 4 Carbon' });
   }
-  return map;
-}
-
-export function resolveWeeklyAttributionForAccount(
-  direct: AccountWeeklyAttribution | null | undefined,
-  list: AccountWeeklyAttribution[],
-  identity: { accountId?: string | null; email?: string | null },
-): AccountWeeklyAttribution | null {
-  if (direct && Array.isArray(direct.pools)) return direct;
-  const id = (identity.accountId ?? '').trim();
-  const email = (identity.email ?? '').trim().toLowerCase();
-  if (!id && !email) return null;
-  const found = list.find(
-    (item) =>
-      (id && item.accountId && item.accountId === id) ||
-      (email && item.email && item.email.trim().toLowerCase() === email),
-  );
-  return found ?? null;
-}
-
-export interface WeeklyAttributionInlineView {
-  left: string;
-  right: string;
-  tooltip: string;
-  state: 'attributed' | 'calibrating' | 'unused';
-}
-
-export function formatWeeklyAttributionInline(
-  pool: WeeklyPoolAttribution,
-  locale: ResolvedLocale,
-  t: (key: string, params?: Record<string, string | number>, fallback?: string) => string = (
-    key,
-    params,
-    fallback,
-  ) => translate(locale, key, params, fallback),
-): WeeklyAttributionInlineView {
-  let left: string;
-  let right: string;
-  let state: WeeklyAttributionInlineView['state'];
-
-  if (pool.localRequests <= 0) {
-    state = 'unused';
-    left = t('weekly_attribution.inline.local_unused');
-    right =
-      pool.totalUsedPct > 0
-        ? t('weekly_attribution.inline.others_exact', { pct: formatPctNumber(pool.totalUsedPct) })
-        : t('weekly_attribution.inline.pool_unused');
-  } else if (pool.localEstimatedUsedPct !== null) {
-    state = 'attributed';
-    const otherPct =
-      pool.otherEstimatedUsedPct ?? Math.max(0, pool.totalUsedPct - pool.localEstimatedUsedPct);
-    left = t('weekly_attribution.inline.local_used', {
-      pct: formatPctNumber(pool.localEstimatedUsedPct),
-    });
-    right = t('weekly_attribution.inline.others_used', {
-      pct: formatPctNumber(otherPct),
-    });
-  } else {
-    state = 'calibrating';
-    left = t('weekly_attribution.inline.local_calibrating');
-    right = t('weekly_attribution.inline.pool_used', {
-      pct: formatPctNumber(pool.totalUsedPct),
-    });
-  }
-
-  const startStr = formatShortDateTime(pool.cycleStartSec) || '--';
-  const endStr = formatShortDateTime(pool.resetTimeSec) || pool.resetTimeIso || '--';
-  const sshPart =
-    pool.sshRequests > 0
-      ? t('weekly_attribution.tooltip.ssh_part', {
-          requests: formatInteger(pool.sshRequests, locale),
-          tokens: formatCompactTokens(pool.sshTokens, locale, true),
-        })
-      : '';
-  const confidenceLabel = t(`weekly_attribution.confidence.${pool.confidence}`);
-  const tooltip = [
-    t('weekly_attribution.tooltip.cycle', { start: startStr, end: endStr }),
-    t('weekly_attribution.tooltip.local_usage', {
-      tokens: formatCompactTokens(pool.localTokens, locale, true),
-      requests: formatInteger(pool.localRequests, locale),
-      sshPart,
-    }),
-    t('weekly_attribution.tooltip.confidence', {
-      confidence: confidenceLabel,
-      samples: pool.calibrationSamples,
-      snapshots: pool.snapshotCount,
-    }),
-    t('weekly_attribution.tooltip.passive_note'),
-  ].join('\n');
-
-  return { left, right, tooltip, state };
+  const title = monitoredModelDisplayName(key, locale, activeAccount ? [activeAccount] : []);
+  return translate(locale, 'policy.row.monitored.sub.standalone', { model: title });
 }

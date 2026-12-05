@@ -14,6 +14,7 @@ import { loadDictLayers } from "../tools/coverage-report.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { extractUiStrings, extractedKind, looksLikeNoise, foldDictionaryKey } from "../dist/bundle.js";
+import { extractUiStringsAst } from "../tools/extract-ui-ast.mjs";
 import { extractInlineGroupsAst, inlineSlotViolations, resolveInlineGroupCoverage, validateInlineSlotLayout } from "../tools/extract-inline-groups-ast.mjs";
 
 // Fixture state and hooks are scoped to this group; child cases run serially.
@@ -383,7 +384,7 @@ test('P1-37/P1-39：dict/base.json 无首尾空格，HUD 与 engine.js 术语和
     assert.equal(String(v).includes('会话'), false, `HUD_I18N["zh-Hans"].${k} 不应出现旧术语“会话”`);
     assert.equal(zhPack.hud[k], v);
   }
-  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中...');
+  assert.equal(hudMod.HUD_I18N['zh-Hans'].tpsMeasuring, '计算中…');
   assert.equal(hudMod.HUD_I18N.en.tpsMeasuring, 'Measuring…');
 
   assert.match(engineSrc, /'sessions':\s*'会话'/);
@@ -680,12 +681,18 @@ test('P2-17 ~ P2-22: 语言包补齐、HUD 三方同步、template 上下文、s
 });
 
 test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁与 JSX 内联组提取校验', async () => {
-  const [engineSrc, uiRaw, dictRaw] = await Promise.all([
+  const [engineSrc, ui234Raw, ui235Raw, ui236Raw, ui238Raw, dictRaw] = await Promise.all([
     readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
     readFile(fileURLToPath(new URL('../ui-strings/2.34.0.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.35.2.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.36.0.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../ui-strings/2.38.0.json', import.meta.url)), 'utf8'),
     readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
   ]);
-  const ui = JSON.parse(uiRaw);
+  const ui234 = JSON.parse(ui234Raw);
+  const ui235 = JSON.parse(ui235Raw);
+  const ui236 = JSON.parse(ui236Raw);
+  const ui238 = JSON.parse(ui238Raw);
   const dict = JSON.parse(dictRaw);
 
   // 1. validateTemplateRules 拒绝非内联规则在 replacement 中注入 {0} 占位符
@@ -733,21 +740,37 @@ test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁�
     if (!folded.has(f)) folded.set(f, v);
   }
 
-  // 2b. 全量 2.34.0 非 template/fragment 句子及其合成 {0}. 变体：任何非 inlineOnly 规则都不得命中 {0} 串，也不得吞噬完整英文长句或未收录词条
-  for (const row of ui.strings) {
-    if (row.kinds?.includes('template') || row.kinds?.includes('fragment')) continue;
-    const syntheticInline = `${row.text} {0}.`;
-    const inlineHit = matchWithRules(syntheticInline);
-    if (inlineHit) {
-      const matchedRule = rules.find(r => r.key === inlineHit.key);
-      assert.equal(matchedRule?.inlineOnly, true, `非 inlineOnly 规则 ${inlineHit.key} 不得匹配内联串：${syntheticInline}`);
-    }
-    const plainHit = matchWithRules(row.text);
-    if (plainHit && plainHit.key === 'Configure {server}') {
-      assert.equal(folded.has(foldDictionaryKey(row.text)), true, `Configure {server} 不应命中未收录静态句：${row.text}`);
-      assert.equal(/[.?!]/.test(row.text), false, `Configure {server} 不应吞噬带标点完整句：${row.text}`);
+  // 2b. 全量 2.34.0 / 2.35.2 / 2.36.0 / 2.38.0 非 template/fragment 句子及其合成 {0}. 变体：任何非 inlineOnly 规则都不得命中 {0} 串，也不得吞噬完整英文长句或未收录词条
+  for (const [ver, ui] of [['2.34.0', ui234], ['2.35.2', ui235], ['2.36.0', ui236], ['2.38.0', ui238]]) {
+    for (const row of ui.strings) {
+      if (row.kinds?.includes('template') || row.kinds?.includes('fragment')) continue;
+      const syntheticInline = `${row.text} {0}.`;
+      const inlineHit = matchWithRules(syntheticInline);
+      if (inlineHit) {
+        const matchedRule = rules.find(r => r.key === inlineHit.key);
+        assert.equal(matchedRule?.inlineOnly, true, `[${ver}] 非 inlineOnly 规则 ${inlineHit.key} 不得匹配内联串：${syntheticInline}`);
+      }
+      const plainHit = matchWithRules(row.text);
+      if (plainHit && plainHit.key === 'Configure {server}') {
+        assert.equal(folded.has(foldDictionaryKey(row.text)), true, `[${ver}] Configure {server} 不应命中未收录静态句：${row.text}`);
+        assert.equal(/[.?!]/.test(row.text), false, `[${ver}] Configure {server} 不应吞噬带标点完整句：${row.text}`);
+      }
     }
   }
+
+  // 2c. 2.35.2 新增动态模板规则命中预期且不回归已有文案
+  assert.equal(matchWithRules('All 3 will be revoked. The plugin will ask before doing this again.')?.replaced, '全部 3 项都将被撤销。插件再次执行此类操作前会先询问您。');
+  assert.equal(matchWithRules('Move this conversation to "GravityBox"?')?.replaced, '要将此对话移动到“GravityBox”吗？');
+  assert.equal(matchWithRules('Remove this conversation from its workspace?')?.replaced, '要从此工作区中移除此对话吗？');
+  assert.equal(matchWithRules('Remove this conversation from its project?')?.replaced, '要从此项目中移除此对话吗？');
+  assert.equal(matchWithRules('Can’t create this path — “/tmp/foo” is a file, not a folder.')?.replaced, '无法创建此路径 — “/tmp/foo”是文件，而非文件夹。');
+  assert.equal(matchWithRules('2 folders in this project could not be loaded because their locations are invalid.')?.replaced, '此项目中有 2 个文件夹因其位置无效而无法加载。');
+  assert.equal(matchWithRules('Revoke all: Filesystem')?.replaced, '全部撤销：Filesystem');
+  assert.equal(matchWithRules('Revoke: Edit files')?.replaced, '撤销：Edit files');
+  assert.equal(matchWithRules('Stop 4 selected')?.replaced, '停止已选中的 4 项');
+  assert.equal(matchWithRules('Resolved "Fix issue"')?.replaced, '已解决“Fix issue”');
+  assert.equal(matchWithRules('Plugin A (excluded by current filter)')?.replaced, 'Plugin A（已被当前筛选条件排除）');
+  assert.equal(matchWithRules('Plugin B (incompatible with current filter)')?.replaced, 'Plugin B（与当前筛选条件不兼容）');
 
   // 3. extract-inline-groups-ast.mjs 提取与槽位布局校验
   const sampleJsx = `
@@ -769,5 +792,432 @@ test('模板规则双向隔离、实体槽位收紧、全量语料碰撞门禁�
   assert.equal(resolveInlineGroupCoverage('Configure what the agent can do in local and remote conversations. {0}.', folded).mode, 'compositional');
   assert.equal(resolveInlineGroupCoverage('This Google Cloud project is not supported. Input a different project, or sign in with another account. {0}', folded).mode, 'compositional');
   assert.equal(resolveInlineGroupCoverage('Are you sure you want to delete {0}? This action cannot be undone.', folded).mode, 'compositional');
+  for (const inline235 of ['{0}Required', 'Command: {0}', 'Target{0}', 'When{0}']) {
+    assert.equal(typeof dict[inline235], 'string', `dict/base.json 应收录 2.35.2 内联组 ${inline235}`);
+    assert.equal(validateInlineSlotLayout(inline235, dict[inline235]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline235, folded).mode, 'direct');
+  }
+  for (const inline236 of [
+    'Are you sure you want to delete {0}? Deleted environment variables cannot be recovered.',
+    'Are you sure you want to delete {0}? Deleted secrets cannot be recovered.',
+  ]) {
+    assert.equal(typeof dict[inline236], 'string', `dict/base.json 应收录 2.36.0 内联组 ${inline236}`);
+    assert.equal(validateInlineSlotLayout(inline236, dict[inline236]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline236, folded).mode, 'direct');
+  }
+  for (const inline238 of [
+    '{0} Re-upload the folder if you want it back.',
+    'A personal skill named {0} already exists. Replace it with the selected folder?',
+    'Chrome blocked cookie access while running. Open {0} in Chrome, turn on remote debugging, then try again.',
+    'Confirm before the agent continues{0}',
+    'Delete {0}? This removes it from your remote personal skills.',
+    'Opened from {0} — edits here update the single shared list.',
+    'This will restore your {0} back to 100% using your banked reset ({1}). You will have {2} remaining afterwards.',
+    'This will restore your {0} back to 100% using your soonest-expiring banked reset ({1}). You will have {2} remaining afterwards.',
+    'Uploading {0}...',
+    'You have {0} — use it now to restore 100%.',
+    'Add {0} to use Gemini models at API pricing for chats on this computer.',
+    'Hold {0} to add to Agent',
+    'Hold {0} to upload',
+    'Runs {0} in {1} with {2} on this computer, {3}.',
+  ]) {
+    assert.equal(typeof dict[inline238], 'string', `dict/base.json 应收录 2.38.0 内联组 ${inline238}`);
+    assert.equal(validateInlineSlotLayout(inline238, dict[inline238]).ok, true);
+    assert.equal(resolveInlineGroupCoverage(inline238, folded).mode, 'direct');
+  }
+});
+
+test('Antigravity 2.38.0 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.38\.0',\s*'5c455c02c5337713c3985d452f9b6bf7a476c07af6baf57f826097d41ea4dbd3'\]/, 'src/bundle.ts 应登记 2.38.0 官方指纹');
+
+  for (const key of [
+    'This project is in Restricted Mode because it contains an untrusted folder. Customizations from this project (MCP servers, hooks, agents, plugins, environment variables) are blocked until all of its folders are trusted.',
+    'Stay restricted',
+    'Banked Resets',
+    'Covered by Banked Resets',
+    'Use 1 banked reset?',
+    'Add your Google AI Studio key to use Gemini models at API pricing for chats on this computer.',
+    'Gemini API Key',
+    'Live browser',
+    'Take control',
+    'Computer use: app permissions',
+    'Import from Chrome',
+    'Copy OAuth redirect URI',
+    'Electron (Gemini App, Browser Enabled)',
+    'Falcon MCP server URL',
+    'Good voice call',
+    'Upload to Remote',
+    'Seasonal touches',
+    'Hide Seasonal Touches',
+    '{0} Re-upload the folder if you want it back.',
+    'A personal skill named {0} already exists. Replace it with the selected folder?',
+    'Chrome blocked cookie access while running. Open {0} in Chrome, turn on remote debugging, then try again.',
+    'Confirm before the agent continues{0}',
+    'Delete {0}? This removes it from your remote personal skills.',
+    'Opened from {0} — edits here update the single shared list.',
+    'This will restore your {0} back to 100% using your banked reset ({1}). You will have {2} remaining afterwards.',
+    'This will restore your {0} back to 100% using your soonest-expiring banked reset ({1}). You will have {2} remaining afterwards.',
+    'Uploading {0}...',
+    'You have {0} — use it now to restore 100%.',
+    'Configure what the agent can do in local and cloud conversations.',
+    'Controls permissions for cloud conversations.',
+    'Configure global network secrets and environment variables for your cloud environments.',
+    '+ Add secret',
+    '+ Add variable',
+    'No global network secrets saved yet.',
+    'No global environment variables saved yet.',
+    'Add {0} to use Gemini models at API pricing for chats on this computer.',
+    'Cloud Agents',
+    'Cloud Conversations',
+    'Cloud Permissions',
+    'Cloud Project',
+    'The cloud workspace is not running',
+    'Permanently delete your cloud conversations, projects, scheduled tasks, connected plugins and settings. Data in the desktop app and your Google account are not affected.',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.38.0 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.38.0 词条译文应含中文：${key}`);
+  }
+  const restrictedDesc = dict['This project is in Restricted Mode because it contains an untrusted folder. Customizations from this project (MCP servers, hooks, agents, plugins, environment variables) are blocked until all of its folders are trusted.'];
+  assert.equal(restrictedDesc.includes('MCP'), true, 'MCP 专名必须原样保留');
+  assert.equal(restrictedDesc.includes('自定义') && restrictedDesc.includes('插件'), true, 'customizations/plugins 术语须一致');
+  const aiStudioDesc = dict['Add your Google AI Studio key to use Gemini models at API pricing for chats on this computer.'];
+  assert.equal(aiStudioDesc.includes('Google') && aiStudioDesc.includes('Gemini'), true, 'Google/Gemini 专名必须原样保留');
+  assert.equal(aiStudioDesc.includes('对话'), true, 'chat 术语须译为对话');
+  assert.equal(dict['Electron (Gemini App, Browser Enabled)'].includes('Electron') && dict['Electron (Gemini App, Browser Enabled)'].includes('Gemini'), true, 'Electron/Gemini 专名必须原样保留');
+  assert.equal(dict['Copy OAuth redirect URI'].includes('OAuth'), true, 'OAuth 专名必须原样保留');
+
+  const startIdx = engineSrc.indexOf('const ENTITY_PROSE_STOP_WORDS =');
+  const endIdx = engineSrc.indexOf('function translateKeybindingExamples');
+  const rules = new Function(
+    'MODEL_GROUP_LABEL', 'formatDuration', 'nestedLabel', 'entryFor', 'isRelativeTimeBadge', 'isElapsedDurationNode', 'translateKeybindingExamples',
+    `${engineSrc.slice(startIdx, endIdx)}\nfor (const r of TEMPLATE_RULES) r.inlineOnly = /\\{\\d+\\}/.test(r.key);\nreturn TEMPLATE_RULES;`
+  )(/^Models within this group:\s*(.*)$/i, d => d, s => s, () => undefined, () => false, () => false, s => s);
+  const matchRule = (text) => {
+    for (const r of rules) {
+      if (r.inlineOnly) continue;
+      const m = text.match(r.pattern);
+      if (!m) continue;
+      if (r.guard && !r.guard(null, m)) continue;
+      return text.replace(r.pattern, r.replace);
+    }
+    return null;
+  };
+  assert.equal(matchRule('42% used'), '已用 42%');
+  assert.equal(matchRule('42% of the context window used'), '已使用 42% 的上下文窗口');
+  assert.equal(matchRule('Context window 68% full'), '上下文窗口已用 68%');
+  assert.equal(matchRule('Context window about 68% full, compacted since the last response'), '上下文窗口约已用 68%，自上次回复后已压缩');
+  assert.equal(matchRule('Use banked reset (2 left)'), '使用备用重置（剩余 2 次）');
+  assert.equal(matchRule('2 banked resets'), '2 次备用重置');
+  assert.equal(matchRule('Saved Gemini API key ending in ab12'), '已保存尾号为 ab12 的 Gemini API 密钥');
+  assert.equal(matchRule('Trust folders in GravityBox?'), '是否信任 GravityBox 中的文件夹？');
+  assert.equal(matchRule('Always allow Finder (still asks before deleting or sending)'), '始终允许 Finder（删除或发送前仍会询问）');
+  assert.equal(matchRule("Always isn't offered for Terminal: it can reach your messages, files or the web."), '不支持对 Terminal 设为“始终”：它可访问您的消息、文件或网络。');
+  assert.equal(matchRule("You're in control — the agent has stopped. Finish in Chrome, then message the agent if you want it to continue."), '已由您接管 — 智能体已停止。请在 Chrome 中完成操作，如需智能体继续请再向其发消息。');
+  assert.equal(matchRule('· verified by Apple'), '· 已由 Apple 验证');
+  assert.equal(matchRule('Verified by Apple'), '已由 Apple 验证');
+  assert.equal(matchRule('Upload all local (3)'), '上传全部本地技能 (3)');
+  assert.equal(matchRule('Upload my-skill to Remote'), '将 my-skill 上传至远程');
+  assert.equal(matchRule('No cookies found for the selected sites in Chrome.'), null, 'No cookies found for {site} 不得吞噬静态整句');
+  assert.equal(matchRule('No cookies found for github.com in Chrome.'), '未在 Chrome 中找到 github.com 的 Cookie。');
+  assert.equal(matchRule('No sites match “github.com”.'), '没有匹配“github.com”的站点。');
+  assert.equal(matchRule('Marked 5 conversations as read'), '已将 5 个对话标记为已读');
+  assert.equal(matchRule('Edit my-skill in chat'), '在对话中编辑 my-skill');
+  assert.equal(matchRule('Show 10 more (42 remaining)'), '再显示 10 项（剩余 42 项）');
+  assert.equal(matchRule('Changes take effect after restarting Antigravity.'), '重启 Antigravity 后更改生效。');
+  assert.equal(matchRule('Chrome: Default'), 'Chrome：Default');
+  assert.equal(matchRule('BrowserAgent has stopped; other agents keep working. The tab is yours until you select Done.'), 'BrowserAgent 已停止，其他智能体仍在继续工作。在选择“完成”前，此标签页归您控制。');
+  assert.equal(matchRule('BrowserAgent waits while you use its tab; other agents keep working. Select Done to hand the tab back.'), '在您操作此标签页期间，BrowserAgent 将暂停等待，其他智能体继续工作。选择“完成”即可交还控制权。');
+  assert.equal(matchRule('Keyboard input for Chrome'), 'Chrome 的键盘输入');
+  assert.equal(matchRule('Live tab of example.com'), 'example.com 的实时标签页');
+  assert.equal(matchRule(', expires 2026-12-31'), '，到期时间 2026-12-31');
+  assert.equal(matchRule('Alpha (Cloud)'), 'Alpha（云端）');
+  assert.equal(matchRule('Sign in to GitHub (Cloud)'), '登录到 GitHub（云端）');
+  assert.equal(matchRule('Sign in to GitHub (Remote)'), '登录到 GitHub（远程）');
+  assert.equal(
+    matchRule('No server is listening on port 3000 inside the cloud workspace. Start it, or ask the agent to, then retry.'),
+    '云端工作区内端口 3000 上没有正在监听的服务。请启动服务，或让智能体启动后再重试。'
+  );
+  assert.equal(matchRule('No cloud projects'), '暂无云端项目');
+  assert.equal(matchRule('No remote workspaces'), '暂无远程工作区');
+
+  // 回归：looksLikeNoise 放行合法 + 开头按钮且继续拦截拼接噪声，v3 局部变量与 Fragment/自定义组件内联组提取生效且不破坏 v2 冻结行为
+  assert.equal(looksLikeNoise('+ Add secret'), false);
+  assert.equal(looksLikeNoise('+ Add variable'), false);
+  assert.equal(looksLikeNoise('+ Add'), false);
+  assert.equal(looksLikeNoise('+foo'), true);
+  assert.equal(looksLikeNoise('+\nA+'), true);
+  assert.equal(looksLikeNoise('.cls'), true);
+
+  const v3Sample = `
+    function EnvSec(fa, d) {
+      var ha = fa ? (d ? "No environment variables saved for this project yet." : "No global environment variables saved yet.")
+                  : (d ? "No network secrets saved for this project yet." : "No global network secrets saved yet.");
+      return F.createElement("div", null,
+        F.createElement("button", null, fa ? "+ Add variable" : "+ Add secret"),
+        F.createElement("div", null, ha)
+      );
+    }
+    function OtherFn() {
+      var ha = "Should not leak across functions";
+      return ha;
+    }
+    function LeakConsumer() {
+      return F.createElement("div", null, ha);
+    }
+  `;
+  const v3Texts = extractUiStringsAst(v3Sample, { includeJsxRuntime: true, resolveLocalVars: true, allowPlusPrefix: true }).map(r => r.text);
+  assert.ok(v3Texts.includes('+ Add secret'));
+  assert.ok(v3Texts.includes('+ Add variable'));
+  assert.ok(v3Texts.includes('No global network secrets saved yet.'));
+  assert.ok(v3Texts.includes('No global environment variables saved yet.'));
+  assert.equal(v3Texts.includes('Should not leak across functions'), false, '不同函数同名局部变量不应互相污染');
+
+  const v2Texts = extractUiStringsAst(v3Sample, { includeJsxRuntime: true }).map(r => r.text);
+  assert.equal(v2Texts.includes('+ Add secret'), false, 'v2 冻结模式不得引入 + 前缀串');
+  assert.equal(v2Texts.includes('No global network secrets saved yet.'), false, 'v2 冻结模式不得追溯局部变量');
+
+  const inlineFragSample = `
+    const s1 = { subtitle: F.createElement(F.Fragment, null, "Add ", F.createElement(gkc, null), " to use Gemini models at API pricing for chats on this computer.") };
+    const s2 = F.createElement("div", null, F.createElement(Spinner, null), "Loading...");
+  `;
+  const fragGroups = extractInlineGroupsAst(inlineFragSample).map(x => x.text);
+  assert.ok(fragGroups.includes('Add {0} to use Gemini models at API pricing for chats on this computer.'));
+  assert.equal(fragGroups.includes('{0}Loading...'), false, '单侧图标自定义组件不应误提为内联组');
+});
+
+test('Antigravity 2.36.0 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.36\.0',\s*'8308222d320d1fc27088a886e94e10ff5866ac0ecffd3a4cef07c3c2837eeb55'\]/, 'src/bundle.ts 应登记 2.36.0 官方指纹');
+
+  for (const key of [
+    'Feeds',
+    'Approve & proceed',
+    'Approve & run',
+    'Mark done',
+    'Needs you',
+    'Fork in Current Folder',
+    'Fork in New Git Worktree',
+    'Creates a git worktree of this repository, with a working copy of its own.',
+    'Resume it to see its git changes.',
+    'Network secrets',
+    'Environment variables',
+    'Search settings',
+    'Settings search results',
+    'No settings match “',
+    'No messages matching “',
+    'Organization prepaid wallet is empty',
+    'Your organization has run out of Antigravity funds. Prompt generation is paused until your administrator adds funds.',
+    'Dynatrace API token',
+    'Platform Token',
+    'Open linked conversation',
+    'Open parent conversation',
+    'Are you sure you want to delete {0}? Deleted environment variables cannot be recovered.',
+    'Are you sure you want to delete {0}? Deleted secrets cannot be recovered.',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.36.0 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.36.0 词条译文应含中文：${key}`);
+  }
+  assert.equal(dict['Creates a git worktree of this repository, with a working copy of its own.'].includes('Git'), true, 'Git 专名必须原样保留');
+  assert.equal(dict['Your organization has run out of Antigravity funds. Prompt generation is paused until your administrator adds funds.'].includes('Antigravity'), true, 'Antigravity 专名必须原样保留');
+  assert.equal(dict['Dynatrace API token'].includes('Token'), true, 'token 术语须遵循 glossary 规则保留 Token');
+  assert.equal(dict['Open linked conversation'].includes('对话'), true, 'conversation 术语须译为对话');
+
+  const startIdx = engineSrc.indexOf('const ENTITY_PROSE_STOP_WORDS =');
+  const endIdx = engineSrc.indexOf('function translateKeybindingExamples');
+  const rules = new Function(
+    'MODEL_GROUP_LABEL', 'formatDuration', 'nestedLabel', 'entryFor', 'isRelativeTimeBadge', 'isElapsedDurationNode', 'translateKeybindingExamples',
+    `${engineSrc.slice(startIdx, endIdx)}\nfor (const r of TEMPLATE_RULES) r.inlineOnly = /\\{\\d+\\}/.test(r.key);\nreturn TEMPLATE_RULES;`
+  )(/^Models within this group:\s*(.*)$/i, d => d, s => s, () => undefined, () => false, () => false, s => s);
+  const matchRule = (text) => {
+    for (const r of rules) {
+      if (r.inlineOnly) continue;
+      const m = text.match(r.pattern);
+      if (!m) continue;
+      if (r.guard && !r.guard(null, m)) continue;
+      return text.replace(r.pattern, r.replace);
+    }
+    return null;
+  };
+  assert.equal(matchRule('3 replies'), '3 条回复');
+  assert.equal(matchRule('Working — restore split view'), 'Working — 恢复分栏视图');
+  assert.equal(matchRule('MyPlugin (Disabled)'), 'MyPlugin（已禁用）');
+  assert.equal(matchRule('3 agents are working quietly in the background. Anything that needs your input will show up here.'), '3 个智能体正在后台静默运行。任何需要您处理的事项都会显示在这里。');
+  assert.equal(matchRule('5 plugins. Managed by your organization.'), '5 个插件。由您的组织管理。');
+  assert.equal(matchRule('5 plugins. Managed by your organization. Disabling the bundle turns off its plugins.'), '5 个插件。由您的组织管理。禁用此捆绑包将停用其包含的插件。');
+  assert.equal(matchRule('Copied link to My Session'), '已复制 My Session 的链接');
+  assert.equal(matchRule('Copy link to My Session'), '复制 My Session 的链接');
+  assert.equal(matchRule("Couldn't load plugin configuration: timeout"), '无法加载插件配置：timeout');
+  assert.equal(matchRule('Show in Sidebar (2/5)'), '在侧边栏中显示 (2/5)');
+  assert.equal(matchRule('Retry loading chrome-devtools configuration'), '重试加载 chrome-devtools 配置');
+  assert.equal(matchRule('Reply in thread to Alice'), '在话题中回复 Alice');
+  assert.equal(matchRule('Retry uploading doc.pdf'), '重试上传 doc.pdf');
+  assert.equal(matchRule('Upload failed for doc.pdf'), 'doc.pdf 上传失败');
+  assert.equal(matchRule('Uploading doc.pdf…'), '正在上传 doc.pdf…');
+  assert.equal(matchRule('Uploading to Drive…'), null, 'Uploading 模板不得吞噬 Uploading to Drive…');
+  assert.equal(matchRule('View report.pdf full screen'), '全屏查看 report.pdf');
+  assert.equal(matchRule('Permission: Read files'), '权限：Read files');
+  assert.equal(matchRule('Plugin: chrome-devtools'), '插件：chrome-devtools');
+  assert.equal(matchRule('Project: my-proj'), '项目：my-proj');
+  assert.equal(matchRule('Thread: Build Fix'), '话题：Build Fix');
+  assert.equal(matchRule('Replace API_KEY'), '替换 API_KEY');
+  assert.equal(matchRule('Replace with New'), null, 'Replace 模板不得吞噬 Replace with New');
+  assert.equal(matchRule('Preview image.png'), '预览 image.png');
+  assert.equal(matchRule('Preview unavailable'), null, 'Preview 模板不得吞噬 Preview unavailable');
+  assert.equal(matchRule('Create plugin, MyPlugin'), '创建插件，MyPlugin');
+});
+
+test('Antigravity 2.35.2 新增词条、专名保留与动态模板规则完整登记', async () => {
+  const [dictRaw, engineSrc, bundleSrc] = await Promise.all([
+    readFile(fileURLToPath(new URL('../dict/base.json', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../runtime/engine.js', import.meta.url)), 'utf8'),
+    readFile(fileURLToPath(new URL('../src/bundle.ts', import.meta.url)), 'utf8'),
+  ]);
+  const dict = JSON.parse(dictRaw);
+
+  assert.match(bundleSrc, /\['2\.35\.2',\s*'[0-9a-f]{64}'\]/, 'src/bundle.ts 应登记 2.35.2 官方指纹');
+
+  for (const key of [
+    'Dictation languages',
+    'Available dictation languages',
+    'Auto-detect (browser defaults)',
+    'Cloud Conversation',
+    'Clone from Remote',
+    'Clone from This Computer',
+    'Continue as a new conversation',
+    'Coordinators Options',
+    'Default (Gemini Pro)',
+    'Changes plugins can make without asking.',
+    'Allowed by you',
+    'Application Menu',
+    'Auto-Resolve',
+    'Inbox Mode',
+    'Working Section',
+  ]) {
+    assert.equal(typeof dict[key], 'string', `dict/base.json 应包含 2.35.2 词条：${key}`);
+    assert.match(dict[key], /[\u4e00-\u9fff]/, `2.35.2 词条译文应含中文：${key}`);
+  }
+  assert.equal(dict['VS Code'], 'VS Code', 'VS Code 专有产品标识应保持原样');
+  assert.equal(dict['Default (Gemini Pro)'].includes('Gemini'), true, 'Gemini 专名必须原样保留');
+
+  for (const ruleKey of [
+    'All {count} will be revoked. The plugin will ask before doing this again.',
+    'Move this conversation to "{target}"?',
+    'Remove this conversation from its {target}?',
+    'Can’t create this path — “{path}” is a file, not a folder.',
+    '{count} folders in this project could not be loaded because their locations are invalid.',
+    'Revoke all: {target}',
+    'Revoke: {target}',
+    'Stop {count} selected',
+    'Resolved "{title}"',
+    '{name} (excluded by current filter)',
+    '{name} (incompatible with current filter)',
+  ]) {
+    assert.ok(engineSrc.includes(ruleKey), `runtime/engine.js 应包含 2.35.2 动态模板规则：${ruleKey}`);
+  }
+});
+
+test('D5-4: DictionaryStore.setRemoteLayer / setBaseDir 按链串行且失败回滚状态一致', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gb-dict-d5-4-'));
+  const baseA = join(dir, 'base-a');
+  const baseB = join(dir, 'base-b');
+  await mkdir(baseA, { recursive: true });
+  await mkdir(baseB, { recursive: true });
+  await writeFile(join(baseA, 'base.json'), JSON.stringify({ Open: '打开A' }));
+  await writeFile(join(baseB, 'base.json'), JSON.stringify({ Open: '打开B' }));
+
+  const store = new DictionaryStore(baseA);
+  try {
+    await store.start();
+    assert.equal(store.current.entries.Open, '打开A');
+
+    await store.setRemoteLayer({ Settings: '远端设置' });
+    assert.equal(store.current.entries.Settings, '远端设置');
+    assert.equal(store.lastError, undefined);
+
+    // 非法 remoteLayer 必须抛错，同时彻底回滚 remoteLayer 与 lastError 并保留上一份有效层
+    await assert.rejects(() => store.setRemoteLayer({ BadKey: 123 }));
+    assert.equal(store.lastError, undefined, '回滚重载后 lastError 必须复位为 undefined');
+    assert.equal(store.current.entries.Settings, '远端设置', '失败后应保留原 remoteLayer 词条');
+    await store.reload();
+    assert.equal(store.current.entries.Settings, '远端设置', '再次 reload 不得读出脏 remoteLayer');
+
+    // 并发交错调用 setRemoteLayer 与 setBaseDir 必须按 chain 严格串行生效
+    await Promise.all([
+      store.setBaseDir(baseB),
+      store.setRemoteLayer({ Extra: '并发附加' }),
+    ]);
+    assert.equal(store.current.entries.Open, '打开B');
+    assert.equal(store.current.entries.Extra, '并发附加');
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('D5-7: extractUiStringsAst 开启 resolveLocalVars 时内层形参、catch 与局部变量必须遮蔽顶层同名常量', () => {
+  const src = `
+    const t = "Top String Unused";
+    const e = "Top Catch Unused";
+    const dyn = "Top Dynamic Unused";
+    const KEEP = "Legit Module Constant";
+    function ShadowedParam(t) {
+      return jsx("button", { children: t });
+    }
+    function ShadowedCatch() {
+      try { run(); } catch (e) { return jsx("span", { title: e }); }
+    }
+    function ShadowedDynamicInit(props) {
+      const dyn = props.label;
+      let t;
+      return jsx("div", { "aria-label": dyn, title: t });
+    }
+    function ShadowedThenAssigned() {
+      let t;
+      t = "Inner Reassigned";
+      return jsx("button", { children: t });
+    }
+    function ParamReassignedInBlock({ openUri: b }) {
+      if (probe()) {
+        b = title || "Side Question";
+        return createElement("span", null, b);
+      }
+      b = dynamicContent();
+      return createElement("div", { tooltip: b }, b);
+    }
+    function InnerBlockVarShadowsHoistedAssign({ status: f }) {
+      if (f) {
+        var h = mapState(f);
+        chip = { text: h };
+      }
+      h = f?.title || "Fallback Subject";
+      return createElement("div", null, h);
+    }
+    function UsesModuleConst() {
+      return jsx("button", { children: KEEP });
+    }
+  `;
+  const extractedRows = extractUiStringsAst(src, { includeJsxRuntime: true, resolveLocalVars: true });
+  const extracted = extractedRows.map(r => r.text);
+  const byText = new Map(extractedRows.map(r => [r.text, r]));
+  assert.equal(extracted.includes('Top String Unused'), false, '函数形参必须遮蔽模块顶层同名变量');
+  assert.equal(extracted.includes('Top Catch Unused'), false, 'catch 绑定必须遮蔽模块顶层同名变量');
+  assert.equal(extracted.includes('Top Dynamic Unused'), false, '动态初始化与未初始化局部变量必须遮蔽顶层常量');
+  assert.equal(extracted.includes('Inner Reassigned'), true, '局部重赋值仍应正常解析');
+  assert.equal(extracted.includes('Legit Module Constant'), true, '未被遮蔽的模块顶层常量仍应正常解析');
+  assert.deepEqual(byText.get('Side Question'), { text: 'Side Question', kinds: ['text'], count: 1 }, '块内赋值给外层受遮蔽形参不得外泄至兄弟分支的 tooltip/text');
+  assert.deepEqual(byText.get('Fallback Subject'), { text: 'Fallback Subject', kinds: ['text'], count: 1 }, '内层块动态 var 必须遮蔽外层后续赋值的预绑定，不得双倍计数');
 });
 });

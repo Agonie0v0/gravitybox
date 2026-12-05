@@ -1,11 +1,23 @@
-export const THINKING_EFFORT_SUFFIX_RE =
-  /(?:-(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking))+$/i;
+export const THINKING_EFFORT_SUFFIX_TOKENS =
+  'extra-high|extra-low|extrahigh|extralow|x-high|x-low|xhigh|xlow|extra|high|medium|low|minimal|max|thinking';
 
-export const THINKING_EFFORT_OR_LATEST_SUFFIX_RE =
-  /(?:-(?:extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking|latest))+$/i;
+export const THINKING_EFFORT_DISPLAY_TOKENS =
+  'extra[\\s_-]*high|extra[\\s_-]*low|x[\\s_-]*high|x[\\s_-]*low|extra|high|medium|low|minimal|max|thinking';
 
-export const TIERED_OR_THINKING_EFFORT_SUFFIX_RE =
-  /(?:-(?:tiered|extra-high|extra-low|xhigh|extra|high|medium|low|minimal|max|thinking))+$/i;
+export const THINKING_EFFORT_SUFFIX_RE = new RegExp(
+  `(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}))+$`,
+  'i',
+);
+
+export const THINKING_EFFORT_OR_LATEST_SUFFIX_RE = new RegExp(
+  `(?:-(?:${THINKING_EFFORT_SUFFIX_TOKENS}|latest))+$`,
+  'i',
+);
+
+export const TIERED_OR_THINKING_EFFORT_SUFFIX_RE = new RegExp(
+  `(?:-(?:tiered|${THINKING_EFFORT_SUFFIX_TOKENS}))+$`,
+  'i',
+);
 
 export type ThinkingEffortLevel =
   | 'minimal'
@@ -34,6 +46,23 @@ const EFFORT_WORD_MAP: Readonly<Record<string, ThinkingEffortLevel>> = {
   max: 'max',
   thinking: 'thinking',
 };
+
+const EFFORT_DISPLAY_LABELS: Readonly<Record<ThinkingEffortLevel, string>> = {
+  minimal: 'Minimal',
+  extra_low: 'Extra Low',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'XHigh',
+  max: 'Max',
+  thinking: 'Thinking',
+};
+
+/** Format canonical thinking effort into untranslated UI badge text. */
+export function formatThinkingEffortLabel(level?: ThinkingEffortLevel | null): string | null {
+  if (!level) return null;
+  return Object.hasOwn(EFFORT_DISPLAY_LABELS, level) ? EFFORT_DISPLAY_LABELS[level] : null;
+}
 
 /** Normalize a raw thinking effort token or label suffix into a canonical ThinkingEffortLevel. */
 export function normalizeThinkingEffort(raw: unknown): ThinkingEffortLevel | undefined {
@@ -175,9 +204,9 @@ export function normalizeModelId(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9.]+/g, '-').replace(/^-+|-+$/g, '')
     .replace(/^claude-(opus|sonnet|haiku)-3\.([57])\b/, 'claude-3-$2-$1')
-    .replace(/^claude-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|extra|tiered|fast|batch|exp)[a-z]{3,16})-(\d+)\.(\d+)/, 'claude-$1-$2-$3')
+    .replace(/^claude-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extrahigh|extralow|extra|tiered|fast|batch|exp)[a-z]{3,16})-(\d+)\.(\d+)/, 'claude-$1-$2-$3')
     .replace(/^claude-3\.([57])-(sonnet|haiku)/, 'claude-3-$1-$2')
     .replace(/^claude-(3)-(5|7)-(sonnet|haiku)/, 'claude-$1-$2-$3')
-    .replace(/^claude-([4-9]|[1-9]\d+)\.(\d+)-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|extra|tiered|fast|batch|exp)[a-z]{3,16})/, 'claude-$3-$1-$2')
+    .replace(/^claude-([4-9]|[1-9]\d+)\.(\d+)-((?!thinking|preview|trial|latest|high|medium|low|max|minimal|xhigh|xlow|extrahigh|extralow|extra|tiered|fast|batch|exp)[a-z]{3,16})/, 'claude-$3-$1-$2')
     .replace(/^claude-3\.([57])-/, 'claude-3-$1-');
 }

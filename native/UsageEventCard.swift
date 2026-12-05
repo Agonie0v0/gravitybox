@@ -91,9 +91,11 @@ private final class UsageLocalTagBadge: NSView {
 
 final class UsageEventCard: NSView {
     let modelLabel = text("", size: 12, weight: .semibold)
+    let effortBadge = ThinkingEffortBadge()
     let sshTag = SshHostTagBadge(scale: .compact, showStatusDot: false)
     private let localBadge = UsageLocalTagBadge()
     let accountLabel = text("", size: 10.5, color: Design.secondary)
+    let speedLabel = text("", size: 10.5, color: Design.secondary)
     let timeLabel = text("", size: 10.5, color: Design.secondary)
     let inputLabel = text("", size: 11, weight: .medium)
     let outputLabel = text("", size: 11, weight: .medium)
@@ -114,7 +116,7 @@ final class UsageEventCard: NSView {
             hoverMotion.cancel()
             hovered = next
             hoverProgress = next ? 1.0 : 0.0
-            card.borderColor = next ? Design.primary.withAlphaComponent(0.19) : Design.border
+            card.borderColor = next ? Design.dynamicAlpha(Design.primary, 0.19) : Design.border
             card.needsDisplay = true
             return
         }
@@ -124,7 +126,7 @@ final class UsageEventCard: NSView {
         hoverMotion.animate(in: self, from: hoverProgress, to: target, curve: .hover) { [weak self] val in
             guard let self else { return }
             self.hoverProgress = val
-            self.card.borderColor = val > 0.01 ? Design.primary.withAlphaComponent(0.085 + 0.105 * val) : Design.border
+            self.card.borderColor = val > 0.01 ? Design.dynamicAlpha(Design.primary, 0.085 + 0.105 * val) : Design.border
             self.card.needsDisplay = true
         }
     }
@@ -135,6 +137,13 @@ final class UsageEventCard: NSView {
         f.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return f
     }()
+    private static let modelParagraphStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingMiddle
+        style.allowsDefaultTighteningForTruncation = true
+        return style
+    }()
+    private var accountMinWidthConstraint: NSLayoutConstraint!
     deinit { hoverMotion.cancel() }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -143,12 +152,15 @@ final class UsageEventCard: NSView {
         modelLabel.lineBreakMode = .byTruncatingMiddle
         modelLabel.cell?.wraps = false
         modelLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-        modelLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(700), for: .horizontal)
+        modelLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(500), for: .horizontal)
         modelLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        let modelMinWidth = modelLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+        modelMinWidth.priority = NSLayoutConstraint.Priority(510)
+        modelMinWidth.isActive = true
 
         sshTag.identifier = NSUserInterfaceItemIdentifier("usage-event-ssh-tag")
         sshTag.isHidden = true
-        let sshMaxWidth = sshTag.widthAnchor.constraint(lessThanOrEqualToConstant: 160)
+        let sshMaxWidth = sshTag.widthAnchor.constraint(lessThanOrEqualToConstant: 118)
         sshMaxWidth.priority = NSLayoutConstraint.Priority(740)
         sshMaxWidth.isActive = true
 
@@ -161,8 +173,17 @@ final class UsageEventCard: NSView {
         accountLabel.isHidden = true
         accountLabel.toolTip = nil
         accountLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        accountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        accountLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(560), for: .horizontal)
         accountLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        accountMinWidthConstraint = accountLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 96)
+        accountMinWidthConstraint.priority = NSLayoutConstraint.Priority(600)
+        accountMinWidthConstraint.isActive = false
+
+        speedLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        speedLabel.setContentHuggingPriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        speedLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        speedLabel.isHidden = true
 
         timeLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         timeLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -176,18 +197,22 @@ final class UsageEventCard: NSView {
             row.alignment = .centerY
             return row
         }
-        let heading = horizontal([modelIcon, modelLabel, sshTag, localBadge, accountLabel, flexibleSpace(), timeLabel], spacing: 6)
+        let heading = horizontal([modelIcon, modelLabel, effortBadge, sshTag, localBadge, accountLabel, flexibleSpace(), speedLabel, timeLabel], spacing: 6)
         heading.setCustomSpacing(8, after: modelIcon)
         heading.alignment = .centerY
         heading.detachesHiddenViews = true
-        let tokens = horizontal([
-            metric(inputTitleLabel, inputLabel),
-            metric(outputTitleLabel, outputLabel),
-            metric(cacheReadTitleLabel, cacheLabel),
-            metric(cacheWriteTitleLabel, cacheWriteLabel)
-        ], spacing: 10)
-        tokens.distribution = .fillEqually
+        let colInput = metric(inputTitleLabel, inputLabel)
+        let colOutput = metric(outputTitleLabel, outputLabel)
+        let colCacheRead = metric(cacheReadTitleLabel, cacheLabel)
+        let colCacheWrite = metric(cacheWriteTitleLabel, cacheWriteLabel)
+        let tokens = horizontal([colInput, colOutput, colCacheRead, colCacheWrite], spacing: 10)
+        tokens.distribution = .fill
         tokens.alignment = .centerY
+        NSLayoutConstraint.activate([
+            colInput.widthAnchor.constraint(equalTo: colOutput.widthAnchor),
+            colCacheRead.widthAnchor.constraint(equalTo: colInput.widthAnchor, multiplier: 1.28),
+            colCacheWrite.widthAnchor.constraint(equalTo: colInput.widthAnchor, multiplier: 1.08)
+        ])
         let body = vertical([heading, tokens], spacing: 7)
         fillWidth(heading, in: body)
         fillWidth(tokens, in: body)
@@ -223,9 +248,13 @@ final class UsageEventCard: NSView {
     override func prepareForReuse() {
         super.prepareForReuse()
         setHovered(false, animated: false)
+        effortBadge.update(nil)
+        speedLabel.stringValue = ""
+        speedLabel.isHidden = true
         sshTag.isHidden = true
         localBadge.isHidden = true
         accountLabel.isHidden = true
+        accountMinWidthConstraint.isActive = false
         accountLabel.stringValue = ""
         accountLabel.toolTip = nil
         accountLabel.setAccessibilityHelp(nil)
@@ -256,7 +285,8 @@ final class UsageEventCard: NSView {
         if !highlight.isEmpty, let range = model.range(of: highlight, options: .caseInsensitive) {
             let attr = NSMutableAttributedString(string: model, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
-                .foregroundColor: Design.primary
+                .foregroundColor: Design.primary,
+                .paragraphStyle: Self.modelParagraphStyle
             ])
             let nsRange = NSRange(range, in: model)
             attr.addAttributes([
@@ -265,7 +295,11 @@ final class UsageEventCard: NSView {
             ], range: nsRange)
             modelLabel.attributedStringValue = attr
         } else {
-            modelLabel.attributedStringValue = NSAttributedString(string: model, attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.labelColor])
+            modelLabel.attributedStringValue = NSAttributedString(string: model, attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+                .paragraphStyle: Self.modelParagraphStyle
+            ])
         }
         modelLabel.setAccessibilityLabel(model)
         if let copyId = rawModelId {
@@ -273,10 +307,21 @@ final class UsageEventCard: NSView {
         } else {
             modelLabel.menu = nil
         }
+        let rawEffort = ((event["thinking_effort"] as? String) ?? (event["thinkingEffort"] as? String))
+        effortBadge.update(rawEffort)
+        let rawTps = doubleVal(event, "output_tps", fallback: doubleVal(event, "outputTps", fallback: -1))
+        if let speedText = UsageMetricsPresentation.formatOutputTps(rawTps > 0 ? rawTps : nil) {
+            speedLabel.stringValue = speedText
+            speedLabel.isHidden = false
+        } else {
+            speedLabel.stringValue = ""
+            speedLabel.isHidden = true
+        }
         let stamp = doubleVal(event,"timestamp_seconds")
         timeLabel.stringValue = stamp > 0 ? Self.dateFormat.string(from:Date(timeIntervalSince1970:stamp)) : L10n.t("usage_event.time_unknown")
         inputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "input_tokens")); outputLabel.stringValue = InterfaceText.formatInteger(intVal(event, "output_tokens")); cacheLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cached_tokens")); cacheWriteLabel.stringValue = InterfaceText.formatInteger(intVal(event, "cache_write_tokens"))
-        if let brand = ModelIcons.brands(for:model).first,let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
+        let iconBrand = rawModelId.flatMap { ModelIcons.brands(for: $0).first } ?? ModelIcons.brands(for: model).first
+        if let brand = iconBrand, let image = ModelIcons.image(brand) { modelIcon.image = image; modelIcon.contentTintColor = ModelIcons.tintColor(for: image) }
         else { modelIcon.image = NSImage(systemSymbolName:"hexagon",accessibilityDescription:nil); modelIcon.contentTintColor = Design.secondary }
 
         let rawEnvKind = ((event["environment_kind"] as? String) ?? (event["environmentKind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -312,17 +357,20 @@ final class UsageEventCard: NSView {
                 accountLabel.setAccessibilityHelp(nil)
             }
             accountLabel.isHidden = false
+            accountMinWidthConstraint.isActive = true
         } else if isSsh || rawConfidence == "unknown" {
             let unattributed = L10n.t("usage_event.env.unattributed_account")
             accountLabel.stringValue = unattributed
-            accountLabel.textColor = Design.secondary.withAlphaComponent(0.75)
+            accountLabel.textColor = Design.dynamicAlpha(Design.secondary, 0.75, 0.75)
             accountLabel.setAccessibilityLabel(unattributed)
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = false
+            accountMinWidthConstraint.isActive = true
         } else {
             accountLabel.stringValue = ""
             accountLabel.setAccessibilityHelp(nil)
             accountLabel.isHidden = true
+            accountMinWidthConstraint.isActive = false
         }
     }
 }

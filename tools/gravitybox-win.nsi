@@ -47,6 +47,7 @@ BrandingText "${APP_NAME} ${APP_VERSION} (${APP_ARCH})"
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "x64.nsh"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${APP_ICON}"
@@ -67,6 +68,12 @@ BrandingText "${APP_NAME} ${APP_VERSION} (${APP_ARCH})"
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
+LangString SEC_CoreTitle ${LANG_ENGLISH} "GravityBox (Core)"
+LangString SEC_CoreTitle ${LANG_SIMPCHINESE} "GravityBox 主程序（必选）"
+LangString SEC_StartMenuTitle ${LANG_ENGLISH} "Start Menu Shortcuts"
+LangString SEC_StartMenuTitle ${LANG_SIMPCHINESE} "开始菜单快捷方式"
+LangString SEC_DesktopTitle ${LANG_ENGLISH} "Desktop Shortcut"
+LangString SEC_DesktopTitle ${LANG_SIMPCHINESE} "桌面快捷方式"
 LangString DESC_SecCore ${LANG_ENGLISH} "GravityBox desktop app, bundled Node 22 runtime, backend engine, dictionaries, and Win32 helper (required)."
 LangString DESC_SecCore ${LANG_SIMPCHINESE} "GravityBox 主程序、内置 Node 22 运行时、核心后端、词典资产与 Win32 原生助手（必选）。"
 LangString DESC_SecStartMenu ${LANG_ENGLISH} "Create Start Menu shortcuts for GravityBox and its uninstaller."
@@ -77,6 +84,26 @@ LangString DESC_LaunchApp ${LANG_ENGLISH} "Launch GravityBox now"
 LangString DESC_LaunchApp ${LANG_SIMPCHINESE} "立即启动 GravityBox"
 LangString ERR_AppRunning ${LANG_ENGLISH} "GravityBox is currently running. Please quit GravityBox from the system tray and try again."
 LangString ERR_AppRunning ${LANG_SIMPCHINESE} "检测到 GravityBox 正在运行，请先从系统托盘退出 GravityBox 后再试。"
+LangString ERR_RequireX64 ${LANG_ENGLISH} "GravityBox requires 64-bit Windows."
+LangString ERR_RequireX64 ${LANG_SIMPCHINESE} "GravityBox 仅支持 64 位 Windows 系统。"
+LangString ERR_UpgradeRolledBack ${LANG_ENGLISH} "Upgrade failed while replacing installation files. The previous version has been restored. Please close any running GravityBox or security scan locks and try again."
+LangString ERR_UpgradeRolledBack ${LANG_SIMPCHINESE} "替换安装文件失败，已自动回滚并恢复旧版本。请关闭 GravityBox 或安全软件占用后重试。"
+LangString ERR_UpgradeRollbackFailed ${LANG_ENGLISH} "Upgrade failed and automatic rollback could not complete. Your previous version has been preserved in .gb-upgrade-backup (see recovery-required.txt). Please close any file locks and re-run the installer."
+LangString ERR_UpgradeRollbackFailed ${LANG_SIMPCHINESE} "升级失败且自动回滚未完全完成。旧版本副本已保留在 .gb-upgrade-backup 目录（详见 recovery-required.txt），请解除文件占用后重新运行安装程序。"
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+!ifdef IsNativeARM64
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
+      Abort
+    ${EndIf}
+!else
+    MessageBox MB_OK|MB_ICONSTOP "$(ERR_RequireX64)" /SD IDOK
+    Abort
+!endif
+  ${EndIf}
+FunctionEnd
 
 VIProductVersion "${APP_VI_VERSION}"
 VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${APP_NAME}"
@@ -105,22 +132,311 @@ VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "MIT License"
     ${EndIf}
     FileClose $0
   ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\resources\gravitybox-win-helper.exe"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\resources\gravitybox-win-helper.exe" a
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+    FileClose $0
+  ${EndIf}
 !macroend
 
-Section "GravityBox (Core)" SecCore
+!macro WriteBackupRecoveryMarker
+  ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
+    ClearErrors
+    FileOpen $0 "$INSTDIR\.gb-upgrade-backup\recovery-required.txt" w
+    ${IfNot} ${Errors}
+      FileWrite $0 "GravityBox upgrade rollback did not complete cleanly.$\r$\n"
+      FileWrite $0 "Your previous installation files have been preserved in this directory (.gb-upgrade-backup).$\r$\n"
+      FileWrite $0 "Close GravityBox and any antivirus or file locks, then re-run the installer or restore files manually.$\r$\n"
+      FileClose $0
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Section "$(SEC_CoreTitle)" SecCore
   SectionIn RO
 
   ; Block overwrite while GravityBox or its bundled Node backend is still running
   !insertmacro EnsureAppNotLocked
 
-  ; Clean previous packaged resources on upgrade only after verifying sentinel files
-  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-  ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
-    RMDir /r "$INSTDIR\resources"
+  ; 9-03 / 10-01: Stage new payload into a same-volume temporary directory first and validate
+  ; sentinel files before touching the existing installation. Never destroy a leftover
+  ; .gb-upgrade-backup up front in case a previous interrupted upgrade left it as the only
+  ; intact copy of the old version.
+  RMDir /r "$INSTDIR\.gb-upgrade-stage"
+
+  ClearErrors
+  CreateDirectory "$INSTDIR\.gb-upgrade-stage"
+  SetOutPath "$INSTDIR\.gb-upgrade-stage"
+  File /r "${STAGE_DIR}\*"
+  SetOutPath "$INSTDIR"
+  ${If} ${Errors}
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    Abort
   ${EndIf}
 
-  SetOutPath "$INSTDIR"
-  File /r "${STAGE_DIR}\*"
+  ${IfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\${APP_EXE}"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\core\dist\main.js"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\runtime\node.exe"
+  ${OrIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-stage\resources\gravitybox-win-helper.exe"
+    RMDir /r "$INSTDIR\.gb-upgrade-stage"
+    Abort
+  ${EndIf}
+
+  ; $R1 = backup has resources, $R2 = backup has APP_EXE, $R3 = OldBackupPreserved (10-01)
+  StrCpy $R1 "0"
+  StrCpy $R2 "0"
+  StrCpy $R3 "0"
+
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+  ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+  ${AndIfNot} ${FileExists} "$INSTDIR\.gb-upgrade-backup\recovery-required.txt"
+    ; Existing installation is intact and no failed rollback marker is pending; any leftover backup is safe to replace.
+    ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
+      RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\*.*"
+        RMDir /r "$INSTDIR\.gb-upgrade-stage"
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+        Abort
+      ${EndIf}
+    ${EndIf}
+
+    CreateDirectory "$INSTDIR\.gb-upgrade-backup"
+    ClearErrors
+    Rename "$INSTDIR\resources" "$INSTDIR\.gb-upgrade-backup\resources"
+    ${If} ${Errors}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      RMDir /r "$INSTDIR\.gb-upgrade-backup"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+    StrCpy $R1 "1"
+
+    ClearErrors
+    Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+    ${If} ${Errors}
+      ; Rollback branch 1: restore resources and verify zero errors before removing backup.
+      StrCpy $R4 "0"
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        RMDir /r "$INSTDIR\resources"
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        StrCpy $R4 "1"
+      ${Else}
+        ClearErrors
+        Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+        ${If} ${Errors}
+          StrCpy $R4 "1"
+        ${EndIf}
+      ${EndIf}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      ${If} $R4 == "0"
+      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+      ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+        RMDir /r "$INSTDIR\.gb-upgrade-backup"
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRolledBack)" /SD IDOK
+        Abort "$(ERR_UpgradeRolledBack)"
+      ${Else}
+        !insertmacro WriteBackupRecoveryMarker
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRollbackFailed)" /SD IDOK
+        Abort "$(ERR_UpgradeRollbackFailed)"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $R2 "1"
+  ${Else}
+    ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+    ${OrIf} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\*.*"
+      ; 10-01: Current target is incomplete while a previous .gb-upgrade-backup exists.
+      ; Preserve the old backup untouched until the new payload is fully committed.
+      ; P0-1: If an earlier upgrade aborted between moving `resources` and `${APP_EXE}`,
+      ; rescue any missing component from `$INSTDIR` into `.gb-upgrade-backup` instead of deleting it.
+      StrCpy $R3 "1"
+      ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\core\dist\main.js"
+        StrCpy $R1 "1"
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+        StrCpy $R2 "1"
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        ${If} $R1 == "0"
+        ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+          ${If} ${FileExists} "$INSTDIR\.gb-upgrade-backup\resources\*.*"
+            RMDir /r "$INSTDIR\.gb-upgrade-backup\resources"
+          ${EndIf}
+          ClearErrors
+          Rename "$INSTDIR\resources" "$INSTDIR\.gb-upgrade-backup\resources"
+          ${If} ${Errors}
+            RMDir /r "$INSTDIR\.gb-upgrade-stage"
+            MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+            Abort
+          ${EndIf}
+          StrCpy $R1 "1"
+        ${Else}
+          RMDir /r "$INSTDIR\resources"
+        ${EndIf}
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        ${If} $R2 == "0"
+          ClearErrors
+          Rename "$INSTDIR\${APP_EXE}" "$INSTDIR\.gb-upgrade-backup\${APP_EXE}"
+          ${If} ${Errors}
+            RMDir /r "$INSTDIR\.gb-upgrade-stage"
+            MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+            Abort
+          ${EndIf}
+          StrCpy $R2 "1"
+        ${Else}
+          Delete "$INSTDIR\${APP_EXE}"
+        ${EndIf}
+      ${EndIf}
+    ${Else}
+      ; Current directory is incomplete (or has recovery-required.txt) with no usable old backup payload:
+      ; safely remove leftover partial files so the staged upgrade can rename cleanly into place.
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        RMDir /r "$INSTDIR\resources"
+        ${If} ${FileExists} "$INSTDIR\resources\*.*"
+          RMDir /r "$INSTDIR\.gb-upgrade-stage"
+          MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+          Abort
+        ${EndIf}
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        Delete "$INSTDIR\${APP_EXE}"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          RMDir /r "$INSTDIR\.gb-upgrade-stage"
+          MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+          Abort
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  Rename "$INSTDIR\.gb-upgrade-stage\resources" "$INSTDIR\resources"
+  ${If} ${Errors}
+    ; Rollback branch 2: restore backup files with strict error checking; preserve backup on any failure.
+    ${If} $R1 == "1"
+    ${OrIf} $R2 == "1"
+    ${OrIf} $R3 == "1"
+      ; Rollback branch 2: restore resources first; only restore APP_EXE after resources succeed (avoid mixed state).
+      StrCpy $R4 "0"
+      ${If} $R1 == "1"
+        ${If} ${FileExists} "$INSTDIR\resources\*.*"
+          RMDir /r "$INSTDIR\resources"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\resources\*.*"
+          StrCpy $R4 "1"
+        ${Else}
+          ClearErrors
+          Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+          ${If} ${Errors}
+            StrCpy $R4 "1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      ${If} $R4 == "0"
+      ${AndIf} $R2 == "1"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          Delete "$INSTDIR\${APP_EXE}"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          StrCpy $R4 "1"
+        ${Else}
+          ClearErrors
+          Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+          ${If} ${Errors}
+            StrCpy $R4 "1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      ${If} $R4 == "0"
+      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+      ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+        RMDir /r "$INSTDIR\.gb-upgrade-backup"
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRolledBack)" /SD IDOK
+        Abort "$(ERR_UpgradeRolledBack)"
+      ${Else}
+        !insertmacro WriteBackupRecoveryMarker
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRollbackFailed)" /SD IDOK
+        Abort "$(ERR_UpgradeRollbackFailed)"
+      ${EndIf}
+    ${Else}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ClearErrors
+  Rename "$INSTDIR\.gb-upgrade-stage\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+  ${If} ${Errors}
+    ; Rollback branch 3: clean newly staged resources and verify directory is gone before rolling back.
+    RMDir /r "$INSTDIR\resources"
+    ${If} $R1 == "1"
+    ${OrIf} $R2 == "1"
+    ${OrIf} $R3 == "1"
+      ; Rollback branch 3: restore resources first; keep APP_EXE in backup if resources cannot be cleaned/restored.
+      StrCpy $R4 "0"
+      ${If} ${FileExists} "$INSTDIR\resources\*.*"
+        StrCpy $R4 "1"
+      ${EndIf}
+      ${If} $R4 == "0"
+      ${AndIf} $R1 == "1"
+        ClearErrors
+        Rename "$INSTDIR\.gb-upgrade-backup\resources" "$INSTDIR\resources"
+        ${If} ${Errors}
+          StrCpy $R4 "1"
+        ${EndIf}
+      ${EndIf}
+      ${If} $R4 == "0"
+      ${AndIf} $R2 == "1"
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          Delete "$INSTDIR\${APP_EXE}"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+          StrCpy $R4 "1"
+        ${Else}
+          ClearErrors
+          Rename "$INSTDIR\.gb-upgrade-backup\${APP_EXE}" "$INSTDIR\${APP_EXE}"
+          ${If} ${Errors}
+            StrCpy $R4 "1"
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      ${If} $R4 == "0"
+      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
+      ${AndIf} ${FileExists} "$INSTDIR\resources\core\dist\main.js"
+        RMDir /r "$INSTDIR\.gb-upgrade-backup"
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRolledBack)" /SD IDOK
+        Abort "$(ERR_UpgradeRolledBack)"
+      ${Else}
+        !insertmacro WriteBackupRecoveryMarker
+        MessageBox MB_OK|MB_ICONSTOP "$(ERR_UpgradeRollbackFailed)" /SD IDOK
+        Abort "$(ERR_UpgradeRollbackFailed)"
+      ${EndIf}
+    ${Else}
+      RMDir /r "$INSTDIR\.gb-upgrade-stage"
+      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ; Move top-level license files from stage (overwrite existing) before cleaning up temp dirs.
+  ${If} ${FileExists} "$INSTDIR\.gb-upgrade-stage\LICENSE"
+    Delete "$INSTDIR\LICENSE"
+    Rename "$INSTDIR\.gb-upgrade-stage\LICENSE" "$INSTDIR\LICENSE"
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\.gb-upgrade-stage\THIRD_PARTY_NOTICES.md"
+    Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
+    Rename "$INSTDIR\.gb-upgrade-stage\THIRD_PARTY_NOTICES.md" "$INSTDIR\THIRD_PARTY_NOTICES.md"
+  ${EndIf}
+  RMDir /r "$INSTDIR\.gb-upgrade-stage"
+  RMDir /r "$INSTDIR\.gb-upgrade-backup"
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
@@ -143,13 +459,13 @@ Section "GravityBox (Core)" SecCore
   WriteRegDWORD HKCU "${REG_UNINSTALL_KEY}" "EstimatedSize" "$0"
 SectionEnd
 
-Section "Start Menu Shortcuts" SecStartMenu
+Section "$(SEC_StartMenuTitle)" SecStartMenu
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 SectionEnd
 
-Section /o "Desktop Shortcut" SecDesktop
+Section /o "$(SEC_DesktopTitle)" SecDesktop
   CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
 SectionEnd
 
@@ -161,24 +477,7 @@ SectionEnd
 
 Section "Uninstall"
   ; Verify running lock before removing shortcuts, registry entries, or binary files
-  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\${APP_EXE}" a
-    ${If} ${Errors}
-      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
-      Abort
-    ${EndIf}
-    FileClose $0
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\resources\runtime\node.exe"
-    ClearErrors
-    FileOpen $0 "$INSTDIR\resources\runtime\node.exe" a
-    ${If} ${Errors}
-      MessageBox MB_OK|MB_ICONSTOP "$(ERR_AppRunning)" /SD IDOK
-      Abort
-    ${EndIf}
-    FileClose $0
-  ${EndIf}
+  !insertmacro EnsureAppNotLocked
 
   ; Remove shortcuts
   Delete "$DESKTOP\${APP_NAME}.lnk"

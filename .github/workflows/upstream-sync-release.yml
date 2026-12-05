@@ -33,6 +33,7 @@ jobs:
       should_run: ${{ steps.inspect.outputs.should_run }}
       has_new_commits: ${{ steps.inspect.outputs.has_new_commits }}
       should_release: ${{ steps.inspect.outputs.should_release }}
+      upstream_tag: ${{ steps.inspect.outputs.upstream_tag }}
       upstream_sha: ${{ steps.inspect.outputs.upstream_sha }}
       upstream_version: ${{ steps.inspect.outputs.upstream_version }}
       local_version: ${{ steps.inspect.outputs.local_version }}
@@ -43,7 +44,7 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Inspect upstream commits, version & release state
+      - name: Inspect upstream release tag, version & release state
         id: inspect
         env:
           GH_TOKEN: ${{ github.token }}
@@ -51,11 +52,17 @@ jobs:
         run: |
           set -euo pipefail
           git remote add upstream "$UPSTREAM_URL"
-          git fetch upstream main --tags
+          git fetch upstream --tags
 
-          UPSTREAM_SHA="$(git rev-parse upstream/main)"
+          LATEST_UPSTREAM_TAG="$(git ls-remote --tags --refs "$UPSTREAM_URL" 'refs/tags/v*' | awk '{print $2}' | sed 's#^refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ -z "$LATEST_UPSTREAM_TAG" ]; then
+            echo "::error::Failed to resolve latest upstream semver release tag (^v[0-9]+\.[0-9]+\.[0-9]+$) from $UPSTREAM_URL"
+            exit 1
+          fi
+
+          UPSTREAM_SHA="$(git rev-parse "${LATEST_UPSTREAM_TAG}^{commit}")"
           LOCAL_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")"
-          UPSTREAM_VERSION="$(git show upstream/main:package.json | node -e "const fs=require('fs'); console.log(JSON.parse(fs.readFileSync(0,'utf8')).version)")"
+          UPSTREAM_VERSION="${LATEST_UPSTREAM_TAG#v}"
 
           if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
             HAS_NEW_COMMITS="false"
@@ -74,25 +81,13 @@ jobs:
             VERSION_BUMPED="true"
           fi
 
-          # Check if a newer upstream semver tag exists whose corresponding -win release is missing
-          LATEST_UPSTREAM_TAG="$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
-          TAG_RELEASE_MISSING="false"
-          if [ -n "$LATEST_UPSTREAM_TAG" ]; then
-            LATEST_TAG_VER="${LATEST_UPSTREAM_TAG#v}"
-            if [ "$LATEST_TAG_VER" = "$TARGET_VERSION" ]; then
-              if ! gh release view "v${TARGET_VERSION}-win" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-                TAG_RELEASE_MISSING="true"
-              fi
-            fi
-          fi
-
           RELEASE_MISSING="false"
           if ! gh release view "v${TARGET_VERSION}-win" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             RELEASE_MISSING="true"
           fi
 
           SHOULD_RELEASE="false"
-          if [ "$FORCE_RELEASE" = "true" ] || [ "$VERSION_BUMPED" = "true" ] || [ "$TAG_RELEASE_MISSING" = "true" ] || [ "$RELEASE_MISSING" = "true" ]; then
+          if [ "$FORCE_RELEASE" = "true" ] || [ "$VERSION_BUMPED" = "true" ] || [ "$RELEASE_MISSING" = "true" ]; then
             SHOULD_RELEASE="true"
           fi
 
@@ -104,11 +99,12 @@ jobs:
           echo "has_new_commits=$HAS_NEW_COMMITS" >> "$GITHUB_OUTPUT"
           echo "should_release=$SHOULD_RELEASE" >> "$GITHUB_OUTPUT"
           echo "should_run=$SHOULD_RUN" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$LATEST_UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
           echo "upstream_version=$UPSTREAM_VERSION" >> "$GITHUB_OUTPUT"
           echo "local_version=$LOCAL_VERSION" >> "$GITHUB_OUTPUT"
 
-          echo "Check summary: has_new_commits=$HAS_NEW_COMMITS local_version=$LOCAL_VERSION upstream_version=$UPSTREAM_VERSION release_missing=$RELEASE_MISSING force=$FORCE_RELEASE -> should_run=$SHOULD_RUN should_release=$SHOULD_RELEASE"
+          echo "Check summary: upstream_tag=$LATEST_UPSTREAM_TAG has_new_commits=$HAS_NEW_COMMITS local_version=$LOCAL_VERSION upstream_version=$UPSTREAM_VERSION version_bumped=$VERSION_BUMPED release_missing=$RELEASE_MISSING force=$FORCE_RELEASE -> should_run=$SHOULD_RUN should_release=$SHOULD_RELEASE"
 
   sync-verify-release:
     name: Sync, Verify & Release (Windows x64)
@@ -153,18 +149,19 @@ jobs:
           restore-keys: |
             cargo-win-
 
-      - name: Merge upstream main safely (preserving Windows workflows)
+      - name: Merge upstream release tag safely (preserving Windows workflows)
         id: merge
         if: ${{ needs.check.outputs.has_new_commits == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
           UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream $env:UPSTREAM_URL
-          git fetch upstream main --tags
+          git fetch upstream --tags
 
           $shortSha = $env:UPSTREAM_SHA.Substring(0, 8)
           $prevErrorPref = $ErrorActionPreference
@@ -184,9 +181,9 @@ jobs:
             git merge --abort
             $conflictList = ($unmerged | ForEach-Object { "- ``$_``" }) -join "`n"
             $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
-            $title = "Upstream sync conflict ($shortSha)"
+            $title = "Upstream sync conflict ($($env:UPSTREAM_TAG) / $shortSha)"
             $body = @"
-          Automatic sync with upstream ``$($env:UPSTREAM_REPO)`` (commit ``$($env:UPSTREAM_SHA)``) encountered merge conflicts and was safely aborted without modifying ``main``.
+          Automatic sync with upstream ``$($env:UPSTREAM_REPO)`` release ``$($env:UPSTREAM_TAG)`` (commit ``$($env:UPSTREAM_SHA)``) encountered merge conflicts and was safely aborted without modifying ``main``.
 
           ### Conflicted files
           $conflictList
@@ -196,8 +193,8 @@ jobs:
 
           ### Suggested resolution
           ``````bash
-          git fetch upstream main
-          git merge upstream/main
+          git fetch upstream --tags
+          git merge $($env:UPSTREAM_TAG)
           git checkout HEAD -- .github/workflows
           # resolve conflicts, then run: npm run verify
           ``````
@@ -218,7 +215,7 @@ jobs:
             Write-Host "Resolved workflow-only merge differences back to fork HEAD."
           }
 
-          git commit -m "chore(sync): merge upstream $($env:UPSTREAM_REPO) ($shortSha)"
+          git commit -m "chore(sync): merge upstream $($env:UPSTREAM_REPO) $($env:UPSTREAM_TAG) ($shortSha)"
           "merged=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Install Node dependencies & build Win32 helper
@@ -236,15 +233,16 @@ jobs:
         if: ${{ steps.verify.outcome == 'failure' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.check.outputs.upstream_tag }}
           UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
           MERGED: ${{ steps.merge.outputs.merged }}
         run: |
           $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
           if ($env:MERGED -eq 'true') {
             $shortSha = $env:UPSTREAM_SHA.Substring(0, 8)
-            $title = "Upstream sync verification failed ($shortSha)"
+            $title = "Upstream sync verification failed ($($env:UPSTREAM_TAG) / $shortSha)"
             $body = @"
-          Merging upstream ``$($env:UPSTREAM_REPO)`` (``$($env:UPSTREAM_SHA)``) succeeded without git conflicts, but ``npm run verify`` failed on ``windows-latest``. ``main`` was **not** updated.
+          Merging upstream ``$($env:UPSTREAM_REPO)`` release ``$($env:UPSTREAM_TAG)`` (``$($env:UPSTREAM_SHA)``) succeeded without git conflicts, but ``npm run verify`` failed on ``windows-latest``. ``main`` was **not** updated.
 
           ### Workflow run
           $runUrl
@@ -336,6 +334,9 @@ jobs:
           ## GravityBox v$ver for Windows (x64)
 
           Windows 10/11 native build synced with upstream [$($env:UPSTREAM_REPO) v$ver](https://github.com/$($env:UPSTREAM_REPO)/releases/tag/v$ver).
+
+          ### Fork Highlights
+          - **Passive Weekly Client Quota Attribution (``被动观测当前客户端周额度占比``)**: Passively observes this client's attributed share of the weekly quota cycle via local SQLite + local ``language_server`` with zero extra network requests.
 
           ### Downloads
           - **Installer (Recommended, user-level, no UAC)**: ``GravityBox-$ver-win-x64-setup.exe``

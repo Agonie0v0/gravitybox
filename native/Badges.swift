@@ -10,12 +10,24 @@ private func gbResolvedSRGB(_ color: NSColor, _ appearance: NSAppearance) -> NSC
     return resolved
 }
 
-/// 胶囊 tint：浅色下按“同色 14% 胶囊底”把文字色压暗到 ≥4.5:1；深色保持原色。
+/// 胶囊 tint：浅色下按“同色 14% 胶囊底”把文字色压暗到 ≥4.5:1；深色下按暗卡底色把过暗文字提亮到 ≥4.5:1。
 func readablePillTint(_ color: NSColor, fillAlpha: CGFloat = 0.14) -> NSColor {
     NSColor(name: nil) { appearance in
-        if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua { return gbResolvedSRGB(color, appearance) }
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let base = gbResolvedSRGB(color, appearance)
         var r = base.redComponent, g = base.greenComponent, b = base.blueComponent
+        if isDark {
+            let darkCardLuminance: CGFloat = gbLuminance(0.14, 0.14, 0.15)
+            for _ in 0..<24 {
+                let luminance = gbLuminance(r, g, b)
+                let background = (1 - fillAlpha) * darkCardLuminance + fillAlpha * luminance
+                if (luminance + 0.05) / (background + 0.05) >= 4.5 { break }
+                r += (1.0 - r) * 0.18
+                g += (1.0 - g) * 0.18
+                b += (1.0 - b) * 0.18
+            }
+            return NSColor(srgbRed: r, green: g, blue: b, alpha: 1)
+        }
         let cardLuminance: CGFloat = 1.0 // Design.card 浅色 #FFFFFF
         for _ in 0..<24 {
             let luminance = gbLuminance(r, g, b)
@@ -72,7 +84,13 @@ final class PillBadge: NSView {
         tint = color; super.init(frame: .zero)
         label.setAccessibilityElement(false); label.stringValue = title; updateLabelTextColor(); label.lineBreakMode = .byTruncatingTail
         addSubview(label); label.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8), label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8), label.topAnchor.constraint(equalTo: topAnchor, constant: 2.5), label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2.5)])
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 2.5),
+            label.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -2.5)
+        ])
         setAccessibilityElement(true); setAccessibilityRole(.staticText); setAccessibilityLabel(title)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -431,7 +449,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.07) : NSColor.black.withAlphaComponent(lightNeutralAlpha)
         }
-        return tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkFillAlpha : lightFillAlpha)
+        }
+        return resolved
     }
     box.borderWidth = 0.5
     box.borderColor = NSColor(name: nil) { app in
@@ -439,7 +461,11 @@ func tintedIconBox(
         if neutral {
             return isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.08)
         }
-        return tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        var resolved = tint
+        app.performAsCurrentDrawingAppearance {
+            resolved = tint.withAlphaComponent(isDark ? darkBorderAlpha : lightBorderAlpha)
+        }
+        return resolved
     }
     box.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
@@ -478,15 +504,26 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
         titleView = titleLabel
     }
     var labels: [NSView] = [titleView]
+    var subLabelRef: NSTextField?
     if !subtitle.isEmpty {
         let sub = text(subtitle, size: 11, color: Design.secondary, wrap: true)
-        sub.maximumNumberOfLines = 1
-        sub.lineBreakMode = .byTruncatingTail
+        sub.maximumNumberOfLines = 2
+        sub.lineBreakMode = .byWordWrapping
+        sub.usesSingleLineMode = false
+        sub.cell?.wraps = true
+        sub.cell?.truncatesLastVisibleLine = true
+        sub.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sub.setContentCompressionResistancePriority(.required, for: .vertical)
         labels.append(sub)
+        subLabelRef = sub
     }
     let captions = vertical(labels, spacing: 2)
     captions.alignment = .leading
+    captions.setContentHuggingPriority(.defaultLow, for: .horizontal)
     captions.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    if let sub = subLabelRef {
+        fillWidth(sub, in: captions)
+    }
     control.setContentHuggingPriority(.required, for: .horizontal)
     control.setContentCompressionResistancePriority(.required, for: .horizontal)
     let iconBox = tintedIconBox(
@@ -518,7 +555,84 @@ func settingRow(icon: String, tint: NSColor, title: String, badge: NSView? = nil
             iconView.centerYAnchor.constraint(equalTo: iconBox.centerYAnchor)
         ])
     }
-    let row = horizontal([iconBox, captions, flexibleSpace(), control], spacing: 11)
+    let spacer = flexibleSpace()
+    spacer.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(1), for: .horizontal)
+    let row = horizontal([iconBox, captions, spacer, control], spacing: 11)
     row.alignment = .centerY
     return row
+}
+
+/// 原样英文 Thinking Effort 轻蓝胶囊徽章（Minimal / Extra Low / Low / Medium / High / XHigh / Max / Thinking）。
+final class ThinkingEffortBadge: NSView {
+    override var allowsVibrancy: Bool { false }
+    let label = text("", size: 9.5, weight: .semibold)
+    private(set) var displayLabel: String = ""
+
+    init(_ effortRaw: String? = nil) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        label.setAccessibilityElement(false)
+        label.maximumNumberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        addSubview(label)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5.5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5.5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            heightAnchor.constraint(equalToConstant: 16)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        updateColor()
+        update(effortRaw)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ effortRaw: String?) {
+        guard let mapped = UsageMetricsPresentation.thinkingEffortDisplayLabel(effortRaw) else {
+            displayLabel = ""
+            label.stringValue = ""
+            isHidden = true
+            setAccessibilityLabel("")
+            return
+        }
+        displayLabel = mapped
+        label.stringValue = mapped
+        isHidden = false
+        setAccessibilityLabel(mapped)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize {
+        guard !displayLabel.isEmpty else { return NSSize(width: 0, height: 16) }
+        return NSSize(width: ceil(label.intrinsicContentSize.width) + 11, height: 16)
+    }
+
+    private func updateColor() {
+        label.textColor = readablePillTint(Design.blue, fillAlpha: 0.12)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColor()
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !isHidden, bounds.width > 2, bounds.height > 2 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.35, dy: 0.35), xRadius: 4.5, yRadius: 4.5)
+        Design.blue.withAlphaComponent(isDark ? 0.16 : 0.10).setFill()
+        path.fill()
+        Design.blue.withAlphaComponent(isDark ? 0.32 : 0.22).setStroke()
+        path.lineWidth = 0.65
+        path.stroke()
+    }
 }

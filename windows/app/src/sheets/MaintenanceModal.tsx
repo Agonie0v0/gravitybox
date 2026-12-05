@@ -54,6 +54,7 @@ export function MaintenanceModal({
     closeAntigravitySafely,
     showToast,
     askConfirm,
+    maskText,
   } = useApp();
 
   const [scan, setScan] = useState<MaintenanceScanReply | null>(maintenanceScan);
@@ -434,6 +435,74 @@ export function MaintenanceModal({
       ? t('maintenance.simple.scope_history_empty', { days: retentionDays })
       : t('maintenance.simple.scope_history_empty_inactive');
 
+  const snapshotTarget = useMemo(() => {
+    const base = latestRestorable ?? snapshots[0] ?? null;
+    if (!base) return null;
+    return snapshots.find((item) => item.id === base.id) ?? base;
+  }, [latestRestorable, snapshots]);
+  const snapshotDetailItems = useMemo<MaintenanceEntry[]>(() => {
+    if (!snapshotTarget) return [];
+    const rawItems = Array.isArray(snapshotTarget.items) ? snapshotTarget.items : [];
+    const itemTitles = Array.isArray(snapshotTarget.itemTitles) ? snapshotTarget.itemTitles : [];
+    if (rawItems.length > 0) {
+      const visible = rawItems.slice(0, 6).map((item, idx) => {
+        if (typeof item === 'string') {
+          const title = (itemTitles[idx] && itemTitles[idx].trim()) ? itemTitles[idx].trim() : item;
+          return {
+            id: `${snapshotTarget.id}-${idx}-${item}`,
+            name: item,
+            title,
+            subtitle: undefined,
+            bytes: -1,
+          };
+        }
+        const title = (itemTitles[idx] && itemTitles[idx].trim()) ? itemTitles[idx].trim() : item.name;
+        return {
+          id: `${snapshotTarget.id}-${idx}-${item.name}`,
+          name: item.name,
+          title,
+          subtitle:
+            typeof item.fileCount === 'number' && item.fileCount > 0
+              ? t('maintenance.popover.files_count', { count: formatInteger(item.fileCount, locale) })
+              : undefined,
+          bytes: typeof item.bytes === 'number' && Number.isFinite(item.bytes) ? item.bytes : -1,
+        };
+      });
+      if (rawItems.length > 6) {
+        const rest = rawItems.slice(6);
+        const hasAnyByteSize = rest.some((x) => typeof x !== 'string' && typeof x?.bytes === 'number');
+        const restBytes = hasAnyByteSize
+          ? rest.reduce((s, x) => s + (typeof x === 'string' ? 0 : Number(x?.bytes ?? 0)), 0)
+          : -1;
+        visible.push({
+          id: `${snapshotTarget.id}-more`,
+          name: '__more__',
+          title: t('maintenance.popover.more_items', { count: rest.length }),
+          subtitle: undefined,
+          bytes: restBytes,
+        });
+      }
+      return visible;
+    }
+    return [
+      {
+        id: snapshotTarget.id,
+        name: snapshotTarget.id,
+        title: t('maintenance.recovery.items_count', {
+          count: Math.max(1, snapshotTarget.fileCount ?? 1),
+        }),
+        bytes: snapshotTarget.totalBytes,
+      },
+    ];
+  }, [snapshotTarget, t, locale]);
+
+  const retentionWindowLabel =
+    retentionDays === 7
+      ? t('maintenance.simple.retention_7d')
+      : retentionDays === 30
+      ? t('maintenance.simple.retention_30d')
+      : t('maintenance.simple.retention_0d');
+
   const detailItems: MaintenanceEntry[] =
     detailTab === 'runtime'
       ? runtimeEntries
@@ -441,14 +510,16 @@ export function MaintenanceModal({
       ? historyEntries
       : detailTab === 'protected'
       ? protectedEntries
+      : detailTab === 'snapshot'
+      ? snapshotDetailItems
       : [];
 
   return (
-    <Modal open={open} onClose={() => !busy && onClose()} maxWidth={630}>
+    <Modal open={open} onClose={() => !busy && onClose()} maxWidth={630} ariaLabelledBy="gb-maintenance-title">
       <div style={{ padding: '18px 22px 16px', display: 'flex', flexDirection: 'column', gap: 11, overflowY: 'auto' }}>
         {/* Header */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <h3 style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>{t('maintenance.title')}</h3>
+          <h3 id="gb-maintenance-title" style={{ margin: 0, fontSize: 20, fontWeight: 700 }}>{t('maintenance.title')}</h3>
           <button
             type="button"
             className="gb-btn gb-btn-sm"
@@ -628,14 +699,7 @@ export function MaintenanceModal({
                 {detailTab === 'runtime'
                   ? t('maintenance.popover.runtime.title')
                   : detailTab === 'history'
-                  ? t('maintenance.popover.history.title', {
-                      window:
-                        retentionDays === 7
-                          ? t('maintenance.simple.retention_7d')
-                          : retentionDays === 30
-                          ? t('maintenance.simple.retention_30d')
-                          : t('maintenance.simple.retention_0d'),
-                    })
+                  ? t('maintenance.popover.history.title', { window: retentionWindowLabel })
                   : detailTab === 'protected'
                   ? t('maintenance.popover.protected.title')
                   : t('maintenance.popover.snapshot.title')}
@@ -648,10 +712,28 @@ export function MaintenanceModal({
                 {t('common.ok')}
               </button>
             </div>
+            {detailTab === 'snapshot' && snapshotTarget && (
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {t('maintenance.popover.snapshot.subtitle', {
+                  time: snapshotTarget.timestamp
+                    ? formatShortDateTime(snapshotTarget.timestamp)
+                    : t('maintenance.recovery.recent'),
+                  files: formatInteger(
+                    snapshotTarget.fileCount ??
+                      snapshotTarget.items?.reduce((s, x) => s + (typeof x === 'string' ? 0 : (x.fileCount ?? 0)), 0) ??
+                      0,
+                    locale,
+                  ),
+                  size: formatBytes(snapshotTarget.totalBytes),
+                })}
+              </div>
+            )}
             {detailItems.length === 0 ? (
               <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                 {detailTab === 'runtime'
                   ? t('maintenance.popover.runtime.empty')
+                  : detailTab === 'history'
+                  ? t('maintenance.popover.history.empty', { window: retentionWindowLabel })
                   : detailTab === 'protected'
                   ? t('maintenance.popover.protected.footer')
                   : t('maintenance.popover.snapshot.empty')}
@@ -682,9 +764,11 @@ export function MaintenanceModal({
                           </div>
                         )}
                       </div>
-                      <span className="tabular" style={{ color: 'var(--text-secondary)', flexShrink: 0 }}>
-                        {formatBytes(item.bytes)}
-                      </span>
+                      {item.bytes >= 0 && (
+                        <span className="tabular" style={{ color: 'var(--text-secondary)', flexShrink: 0 }}>
+                          {formatBytes(item.bytes)}
+                        </span>
+                      )}
                     </div>
                   );
                 })}
@@ -710,6 +794,7 @@ export function MaintenanceModal({
                   type="button"
                   className="gb-btn-ghost"
                   style={{ border: 'none', padding: 2, cursor: 'pointer', display: 'inline-flex', color: 'var(--text-secondary)' }}
+                  aria-label={t('maintenance.popover.runtime_a11y')}
                   onClick={() => setDetailTab((c) => (c === 'runtime' ? null : 'runtime'))}
                 >
                   <Info size={12} />
@@ -753,6 +838,7 @@ export function MaintenanceModal({
                 <select
                   className="gb-select"
                   style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                  aria-label={t('maintenance.retention_a11y')}
                   disabled={busy}
                   value={retentionDays}
                   onChange={(e) => {
@@ -768,6 +854,7 @@ export function MaintenanceModal({
                   type="button"
                   className="gb-btn-ghost"
                   style={{ border: 'none', padding: 2, cursor: 'pointer', display: 'inline-flex', color: 'var(--text-secondary)' }}
+                  aria-label={t('maintenance.popover.history_a11y')}
                   onClick={() => setDetailTab((c) => (c === 'history' ? null : 'history'))}
                 >
                   <Info size={12} />
@@ -809,15 +896,34 @@ export function MaintenanceModal({
             {latestRestorable ? <RotateCcw size={14} /> : <ShieldCheck size={14} />}
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>
-              {latestRestorable
-                ? t('maintenance.simple.undo_ready_title', {
-                    size: formatBytes(latestRestorable.totalBytes),
-                    time: latestRestorable.timestamp
-                      ? formatShortDateTime(latestRestorable.timestamp)
-                      : t('maintenance.recovery.recent'),
-                  })
-                : t('maintenance.simple.safety_idle_title')}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 600 }}>
+                {latestRestorable
+                  ? t('maintenance.simple.undo_ready_title', {
+                      size: formatBytes(latestRestorable.totalBytes),
+                      time: latestRestorable.timestamp
+                        ? formatShortDateTime(latestRestorable.timestamp)
+                        : t('maintenance.recovery.recent'),
+                    })
+                  : t('maintenance.simple.safety_idle_title')}
+              </span>
+              {snapshotTarget && (
+                <button
+                  type="button"
+                  className="gb-btn-ghost"
+                  style={{
+                    border: 'none',
+                    padding: 2,
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    color: detailTab === 'snapshot' ? 'var(--blue)' : 'var(--text-secondary)',
+                  }}
+                  aria-label={t('maintenance.popover.snapshot_a11y')}
+                  onClick={() => setDetailTab((c) => (c === 'snapshot' ? null : 'snapshot'))}
+                >
+                  <Info size={12} />
+                </button>
+              )}
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
               {latestRestorable
@@ -843,14 +949,14 @@ export function MaintenanceModal({
               onClick={handleShowInExplorer}
             >
               <FolderOpen size={12} />
-              <span>{t('maintenance.simple.btn_show_finder')}</span>
+              <span>{t('maintenance.simple.btn_show_finder.win')}</span>
             </button>
           </div>
         </div>
 
         {feedback && (
           <div style={{ fontSize: 11.5, color: feedback.error ? 'var(--warning)' : 'var(--text-secondary)' }}>
-            {feedback.text}
+            {maskText(feedback.text)}
           </div>
         )}
 

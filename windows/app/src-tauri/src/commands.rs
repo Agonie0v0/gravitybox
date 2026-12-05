@@ -1,21 +1,26 @@
 use crate::antigravity::{
-    get_antigravity_info, is_antigravity_running, launch_antigravity, quit_antigravity_detailed,
-    safe_relaunch_antigravity, AntigravityInfo, GracefulCloseOutcome, SafeRelaunchResult,
+    get_antigravity_info, inspect_running_antigravity_proxy, is_antigravity_running,
+    launch_antigravity, quit_antigravity_detailed, resolve_launch_proxy_plan,
+    safe_relaunch_antigravity, AntigravityInfo, GracefulCloseOutcome, RunningProxyInspection,
+    SafeRelaunchResult,
 };
 use crate::autostart;
 use crate::backend::BackendManager;
-use crate::config::{atomic_replace_file, load_config, save_config, UiConfig};
+use crate::config::{atomic_replace_file, load_config, save_config_patch, UiConfig};
 use crate::ipc_pipe::{normalize_windows_path, strip_verbatim_prefix};
 use crate::tray::{
-    hide_tray_window, set_tray_autohide_suppressed as set_tray_autohide_flag,
-    show_main_window_and_focus, update_tray_menu_language,
+    ensure_tray_visible_and_focused, hide_tray_window,
+    set_tray_autohide_suppressed as set_tray_autohide_flag, show_main_window_and_focus,
+    update_tray_menu_language,
 };
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,15 +32,174 @@ pub struct AppInfo {
     pub antigravity: AntigravityInfo,
 }
 
+fn is_backend_mutating_command(payload: &Value) -> Option<&str> {
+    let cmd = payload.get("command").and_then(|v| v.as_str())?.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    if cmd == "auto_switch_best" {
+        return if payload.get("execute").and_then(|v| v.as_bool()) == Some(true) {
+            Some(cmd)
+        } else {
+            None
+        };
+    }
+    let is_mutating = matches!(
+        cmd,
+        "account_save_current"
+            | "account_import_json"
+            | "account_upsert"
+            | "account_rename"
+            | "account_delete"
+            | "account_reorder"
+            | "account_switch"
+            | "account_switch_rollback"
+            | "account_recovery_clear"
+            | "account_add_token_start"
+            | "proxy_set"
+            | "auto_switch_set"
+            | "auto_switch_execute"
+            | "quota_refresh"
+            | "quota_refresh_all"
+            | "quota_refresh_start"
+            | "remote_quota_refresh"
+            | "maintenance_clean"
+            | "maintenance_clear"
+            | "maintenance_smart_clear"
+            | "maintenance_restore"
+            | "language_set"
+            | "hud_set"
+            | "set_application_channel"
+            | "pause"
+            | "restore"
+            | "resume"
+            | "reapply"
+            | "toggle"
+            | "reload"
+            | "shortcut_set"
+            | "pricing_sync_set"
+            | "pricing_sync_check"
+            | "dictionary_sync_set"
+            | "dictionary_sync_check"
+            | "dictionary_sync_clear"
+            | "api_pricing_revalue"
+            | "api_pricing_revalue_rollback"
+            | "usage_revalue"
+            | "usage_revalue_rollback"
+    ) || cmd.starts_with("config_")
+        || cmd.starts_with("language_")
+        || cmd.starts_with("hud_")
+        || (cmd.starts_with("pricing_sync_") && cmd != "pricing_sync_status")
+        || (cmd.starts_with("dictionary_sync_") && cmd != "dictionary_sync_status")
+        || (cmd.starts_with("usage_revalue") && !cmd.ends_with("_preview"));
+
+    if is_mutating { Some(cmd) } else { None }
+}
+
+fn enrich_proxy_reply_with<F>(reply: &mut Value, state_dir: &Path, inspect_fn: F)
+where
+    F: FnOnce(&str, &str) -> RunningProxyInspection,
+{
+    if reply.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        return;
+    }
+    let Some(proxy_obj) = reply.get_mut("proxy").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    let mode = proxy_obj
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("off");
+    let effective = proxy_obj
+        .get("effectiveUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if !matches!(mode, "system" | "manual") {
+        proxy_obj.remove("runningState");
+        proxy_obj.remove("runningActualUrl");
+        return;
+    }
+    let Some(effective_url) = effective else {
+        proxy_obj.remove("runningState");
+        proxy_obj.remove("runningActualUrl");
+        return;
+    };
+
+    // Prefer separate HTTP/HTTPS endpoints from Windows registry/env when system mode matches,
+    // otherwise use the authoritative `effectiveUrl` returned by `proxy_get`/`proxy_set`
+    // (critical right after `proxy_set` before `config.json` is patched by the UI).
+    let (expected_http, expected_https) = if mode == "system" {
+        if let Some(plan) = resolve_launch_proxy_plan(Some(state_dir)) {
+            (plan.http_url, plan.https_url)
+        } else {
+            (effective_url.clone(), effective_url.clone())
+        }
+    } else {
+        (effective_url.clone(), effective_url.clone())
+    };
+
+    let inspected = inspect_fn(&expected_http, &expected_https);
+    proxy_obj.insert(
+        "runningState".to_string(),
+        Value::String(inspected.running_state),
+    );
+    match inspected.actual_url {
+        Some(url) if !url.is_empty() => {
+            proxy_obj.insert("runningActualUrl".to_string(), Value::String(url));
+        }
+        _ => {
+            proxy_obj.remove("runningActualUrl");
+        }
+    }
+}
+
+fn enrich_proxy_reply_with_running_state(
+    reply: &mut Value,
+    resource_dir: Option<&Path>,
+    state_dir: &Path,
+) {
+    enrich_proxy_reply_with(reply, state_dir, |expected_http, expected_https| {
+        inspect_running_antigravity_proxy(resource_dir, expected_http, expected_https)
+    });
+}
+
 #[tauri::command]
 pub async fn backend_request(
+    app: AppHandle,
     backend: State<'_, Arc<BackendManager>>,
     payload: Value,
 ) -> Result<Value, String> {
+    let cmd_name = payload
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string());
+    let mutating_cmd = is_backend_mutating_command(&payload).map(str::to_string);
     let mgr = Arc::clone(backend.inner());
-    tokio::task::spawn_blocking(move || mgr.request(payload))
-        .await
-        .map_err(|e| format!("后台任务调度失败: {}", e))?
+    let res = tokio::task::spawn_blocking(move || {
+        let mut reply = mgr.request(payload)?;
+        if matches!(cmd_name.as_deref(), Some("proxy_get" | "proxy_set")) {
+            enrich_proxy_reply_with_running_state(
+                &mut reply,
+                mgr.resource_dir(),
+                mgr.state_dir.as_path(),
+            );
+        }
+        Ok::<Value, String>(reply)
+    })
+    .await
+    .map_err(|e| format!("后台任务调度失败: {}", e))??;
+    if let Some(cmd) = mutating_cmd {
+        if res.get("ok").and_then(|v| v.as_bool()) != Some(false) {
+            let _ = app.emit(
+                "backend-data-changed",
+                serde_json::json!({ "command": cmd }),
+            );
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -94,12 +258,14 @@ pub async fn quit_antigravity_and_wait_cmd(
     backend: State<'_, Arc<BackendManager>>,
     timeout_ms: Option<u64>,
     confirm_background_exit: Option<bool>,
+    include_detached_daemons: Option<bool>,
 ) -> Result<GracefulCloseOutcome, String> {
     let res_dir = backend.resource_dir().map(|p| p.to_path_buf());
     let timeout = timeout_ms.unwrap_or(18_000).clamp(1_000, 35_000);
     let confirmed = confirm_background_exit.unwrap_or(false);
+    let include_detached = include_detached_daemons.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        quit_antigravity_detailed(res_dir.as_deref(), timeout, confirmed)
+        quit_antigravity_detailed(res_dir.as_deref(), timeout, confirmed, include_detached)
     })
     .await
     .map_err(|e| format!("等待 Antigravity 退出失败: {}", e))?
@@ -120,6 +286,7 @@ const ALLOWED_EXTERNAL_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
     "cdn.jsdelivr.net",
     "accounts.google.com",
+    "aistudio.google.com",
     "cloud.google.com",
     "platform.claude.com",
     "developers.openai.com",
@@ -153,9 +320,8 @@ fn validate_external_url(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
-#[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let validated = validate_external_url(&url)?;
+fn open_external_url_sync(url: &str) -> Result<(), String> {
+    let validated = validate_external_url(url)?;
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -188,6 +354,13 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_external_url_sync(&url))
+        .await
+        .map_err(|e| format!("打开外部链接任务失败: {}", e))?
+}
+
 fn resolve_explorer_exe() -> PathBuf {
     let win_dir = std::env::var("SystemRoot")
         .ok()
@@ -214,41 +387,51 @@ fn normalized_path_is_within(candidate_norm: &str, base_norm: &str) -> bool {
     cand.starts_with(&prefix)
 }
 
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(cur) = cursor {
+        if let Ok(canon_anc) = std::fs::canonicalize(cur) {
+            let mut rebuilt = canon_anc;
+            for seg in trailing.iter().rev() {
+                rebuilt.push(seg);
+            }
+            return Some(rebuilt);
+        }
+        if let Some(name) = cur.file_name() {
+            trailing.push(name.to_os_string());
+        } else {
+            break;
+        }
+        cursor = cur.parent();
+    }
+    None
+}
+
 fn is_path_within_state_dir(target: &Path, state_dir: &Path) -> bool {
     let target_norm = normalize_windows_path(target);
     let state_norm = normalize_windows_path(state_dir);
     if normalized_path_is_within(&target_norm, &state_norm) {
         return true;
     }
-    // Also walk existing ancestors + canonicalize state_dir to defeat junctions/symlinks/8.3 short paths,
-    // even when multiple trailing subdirectories of `target` do not exist yet.
-    if let Ok(canon_state) = std::fs::canonicalize(state_dir) {
-        let canon_state_norm = normalize_windows_path(&canon_state);
-        if normalized_path_is_within(&target_norm, &canon_state_norm) {
+    // Also walk existing ancestors on both state_dir and target to defeat junctions/symlinks/8.3 short paths,
+    // even when state_dir or trailing subdirectories of target do not exist yet.
+    let canon_state = canonicalize_with_missing_tail(state_dir);
+    let canon_state_norm = canon_state.as_deref().map(normalize_windows_path);
+    if let Some(ref csn) = canon_state_norm {
+        if normalized_path_is_within(&target_norm, csn) {
             return true;
         }
-        let mut trailing: Vec<std::ffi::OsString> = Vec::new();
-        let mut cursor = Some(target);
-        while let Some(cur) = cursor {
-            if let Ok(canon_anc) = std::fs::canonicalize(cur) {
-                let mut rebuilt = canon_anc;
-                for seg in trailing.iter().rev() {
-                    rebuilt.push(seg);
-                }
-                let canon_target_norm = normalize_windows_path(&rebuilt);
-                if normalized_path_is_within(&canon_target_norm, &canon_state_norm)
-                    || normalized_path_is_within(&canon_target_norm, &state_norm)
-                {
-                    return true;
-                }
-                break;
+    }
+    if let Some(canon_target) = canonicalize_with_missing_tail(target) {
+        let canon_target_norm = normalize_windows_path(&canon_target);
+        if normalized_path_is_within(&canon_target_norm, &state_norm) {
+            return true;
+        }
+        if let Some(ref csn) = canon_state_norm {
+            if normalized_path_is_within(&canon_target_norm, csn) {
+                return true;
             }
-            if let Some(name) = cur.file_name() {
-                trailing.push(name.to_os_string());
-            } else {
-                break;
-            }
-            cursor = cur.parent();
         }
     }
     false
@@ -298,18 +481,18 @@ fn validate_dir_path(raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
-fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, String> {
+fn validate_export_save_path(raw: &str, state_dir: &Path, expected_ext: &str) -> Result<PathBuf, String> {
     let p = is_safe_local_windows_path(raw).ok_or_else(|| "保存路径无效".to_string())?;
     if is_path_within_state_dir(&p, state_dir) {
         return Err("不允许将导出文件覆盖写入 GravityBox 数据目录内部".to_string());
     }
-    let is_json = p
+    let ext_ok = p
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("json"))
+        .map(|ext| ext.eq_ignore_ascii_case(expected_ext))
         .unwrap_or(false);
-    if !is_json {
-        return Err("仅允许保存为 .json 文件".to_string());
+    if !ext_ok {
+        return Err(format!("仅允许保存为 .{} 文件", expected_ext));
     }
     if let Ok(meta) = std::fs::symlink_metadata(&p) {
         if meta.file_type().is_symlink() || meta.is_dir() {
@@ -319,9 +502,12 @@ fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, Strin
     Ok(p)
 }
 
-#[tauri::command]
-pub fn open_folder(path: String) -> Result<(), String> {
-    let p = validate_dir_path(&path)?;
+fn validate_json_save_path(raw: &str, state_dir: &Path) -> Result<PathBuf, String> {
+    validate_export_save_path(raw, state_dir, "json")
+}
+
+fn open_folder_sync(path: &str) -> Result<(), String> {
+    let p = validate_dir_path(path)?;
     #[cfg(windows)]
     {
         Command::new(resolve_explorer_exe())
@@ -337,13 +523,12 @@ pub fn open_folder(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let p = is_safe_local_windows_path(&path).ok_or_else(|| "无效的文件或目录路径".to_string())?;
+fn reveal_in_explorer_sync(path: &str) -> Result<(), String> {
+    let p = is_safe_local_windows_path(path).ok_or_else(|| "无效的文件或目录路径".to_string())?;
     if !p.exists() {
         if let Some(parent) = p.parent() {
             if parent.is_dir() {
-                return open_folder(parent.to_string_lossy().to_string());
+                return open_folder_sync(&parent.to_string_lossy());
             }
         }
         return Err(format!("路径不存在: {}", p.display()));
@@ -374,8 +559,7 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn open_recycle_bin() -> Result<(), String> {
+fn open_recycle_bin_sync() -> Result<(), String> {
     #[cfg(windows)]
     {
         Command::new(resolve_explorer_exe())
@@ -391,8 +575,36 @@ pub fn open_recycle_bin() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_tray_autohide_suppressed(suppressed: bool) {
+pub async fn open_folder(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_folder_sync(&path))
+        .await
+        .map_err(|e| format!("打开目录任务失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || reveal_in_explorer_sync(&path))
+        .await
+        .map_err(|e| format!("定位文件任务失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn open_recycle_bin() -> Result<(), String> {
+    tokio::task::spawn_blocking(open_recycle_bin_sync)
+        .await
+        .map_err(|e| format!("打开回收站任务失败: {}", e))?
+}
+
+#[tauri::command]
+pub fn set_tray_autohide_suppressed(
+    app: AppHandle,
+    suppressed: bool,
+    ensure_visible: Option<bool>,
+) {
     set_tray_autohide_flag(suppressed);
+    if suppressed && ensure_visible.unwrap_or(false) {
+        ensure_tray_visible_and_focused(&app);
+    }
 }
 
 #[tauri::command]
@@ -411,14 +623,17 @@ pub fn load_ui_config(backend: State<'_, Arc<BackendManager>>) -> UiConfig {
 }
 
 #[tauri::command]
-pub fn save_ui_config(
+pub async fn save_ui_config(
     app: AppHandle,
     backend: State<'_, Arc<BackendManager>>,
-    config: UiConfig,
-) -> Result<(), String> {
-    save_config(&backend.state_dir, &config)?;
-    let _ = app.emit("ui-config-changed", &config);
-    Ok(())
+    config: Value,
+) -> Result<UiConfig, String> {
+    let state_dir = backend.state_dir.clone();
+    let merged = tokio::task::spawn_blocking(move || save_config_patch(&state_dir, config))
+        .await
+        .map_err(|e| format!("保存配置任务失败: {}", e))??;
+    let _ = app.emit("ui-config-changed", &merged);
+    Ok(merged)
 }
 
 #[tauri::command]
@@ -438,30 +653,26 @@ pub fn sync_tray_language(app: AppHandle, is_english: bool) {
 }
 
 #[tauri::command]
-pub fn set_window_dark_mode(app: AppHandle, is_dark: bool) {
+pub fn set_window_dark_mode(window: WebviewWindow, is_dark: bool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
         let value: i32 = if is_dark { 1 } else { 0 };
-        for label in ["main", "tray"] {
-            if let Some(win) = app.get_webview_window(label) {
-                if let Ok(hwnd) = win.hwnd() {
-                    unsafe {
-                        DwmSetWindowAttribute(
-                            hwnd.0 as _,
-                            DWMWA_USE_IMMERSIVE_DARK_MODE,
-                            &value as *const i32 as *const _,
-                            std::mem::size_of::<i32>() as u32,
-                        );
-                    }
-                }
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd.0 as _,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &value as *const i32 as *const _,
+                    std::mem::size_of::<i32>() as u32,
+                );
             }
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, is_dark);
+        let _ = (window, is_dark);
     }
 }
 
@@ -477,7 +688,11 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
     let mut pretty = serde_json::to_string_pretty(&content)
         .map_err(|e| format!("JSON 序列化失败: {}", e))?;
     pretty.push('\n');
+    if pretty.len() > MAX_SINGLE_SAVE_BYTES {
+        return Err(format!("导出内容超出单次保存上限（{} MiB）", MAX_SINGLE_SAVE_BYTES / (1024 * 1024)));
+    }
 
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -486,7 +701,7 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("export.json");
-    let tmp = parent.join(format!(".{}.tmp.{}.{}", file_name, std::process::id(), stamp));
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new()
@@ -502,7 +717,14 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
         return Err(format!("文件写入失败: {}", err));
     }
 
-    if let Err(err) = atomic_replace_file(&tmp, &target) {
+    let verified_target = match validate_json_save_path(path, state_dir) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_replace_file(&tmp, &verified_target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("文件保存失败: {}", err));
     }
@@ -510,12 +732,508 @@ fn save_json_file_checked(path: &str, content: Value, state_dir: &Path) -> Resul
 }
 
 #[tauri::command]
-pub fn save_json_file(
+pub async fn save_json_file(
     backend: State<'_, Arc<BackendManager>>,
     path: String,
     content: Value,
 ) -> Result<(), String> {
-    save_json_file_checked(&path, content, &backend.state_dir)
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || save_json_file_checked(&path, content, &state_dir))
+        .await
+        .map_err(|e| format!("保存 JSON 文件任务失败: {}", e))?
+}
+
+fn save_csv_file_checked(path: &str, content: &str, state_dir: &Path) -> Result<(), String> {
+    use std::io::Write;
+    if content.len() > MAX_SINGLE_SAVE_BYTES {
+        return Err(format!("导出内容超出单次保存上限（{} MiB）", MAX_SINGLE_SAVE_BYTES / (1024 * 1024)));
+    }
+    let target = validate_export_save_path(path, state_dir, "csv")?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.csv");
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件写入失败: {}", err));
+    }
+
+    let verified_target = match validate_export_save_path(path, state_dir, "csv") {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    if let Err(err) = atomic_replace_file(&tmp, &verified_target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("文件保存失败: {}", err));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_csv_file(
+    backend: State<'_, Arc<BackendManager>>,
+    path: String,
+    content: String,
+) -> Result<(), String> {
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || save_csv_file_checked(&path, &content, &state_dir))
+        .await
+        .map_err(|e| format!("保存 CSV 文件任务失败: {}", e))?
+}
+
+struct ExportStreamSession {
+    io: Arc<Mutex<Option<std::fs::File>>>,
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    format: String,
+    state_dir: PathBuf,
+    expires_at: std::time::Instant,
+    cancelled: Arc<AtomicBool>,
+    committing: bool,
+    written_bytes: u64,
+}
+
+const MAX_SINGLE_SAVE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_EXPORT_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_EXPORT_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TOTAL_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ACTIVE_EXPORT_STREAMS: usize = 8;
+const EXPORT_STREAM_IDLE_TTL_SECS: u64 = 1800;
+static EXPORT_STREAM_SEQ: AtomicU64 = AtomicU64::new(1);
+static EXPORT_STREAMS: OnceLock<Mutex<HashMap<String, ExportStreamSession>>> = OnceLock::new();
+
+fn export_stream_registry() -> &'static Mutex<HashMap<String, ExportStreamSession>> {
+    EXPORT_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remove_export_temp(path: &Path) {
+    if !path.as_os_str().is_empty() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+struct DroppedExportCleanup {
+    io: Arc<Mutex<Option<std::fs::File>>>,
+    temp_path: PathBuf,
+}
+
+impl DroppedExportCleanup {
+    fn cleanup(self) {
+        if let Ok(mut guard) = self.io.lock() {
+            drop(guard.take());
+        }
+        remove_export_temp(&self.temp_path);
+    }
+}
+
+fn collect_cancel_export_session(
+    map: &mut HashMap<String, ExportStreamSession>,
+    id: &str,
+) -> Option<DroppedExportCleanup> {
+    if let Some(session) = map.get(id) {
+        session.cancelled.store(true, Ordering::Release);
+        // A commit owns the open handle until sync finishes. It also owns cleanup on Windows.
+        if session.committing {
+            return None;
+        }
+    }
+    map.remove(id).map(|session| DroppedExportCleanup {
+        io: session.io,
+        temp_path: session.temp_path,
+    })
+}
+
+pub fn cleanup_all_export_streams() {
+    let cleanups: Vec<DroppedExportCleanup> = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
+        let ids: Vec<_> = map.keys().cloned().collect();
+        ids.into_iter()
+            .filter_map(|id| collect_cancel_export_session(&mut map, &id))
+            .collect()
+    };
+    for item in cleanups {
+        item.cleanup();
+    }
+}
+
+fn export_stream_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(EXPORT_STREAM_IDLE_TTL_SECS)
+}
+
+fn collect_stale_export_streams(map: &mut HashMap<String, ExportStreamSession>) -> Vec<DroppedExportCleanup> {
+    let now = std::time::Instant::now();
+    let stale_ids: Vec<String> = map
+        .iter()
+        .filter(|(_, sess)| !sess.committing && sess.expires_at <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    stale_ids
+        .into_iter()
+        .filter_map(|id| collect_cancel_export_session(map, &id))
+        .collect()
+}
+
+fn open_export_stream_checked(path: &str, format: &str, state_dir: &Path) -> Result<String, String> {
+    let ext = match format.trim().to_ascii_lowercase().as_str() {
+        "csv" => "csv",
+        "json" => "json",
+        _ => return Err("不支持的导出格式".to_string()),
+    };
+    let target = validate_export_save_path(path, state_dir, ext)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "保存路径缺少有效父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录: {}", e))?;
+
+    let seq = EXPORT_STREAM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let session_id = format!("exp-{}-{}", std::process::id(), seq);
+
+    // Atomically evict stale sessions, verify capacity, and reserve slot under a single short lock acquisition.
+    let stale_cleanups = {
+        let mut map = export_stream_registry()
+            .lock()
+            .map_err(|_| "导出会话锁异常".to_string())?;
+        let cleanups = collect_stale_export_streams(&mut map);
+        if map.len() >= MAX_ACTIVE_EXPORT_STREAMS {
+            drop(map);
+            for item in cleanups {
+                item.cleanup();
+            }
+            return Err("同时进行的导出任务过多，请稍后重试".to_string());
+        }
+        map.insert(
+            session_id.clone(),
+            ExportStreamSession {
+                io: Arc::new(Mutex::new(None)),
+                temp_path: PathBuf::new(),
+                target_path: target.clone(),
+                format: ext.to_string(),
+                state_dir: state_dir.to_path_buf(),
+                expires_at: export_stream_deadline(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                committing: false,
+                written_bytes: 0,
+            },
+        );
+        cleanups
+    };
+    for item in stale_cleanups {
+        item.cleanup();
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export.tmp");
+    let tmp = parent.join(format!(".{}.tmp.{}.{}.{}", file_name, std::process::id(), stamp, seq));
+    let file = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            if let Ok(mut map) = export_stream_registry().lock() {
+                map.remove(&session_id);
+            }
+            return Err(format!("无法创建导出临时文件: {}", e));
+        }
+    };
+
+    let io_arc = {
+        let mut map = match export_stream_registry().lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("导出会话锁异常".to_string());
+            }
+        };
+        if let Some(slot) = map.get_mut(&session_id) {
+            if slot.cancelled.load(Ordering::Acquire) {
+                map.remove(&session_id);
+                drop(map);
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("导出会话已被取消".to_string());
+            }
+            slot.temp_path = tmp.clone();
+            slot.expires_at = export_stream_deadline();
+            Arc::clone(&slot.io)
+        } else {
+            drop(map);
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err("导出会话已被取消".to_string());
+        }
+    };
+    if let Ok(mut guard) = io_arc.lock() {
+        *guard = Some(file);
+    } else {
+        abort_export_stream_checked(&session_id);
+        let _ = std::fs::remove_file(&tmp);
+        return Err("导出文件句柄锁异常".to_string());
+    }
+    Ok(session_id)
+}
+
+fn write_export_stream_chunk(session_id: &str, chunk: &str) -> Result<(), String> {
+    use std::io::Write;
+    let chunk_bytes = chunk.len();
+    let mut deferred_cleanups: Vec<DroppedExportCleanup> = Vec::new();
+    let (io_arc, cancelled) = {
+        let mut map = export_stream_registry()
+            .lock()
+            .map_err(|_| "导出会话锁异常".to_string())?;
+        deferred_cleanups.extend(collect_stale_export_streams(&mut map));
+        if chunk_bytes > MAX_EXPORT_CHUNK_BYTES {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err(format!("单次导出分片超出上限（{} MiB）", MAX_EXPORT_CHUNK_BYTES / (1024 * 1024)));
+        }
+        let total_active_bytes: u64 = map.values().map(|s| s.written_bytes).sum();
+        let next_total_bytes = total_active_bytes.saturating_add(chunk_bytes as u64);
+        let session = match map.get_mut(session_id) {
+            Some(s) => s,
+            None => {
+                drop(map);
+                for item in deferred_cleanups {
+                    item.cleanup();
+                }
+                return Err("导出会话不存在或已关闭".to_string());
+            }
+        };
+        if session.cancelled.load(Ordering::Acquire) {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出会话已被取消".to_string());
+        }
+        if session.committing {
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出流正在提交，请勿继续写入分片".to_string());
+        }
+        let next_stream_bytes = session.written_bytes.saturating_add(chunk_bytes as u64);
+        if next_stream_bytes > MAX_EXPORT_STREAM_BYTES || next_total_bytes > MAX_TOTAL_EXPORT_BYTES {
+            if let Some(c) = collect_cancel_export_session(&mut map, session_id) {
+                deferred_cleanups.push(c);
+            }
+            drop(map);
+            for item in deferred_cleanups {
+                item.cleanup();
+            }
+            return Err("导出体积超出安全上限，已中止导出".to_string());
+        }
+        session.written_bytes = next_stream_bytes;
+        session.expires_at = export_stream_deadline();
+        (Arc::clone(&session.io), Arc::clone(&session.cancelled))
+    };
+    for item in deferred_cleanups {
+        item.cleanup();
+    }
+
+    let write_res = (|| -> Result<(), String> {
+        let mut guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
+        }
+        let file = guard
+            .as_mut()
+            .ok_or_else(|| "导出文件句柄尚未就绪".to_string())?;
+        file.write_all(chunk.as_bytes())
+            .map_err(|err| format!("文件写入失败: {}", err))
+    })();
+    if let Err(err) = write_res {
+        abort_export_stream_if_not_committing(session_id);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn commit_export_stream_checked(session_id: &str) -> Result<(), String> {
+    commit_export_stream_with_sync(session_id, std::fs::File::sync_all)
+}
+
+fn commit_export_stream_with_sync(
+    session_id: &str,
+    sync: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut stale_cleanups = Vec::new();
+    let (io_arc, cancelled, temp_path, target_path, format, state_dir) = {
+        let mut map = export_stream_registry()
+            .lock()
+            .map_err(|_| "导出会话锁异常".to_string())?;
+        stale_cleanups.extend(collect_stale_export_streams(&mut map));
+        let Some(session) = map.get_mut(session_id) else {
+            drop(map);
+            for item in stale_cleanups {
+                item.cleanup();
+            }
+            return Err("导出会话不存在或已关闭".to_string());
+        };
+        if session.committing {
+            drop(map);
+            for item in stale_cleanups {
+                item.cleanup();
+            }
+            return Err("导出流正在提交，请勿重复提交".to_string());
+        }
+        session.committing = true;
+        (
+            Arc::clone(&session.io),
+            Arc::clone(&session.cancelled),
+            session.temp_path.clone(),
+            session.target_path.clone(),
+            session.format.clone(),
+            session.state_dir.clone(),
+        )
+    };
+    for item in stale_cleanups {
+        item.cleanup();
+    }
+
+    let sync_result = (|| -> Result<(), String> {
+        let mut guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        let file = guard.take().ok_or_else(|| "导出文件句柄无效".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            drop(file);
+            return Err("导出会话已被取消".to_string());
+        }
+        let res = sync(&file);
+        drop(file);
+        res.map_err(|err| format!("文件落盘失败: {}", err))
+    })();
+
+    let result = (|| -> Result<(), String> {
+        sync_result?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
+        }
+        let target = validate_export_save_path(
+            &target_path.to_string_lossy(),
+            &state_dir,
+            &format,
+        )?;
+        // Hold per-session io lock across replacement while keeping the global registry lock free.
+        let _io_guard = io_arc.lock().map_err(|_| "导出文件句柄锁异常".to_string())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err("导出会话已被取消".to_string());
+        }
+        atomic_replace_file(&temp_path, &target)
+            .map_err(|err| format!("文件保存失败: {}", err))
+    })();
+
+    if let Ok(mut map) = export_stream_registry().lock() {
+        map.remove(session_id);
+    }
+    if result.is_err() {
+        remove_export_temp(&temp_path);
+    }
+    result
+}
+
+fn abort_export_stream_checked(session_id: &str) {
+    let cleanup = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
+        collect_cancel_export_session(&mut map, session_id)
+    };
+    if let Some(item) = cleanup {
+        item.cleanup();
+    }
+}
+
+fn abort_export_stream_if_not_committing(session_id: &str) {
+    let cleanup = {
+        let Ok(mut map) = export_stream_registry().lock() else {
+            return;
+        };
+        if map.get(session_id).is_some_and(|s| s.committing) {
+            return;
+        }
+        collect_cancel_export_session(&mut map, session_id)
+    };
+    if let Some(item) = cleanup {
+        item.cleanup();
+    }
+}
+
+#[tauri::command]
+pub async fn export_stream_open(
+    backend: State<'_, Arc<BackendManager>>,
+    path: String,
+    format: String,
+) -> Result<String, String> {
+    let state_dir = backend.state_dir.clone();
+    tokio::task::spawn_blocking(move || open_export_stream_checked(&path, &format, &state_dir))
+        .await
+        .map_err(|e| format!("初始化流式导出失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_stream_write(session_id: String, chunk: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || write_export_stream_chunk(&session_id, &chunk))
+        .await
+        .map_err(|e| format!("写入流式导出失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_stream_commit(session_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || commit_export_stream_checked(&session_id))
+        .await
+        .map_err(|e| format!("提交流式导出失败: {}", e))?
+}
+
+#[tauri::command]
+pub async fn export_stream_abort(session_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || abort_export_stream_checked(&session_id))
+        .await
+        .map_err(|e| format!("取消流式导出失败: {}", e))
 }
 
 #[tauri::command]
@@ -543,6 +1261,7 @@ mod tests {
         assert!(
             validate_external_url("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc&scope=openid").is_ok()
         );
+        assert!(validate_external_url("https://aistudio.google.com/pricing").is_ok());
         assert!(validate_external_url("https://cloud.google.com/vertex-ai/pricing").is_ok());
         assert!(validate_external_url("https://platform.claude.com/docs/en/about-claude/pricing").is_ok());
         assert!(validate_external_url("https://developers.openai.com/api/docs/pricing").is_ok());
@@ -640,4 +1359,312 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root_tmp);
     }
+
+    #[test]
+    fn backend_mutating_command_classification_excludes_reads_and_includes_writes() {
+        for read_cmd in [
+            "ping",
+            "status",
+            "task_list",
+            "dashboard_summary",
+            "account_list",
+            "account_get",
+            "account_switch_preflight",
+            "account_recovery_info",
+            "account_export_backup",
+            "proxy_get",
+            "auto_switch_get",
+            "maintenance_scan",
+            "maintenance_history",
+            "usage_summary",
+            "usage_events",
+            "pricing_sync_status",
+            "dictionary_sync_status",
+            "api_pricing_revalue_preview",
+            "release_update_check",
+        ] {
+            assert_eq!(
+                is_backend_mutating_command(&serde_json::json!({ "command": read_cmd })),
+                None,
+                "read command must not emit backend-data-changed: {read_cmd}"
+            );
+        }
+        assert_eq!(
+            is_backend_mutating_command(&serde_json::json!({ "command": "auto_switch_best", "execute": false })),
+            None
+        );
+        assert_eq!(
+            is_backend_mutating_command(&serde_json::json!({ "command": "auto_switch_best", "execute": true })),
+            Some("auto_switch_best")
+        );
+
+        for write_cmd in [
+            "account_switch",
+            "account_delete",
+            "account_rename",
+            "account_import_json",
+            "proxy_set",
+            "auto_switch_set",
+            "auto_switch_execute",
+            "maintenance_clean",
+            "maintenance_clear",
+            "maintenance_restore",
+            "config_set",
+            "language_set",
+            "hud_set",
+            "pricing_sync_check",
+            "pricing_sync_set",
+            "dictionary_sync_set",
+            "dictionary_sync_check",
+            "dictionary_sync_clear",
+            "api_pricing_revalue",
+            "usage_revalue",
+        ] {
+            assert_eq!(
+                is_backend_mutating_command(&serde_json::json!({ "command": write_cmd })),
+                Some(write_cmd),
+                "write command must emit backend-data-changed: {write_cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_csv_file_enforces_extension_and_state_dir_boundary() {
+        let base = std::env::temp_dir().join(format!("gb-csv-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let inside_state = state_dir.join("leak.csv");
+        assert!(save_csv_file_checked(&inside_state.to_string_lossy(), "a,b\n", &state_dir).is_err());
+
+        let wrong_ext = export_dir.join("usage.txt");
+        assert!(save_csv_file_checked(&wrong_ext.to_string_lossy(), "a,b\n", &state_dir).is_err());
+
+        let valid_csv = export_dir.join("usage.csv");
+        save_csv_file_checked(&valid_csv.to_string_lossy(), "\u{FEFF}a,b\r\n1,2\r\n", &state_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&valid_csv).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    static EXPORT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn export_stream_writes_atomically_and_cleans_up_on_abort() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-export-test-{}", std::process::id()));
+        let state_dir = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        assert!(open_export_stream_checked(&state_dir.join("leak.csv").to_string_lossy(), "csv", &state_dir).is_err());
+        assert!(open_export_stream_checked(&export_dir.join("bad.txt").to_string_lossy(), "txt", &state_dir).is_err());
+
+        let committed_path = export_dir.join("events.csv");
+        let sid = open_export_stream_checked(&committed_path.to_string_lossy(), "csv", &state_dir).unwrap();
+        write_export_stream_chunk(&sid, "\u{FEFF}a,b\r\n").unwrap();
+        write_export_stream_chunk(&sid, "1,2\r\n").unwrap();
+        assert!(!committed_path.exists());
+        commit_export_stream_checked(&sid).unwrap();
+        assert_eq!(std::fs::read_to_string(&committed_path).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+
+        let aborted_path = export_dir.join("aborted.json");
+        let abort_sid = open_export_stream_checked(&aborted_path.to_string_lossy(), "json", &state_dir).unwrap();
+        write_export_stream_chunk(&abort_sid, "{\"rows\":[").unwrap();
+        abort_export_stream_checked(&abort_sid);
+        assert!(!aborted_path.exists());
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&export_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "aborted stream must remove temp file");
+
+        // Capacity limit: max 8 concurrent sessions, 9th must fail cleanly
+        let mut sids = Vec::new();
+        for i in 0..MAX_ACTIVE_EXPORT_STREAMS {
+            let p = export_dir.join(format!("cap-{i}.csv"));
+            sids.push(open_export_stream_checked(&p.to_string_lossy(), "csv", &state_dir).unwrap());
+        }
+        let overflow = open_export_stream_checked(&export_dir.join("overflow.csv").to_string_lossy(), "csv", &state_dir);
+        assert!(overflow.is_err(), "9th concurrent stream must be rejected");
+        for sid_item in sids {
+            abort_export_stream_checked(&sid_item);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_stream_cancels_while_sync_is_pending_and_evicts_idle_sessions() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-race-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("target.csv");
+        std::fs::write(&target, "original").unwrap();
+        let target_string = target.to_string_lossy();
+        let session = open_export_stream_checked(&target_string, "csv", &state).unwrap();
+        write_export_stream_chunk(&session, "replacement").unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id = session.clone();
+        let commit = std::thread::spawn(move || commit_export_stream_with_sync(&id, |_| {
+            started_tx.send(()).unwrap();
+            continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Ok(())
+        }));
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        cleanup_all_export_streams();
+        continue_tx.send(()).unwrap();
+        assert!(commit.join().unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+
+        for operation in [write_export_stream_chunk as fn(&str, &str) -> Result<(), String>,
+            |session, _| commit_export_stream_checked(session)] {
+            let id = open_export_stream_checked(&target_string, "csv", &state).unwrap();
+            {
+                let mut map = export_stream_registry().lock().unwrap();
+                map.get_mut(&id).unwrap().expires_at = std::time::Instant::now();
+            }
+            assert!(operation(&id, "must not be written").is_err());
+            assert!(!export_stream_registry().lock().unwrap().contains_key(&id));
+        }
+        assert!(!std::fs::read_dir(&base).unwrap().filter_map(Result::ok)
+            .any(|item| item.file_name().to_string_lossy().contains(".tmp.")));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn export_stream_rejects_oversized_chunk_and_cleans_up_session() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-limit-{}", std::process::id()));
+        let state = base.join("state");
+        let export_dir = base.join("exports");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+
+        let target = export_dir.join("oversized.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        let oversized = "x".repeat(MAX_EXPORT_CHUNK_BYTES + 1);
+        assert!(write_export_stream_chunk(&sid, &oversized).is_err());
+        assert!(!export_stream_registry().lock().unwrap().contains_key(&sid));
+        assert!(!target.exists());
+        assert!(!std::fs::read_dir(&export_dir).unwrap().filter_map(Result::ok)
+            .any(|item| item.file_name().to_string_lossy().contains(".tmp.")));
+
+        let uncreated_state = base.join("missing-state");
+        let inside_uncreated = uncreated_state.join("nested").join("leak.csv");
+        assert!(is_path_within_state_dir(&inside_uncreated, &uncreated_state));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_stream_rejects_duplicate_concurrent_commit_without_removing_active_temp() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-dup-commit-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("dup.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        write_export_stream_chunk(&sid, "\u{FEFF}a,b\r\n1,2\r\n").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id1 = sid.clone();
+        let first_commit = std::thread::spawn(move || {
+            commit_export_stream_with_sync(&id1, |_| {
+                started_tx.send(()).unwrap();
+                continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let second_res = commit_export_stream_checked(&sid);
+        assert!(second_res.is_err(), "duplicate concurrent commit must be rejected");
+        continue_tx.send(()).unwrap();
+
+        first_commit.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_stream_rejects_write_during_concurrent_commit_without_cancelling() {
+        let _test = EXPORT_TEST_LOCK.lock().unwrap();
+        let base = std::env::temp_dir().join(format!("gb-stream-write-during-commit-{}", std::process::id()));
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let target = base.join("concurrent-write.csv");
+        let sid = open_export_stream_checked(&target.to_string_lossy(), "csv", &state).unwrap();
+        write_export_stream_chunk(&sid, "\u{FEFF}a,b\r\n1,2\r\n").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let id1 = sid.clone();
+        let commit_handle = std::thread::spawn(move || {
+            commit_export_stream_with_sync(&id1, |_| {
+                started_tx.send(()).unwrap();
+                continue_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+
+        started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let write_err = write_export_stream_chunk(&sid, "3,4\r\n").unwrap_err();
+        assert!(write_err.contains("正在提交"), "unexpected write error: {write_err}");
+        continue_tx.send(()).unwrap();
+
+        commit_handle.join().unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "\u{FEFF}a,b\r\n1,2\r\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn proxy_reply_enrichment_injects_running_state_and_actual_url() {
+        let dir = std::env::temp_dir();
+        let mut reply = serde_json::json!({
+            "ok": true,
+            "proxy": {
+                "mode": "manual",
+                "manualUrl": "http://127.0.0.1:7890",
+                "effectiveUrl": "http://127.0.0.1:7890",
+                "source": "manual"
+            }
+        });
+        enrich_proxy_reply_with(&mut reply, &dir, |http, https| {
+            assert_eq!(http, "http://127.0.0.1:7890");
+            assert_eq!(https, "http://127.0.0.1:7890");
+            RunningProxyInspection {
+                running_state: "mismatch".to_string(),
+                actual_url: Some("http://127.0.0.1:10808".to_string()),
+            }
+        });
+        assert_eq!(reply["proxy"]["runningState"], "mismatch");
+        assert_eq!(reply["proxy"]["runningActualUrl"], "http://127.0.0.1:10808");
+
+        let mut off_reply = serde_json::json!({
+            "ok": true,
+            "proxy": {
+                "mode": "off",
+                "manualUrl": "",
+                "effectiveUrl": null,
+                "source": "off",
+                "runningState": "stale"
+            }
+        });
+        enrich_proxy_reply_with(&mut off_reply, &dir, |_, _| {
+            panic!("off mode must not invoke proxy inspector");
+        });
+        assert!(off_reply["proxy"].get("runningState").is_none());
+    }
+
 }

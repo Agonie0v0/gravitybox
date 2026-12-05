@@ -43,6 +43,7 @@ struct AppConfiguration: Codable {
     var quotaRefreshMinutes = 0
     var hudEnabled = true
     var autoPricingSyncEnabled = false
+    var autoDictionarySyncEnabled = false
     var launchAntigravityOnStart = false
     var autoUpdateEnabled = false
     var lastCleanedVersion = ""
@@ -56,9 +57,15 @@ struct AppConfiguration: Codable {
     var antigravityProxyMode = "off"
     var antigravityProxyManualUrl = ""
     var privacyMaskAccounts = false
+    var starPromptDismissed = false
+    var starPromptShownVersions: [String] = []
+    /// 内存态保守静默标志：若配置中的 Star 字段类型损坏或磁盘写入失败，则本会话隐藏 Star 入口防重复打扰。
+    var starPromptStateUnavailable = false
+
+    static let maxStarPromptVersions = 3
 
     enum CodingKeys: String, CodingKey {
-        case autoPricingSyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, privacyMaskAccounts
+        case autoPricingSyncEnabled, autoDictionarySyncEnabled, hudEnabled, quotaRefreshMinutes, schema, lastPage, navigationVersion, launchAntigravityOnStart, autoUpdateEnabled, lastCleanedVersion, accountsCollapsed, menuSelectedTab, menuUsagePeriod, menuUsageEnvironmentId, menuTrendMetric, applicationChannel, appLanguage, antigravityProxyMode, antigravityProxyManualUrl, privacyMaskAccounts, starPromptDismissed, starPromptShownVersions
     }
 
     init() {}
@@ -66,6 +73,7 @@ struct AppConfiguration: Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         autoPricingSyncEnabled = (try? container.decode(Bool.self, forKey: .autoPricingSyncEnabled)) ?? false
+        autoDictionarySyncEnabled = (try? container.decode(Bool.self, forKey: .autoDictionarySyncEnabled)) ?? false
         hudEnabled = (try? container.decode(Bool.self, forKey: .hudEnabled)) ?? true
         quotaRefreshMinutes = (try? container.decode(Int.self, forKey: .quotaRefreshMinutes)) ?? 0
         schema = (try? container.decode(Int.self, forKey: .schema)) ?? 2
@@ -101,6 +109,68 @@ struct AppConfiguration: Codable {
         antigravityProxyManualUrl = ((try? container.decodeIfPresent(String.self, forKey: .antigravityProxyManualUrl)) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         privacyMaskAccounts = (try? container.decode(Bool.self, forKey: .privacyMaskAccounts)) ?? false
+        if container.contains(.starPromptDismissed) {
+            if let decoded = try? container.decode(Bool.self, forKey: .starPromptDismissed) {
+                starPromptDismissed = decoded
+            } else {
+                starPromptDismissed = false
+                starPromptStateUnavailable = true
+            }
+        } else {
+            starPromptDismissed = false
+        }
+        let rawStarVersions: [String]
+        if container.contains(.starPromptShownVersions) {
+            if let decoded = try? container.decode([String].self, forKey: .starPromptShownVersions) {
+                rawStarVersions = decoded
+            } else {
+                rawStarVersions = []
+                starPromptStateUnavailable = true
+            }
+        } else {
+            rawStarVersions = []
+        }
+        var normalizedStarVersions: [String] = []
+        for item in rawStarVersions {
+            let normalized = Self.normalizeStarVersionKey(item)
+            if !normalized.isEmpty && !normalizedStarVersions.contains(normalized) {
+                normalizedStarVersions.append(normalized)
+            }
+            if normalizedStarVersions.count >= Self.maxStarPromptVersions { break }
+        }
+        starPromptShownVersions = normalizedStarVersions
+    }
+
+    private static func normalizeStarVersionKey(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned = String(cleaned.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return cleaned
+    }
+
+    func shouldShowUpdateSheetStar(forVersion rawVersion: String) -> Bool {
+        if starPromptDismissed || starPromptStateUnavailable { return false }
+        let key = Self.normalizeStarVersionKey(rawVersion)
+        guard !key.isEmpty else { return false }
+        if starPromptShownVersions.contains(key) { return true }
+        return starPromptShownVersions.count < Self.maxStarPromptVersions
+    }
+
+    @discardableResult
+    mutating func recordUpdateSheetStarShown(forVersion rawVersion: String) -> Bool {
+        guard shouldShowUpdateSheetStar(forVersion: rawVersion) else { return false }
+        let key = Self.normalizeStarVersionKey(rawVersion)
+        guard !key.isEmpty, !starPromptShownVersions.contains(key) else { return false }
+        starPromptShownVersions.append(key)
+        return true
+    }
+
+    @discardableResult
+    mutating func markStarPromptDismissed() -> Bool {
+        guard !starPromptDismissed else { return false }
+        starPromptDismissed = true
+        return true
     }
 
     mutating func migrateNavigation() {
@@ -178,5 +248,6 @@ final class ConfigurationStore {
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw BackendFailure(message: L10n.t("config.error.unwritable")) }
         defer { try? FileManager.default.removeItem(at: temp) }
         if rename(temp.path, file.path) != 0 { throw BackendFailure(message: L10n.t("config.error.save_failed", ["errno": errno])) }
+        retainedDocument = document
     }
 }

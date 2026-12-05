@@ -181,7 +181,7 @@ extension Assistant {
         switch currentRunningProxyState(resolution: resolution) {
         case .missing, .mismatch:
             return true
-        case .notRunning, .matched, .overriddenByShell:
+        case .notRunning, .matched, .overriddenByShell, .unknown:
             return false
         }
     }
@@ -1065,7 +1065,10 @@ extension Assistant {
                         try? self.configuration.save()
                         self.bridge?.preferredLocale = previousLocale
                         _ = L10n.shared.setLanguage(previousConfigured, notify: true)
-                        self.statusValue = previousStatus
+                        self.statusValue.configuredLanguage = previousStatus.configuredLanguage
+                        self.statusValue.locale = previousStatus.locale
+                        self.statusValue.translationEnabled = previousStatus.translationEnabled
+                        self.statusValue.mode = previousStatus.mode
                         self.applyLocalizedChrome()
                         self.showMessage(error.localizedDescription, error: true)
                         self.refresh()
@@ -1200,7 +1203,7 @@ extension Assistant {
                 switch SystemProxyResolver.inspectRunningAntigravity(expected: proxyResolution, appPath: appPath) {
                 case .missing, .mismatch:
                     needsProxy = true
-                case .notRunning, .matched, .overriddenByShell:
+                case .notRunning, .matched, .overriddenByShell, .unknown:
                     needsProxy = false
                 }
             } else {
@@ -1699,8 +1702,9 @@ extension Assistant {
     }
     func syncUpdatePromptControls() {
         aboutPage?.refreshUpdateState()
-        if let release = updateManager.availableRelease {
-            installUpdateButton?.badgeText = "v\(release.version)"
+        updateSheetController?.refreshState()
+        if updateManager.availableRelease != nil {
+            installUpdateButton?.badgeText = ""
             installUpdateButton?.toolTip = nil
             installUpdateButton?.isHidden = false
         } else {
@@ -1710,16 +1714,35 @@ extension Assistant {
         }
     }
 
-    @objc func installUpdateFromSidebar() {
-        guard let release = updateManager.availableRelease else {
+    func presentUpdateSheet() {
+        guard updateManager.availableRelease != nil else {
             checkForUpdatesFromMenu()
             return
         }
-        if window?.activeSheetWindow != nil {
+        showPanel()
+        guard let hostWindow = window else { return }
+        if let active = hostWindow.activeSheetWindow, active !== updateSheetController?.sheet {
             dismissAllSheetsAndPopovers()
         }
-        showAbout()
-        updateManager.installRelease(release)
+        let controller = updateSheetController ?? UpdateSheetController(app: self)
+        updateSheetController = controller
+        controller.show(in: hostWindow)
+    }
+
+    func recordStarPromptClicked() {
+        if configuration.value.markStarPromptDismissed() {
+            try? configuration.save()
+        }
+        aboutPage?.refreshStarButtonAppearance()
+        updateSheetController?.refreshState(animatedResize: false)
+    }
+
+    @objc func installUpdateFromSidebar() {
+        guard updateManager.availableRelease != nil else {
+            checkForUpdatesFromMenu()
+            return
+        }
+        presentUpdateSheet()
     }
     func configureAutoUpdateTimer() {
         autoUpdateTimer?.invalidate()
@@ -1744,6 +1767,14 @@ extension Assistant {
         extendLifecycleAutoQuitSuppression(until: candidate)
     }
     @objc func checkForUpdatesFromMenu() {
+        if case .installing = updateManager.state {
+            #if !NATIVE_UI_TEST
+            NSSound.beep()
+            Design.activateApplicationForcingFront()
+            #endif
+            window?.makeKeyAndOrderFront(nil)
+            return
+        }
         if window?.activeSheetWindow != nil {
             dismissAllSheetsAndPopovers()
         }
@@ -1754,10 +1785,14 @@ extension Assistant {
         performQuit()
     }
 
-    func dismissAllSheetsAndPopovers() {
+    func dismissAllSheetsAndPopovers(forceForUpdateQuit: Bool = false) {
         cachePage?.dismissDetailPopover()
         closeMenuPopover()
         guard let window else { return }
+        let isInstallingUpdate: Bool = {
+            if case .installing = updateManager.state { return true }
+            return false
+        }()
         var safetyCounter = 0
         while let rootSheet = window.activeSheetWindow, safetyCounter < 8 {
             safetyCounter += 1
@@ -1766,6 +1801,10 @@ extension Assistant {
             while let child = leaf.activeSheetWindow, depth < 8 {
                 leaf = child
                 depth += 1
+            }
+            // 8-03: 安装期间通用收起流程必须尊重安装 Sheet 不可关闭契约，仅退出更新专用路径允许强制收尾。
+            if !forceForUpdateQuit && isInstallingUpdate && leaf === updateSheetController?.sheet {
+                break
             }
             let parent = leaf.sheetParent ?? window
             parent.endSheet(leaf)
@@ -1786,12 +1825,15 @@ extension Assistant {
             configSaveWorkItem = nil
             try? configuration?.save()
         }
-        dismissAllSheetsAndPopovers()
+        dismissAllSheetsAndPopovers(forceForUpdateQuit: true)
         window?.orderOut(nil)
         #if NATIVE_UI_TEST
         return
         #else
         bridge.forceStop(timeout: 2.0) { [weak self] in
+            self?.backendStopCompleted = true
+            self?.stateWatchWorkItem?.cancel()
+            self?.stateWatchWorkItem = nil
             self?.directorySource?.cancel()
             self?.directorySource = nil
             NSApp.terminate(nil)
@@ -1802,13 +1844,37 @@ extension Assistant {
         #endif
     }
 
+    private func finishTerminate(allow: Bool) {
+        if allow {
+            backendStopCompleted = true
+            stateWatchWorkItem?.cancel()
+            stateWatchWorkItem = nil
+            directorySource?.cancel()
+            directorySource = nil
+        } else {
+            backendStopCompleted = false
+            quitting = false
+        }
+        if pendingTerminateReply {
+            pendingTerminateReply = false
+            NSApp.reply(toApplicationShouldTerminate: allow)
+        } else if allow {
+            NSApp.terminate(nil)
+        }
+    }
+
     private func performQuit() {
         guard !quitting else { return }
         stopBackendAndQuit()
     }
     private func stopBackendAndQuit() {
-        guard !quitting else { return }; quitting = true
-        timer?.invalidate(); quotaRefreshTimer?.invalidate(); quotaRefreshPollTimer?.invalidate(); autoUpdateTimer?.invalidate()
+        guard !quitting else { return }
+        quitting = true
+        backendStopCompleted = false
+        timer?.invalidate(); timer = nil
+        quotaRefreshTimer?.invalidate(); quotaRefreshTimer = nil
+        quotaRefreshPollTimer?.invalidate(); quotaRefreshPollTimer = nil
+        autoUpdateTimer?.invalidate(); autoUpdateTimer = nil
         removeQuotaScheduleObservers()
         if configSaveWorkItem != nil {
             configSaveWorkItem?.cancel()
@@ -1816,14 +1882,39 @@ extension Assistant {
             try? configuration?.save()
         }
         dismissAllSheetsAndPopovers()
+        guard bridge != nil else {
+            finishTerminate(allow: true)
+            return
+        }
         bridge.send(["command":"stop"]) { [weak self] result in
             guard let self else { return }
-            if case .success = result { self.directorySource?.cancel(); NSApp.terminate(nil) }
-            else if !self.bridge.isOwnedProcessRunning { self.directorySource?.cancel(); NSApp.terminate(nil) }
-            else { self.quitting = false; self.installQuotaScheduleObservers(); self.configureRefreshTimer(); self.configureQuotaRefreshTimer(); self.configureAutoUpdateTimer(); self.showPanel(); self.showMessage(L10n.t("assistant.quit_pending_restore"), error:true) }
+            if case .success = result {
+                self.finishTerminate(allow: true)
+            } else if !self.bridge.isOwnedProcessRunning {
+                self.finishTerminate(allow: true)
+            } else {
+                self.backendStopCompleted = false
+                self.quitting = false
+                self.installQuotaScheduleObservers()
+                self.configureRefreshTimer()
+                self.configureQuotaRefreshTimer()
+                self.configureAutoUpdateTimer()
+                self.showPanel()
+                self.showMessage(L10n.t("assistant.quit_pending_restore"), error: true)
+                self.finishTerminate(allow: false)
+            }
         }
     }
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { if quitting { return .terminateNow }; quit(); return .terminateCancel }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if backendStopCompleted { return .terminateNow }
+        if quitting {
+            pendingTerminateReply = true
+            return .terminateLater
+        }
+        pendingTerminateReply = true
+        stopBackendAndQuit()
+        return .terminateLater
+    }
 }
 
 #if !NATIVE_UI_TEST

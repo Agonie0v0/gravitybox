@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   computeAccountRevision,
+  isFreeSubscriptionTier,
+  isPaidSubscriptionTier,
   mergeSubscriptionTier,
   type AccountsManager,
   type Account,
@@ -31,6 +34,7 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (typeof value !== 'string') return pending;
   const raw = value.trim();
   if (!raw) return pending;
+  const tokenized = raw.replace(/[_-]+/g, ' ');
   const upper = raw.toUpperCase();
   if (upper === 'FREE') return 'FREE';
   if (upper === 'PRO') return 'PRO';
@@ -38,12 +42,12 @@ export function normalizeSubscriptionTier(value: unknown): string {
   if (upper === 'ENTERPRISE') return 'ENTERPRISE';
   if (upper === 'TEAM' || upper === 'TEAMS' || upper === 'BUSINESS' || upper === 'WORKSPACE') return 'TEAM';
   if (upper === 'PLUS') return 'PLUS';
-  if (/\bULTRA\b/i.test(raw)) return 'ULTRA';
-  if (/\bENTERPRISE\b/i.test(raw)) return 'ENTERPRISE';
-  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(raw)) return 'TEAM';
-  if (/\bPLUS\b/i.test(raw)) return 'PLUS';
-  if (/\bPRO\b/i.test(raw) || /\bAI\s+PREMIUM\b/i.test(raw)) return 'PRO';
-  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(raw)) return 'FREE';
+  if (/\bULTRA\b/i.test(tokenized)) return 'ULTRA';
+  if (/\bENTERPRISE\b/i.test(tokenized)) return 'ENTERPRISE';
+  if (/\b(?:TEAM|TEAMS|BUSINESS|WORKSPACE)\b/i.test(tokenized)) return 'TEAM';
+  if (/\bPLUS\b/i.test(tokenized)) return 'PLUS';
+  if (/\bPRO\b/i.test(tokenized) || /\bAI\s+PREMIUM\b/i.test(tokenized)) return 'PRO';
+  if (/\b(?:FREE|STARTER|TRIAL)\b/i.test(tokenized)) return 'FREE';
   return pending;
 }
 
@@ -210,23 +214,63 @@ export interface UsageProjectionEnvironmentsSnapshot {
   focusedEnvironmentId: string;
 }
 
+const EMPTY_CUSTOM_USAGE_PERIOD: TokenUsagePeriod = {
+  totals: {
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_tokens: 0,
+    cache_write_tokens: 0,
+    total_tokens: 0,
+    request_count: 0,
+    avg_output_tps: null,
+    median_output_tps: null,
+    speed_sample_count: 0,
+    speed_output_tokens: 0,
+    speed_duration_seconds: 0,
+  },
+  avg_output_tps: null,
+  median_output_tps: null,
+  speed_sample_count: 0,
+  speed_output_tokens: 0,
+  speed_duration_seconds: 0,
+  by_model: [],
+  by_model_effort: [],
+  estimated_usd: 0,
+  priced_models: 0,
+  unpriced_models: 0,
+};
+
+const MAX_PROJECTED_DATABASE_DIAGNOSTICS = 50;
+
+/**
+ * 投影给 IPC/前端的数据库诊断仅保留非健康（state !== 'read'）条目并设上限，
+ * 避免 400+ 健康库条目在多周期响应与 bootstrap 缓存中反复放大载荷。
+ */
+export function projectDatabaseDiagnostics(
+  diagnostics?: TokenUsageSummary['database_diagnostics']
+): NonNullable<TokenUsageSummary['database_diagnostics']> {
+  if (!Array.isArray(diagnostics) || diagnostics.length === 0) return [];
+  const nonHealthy = diagnostics.filter((item) => item && item.state !== 'read');
+  return nonHealthy.length > MAX_PROJECTED_DATABASE_DIAGNOSTICS
+    ? nonHealthy.slice(0, MAX_PROJECTED_DATABASE_DIAGNOSTICS)
+    : nonHealthy;
+}
+
 export function projectSingleUsagePeriod(
   usage: TokenUsageSummary,
   periodInput: unknown,
   environmentsSnapshot?: UsageProjectionEnvironmentsSnapshot
 ) {
-  const isCustomPeriod = periodInput === 'custom' && Boolean(usage.custom);
-  const periodKey: 'today' | 'last_7_days' | 'last_30_days' | 'all_time' | 'custom' =
-    periodInput === 'today'
-      ? 'today'
+  const isCustomRequest = periodInput === 'custom';
+  const p: TokenUsagePeriod = isCustomRequest
+    ? (usage.custom ?? EMPTY_CUSTOM_USAGE_PERIOD)
+    : periodInput === 'today'
+      ? usage.today
       : periodInput === '7d'
-        ? 'last_7_days'
+        ? usage.last_7_days
         : periodInput === '30d'
-          ? 'last_30_days'
-          : isCustomPeriod
-            ? 'custom'
-            : 'all_time';
-  const p: TokenUsagePeriod = usage[periodKey] ?? usage.all_time;
+          ? usage.last_30_days
+          : usage.all_time;
   const projectModelRow = (m: ModelTokenUsage) => ({
     model: m.model,
     ...(m.thinking_effort ? { thinkingEffort: m.thinking_effort, thinking_effort: m.thinking_effort } : {}),
@@ -243,10 +287,16 @@ export function projectSingleUsagePeriod(
     pricingKey: m.pricingKey,
     pricingStatus: m.pricingStatus,
     pricingProvenance: localizePricingProvenance(m.pricingProvenance) ?? null,
-    medianOutputTps: m.median_output_tps ?? null,
-    median_output_tps: m.median_output_tps ?? null,
+    avgOutputTps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    avg_output_tps: m.avg_output_tps ?? m.median_output_tps ?? null,
+    medianOutputTps: m.median_output_tps ?? m.avg_output_tps ?? null,
+    median_output_tps: m.median_output_tps ?? m.avg_output_tps ?? null,
     speedSampleCount: m.speed_sample_count ?? 0,
     speed_sample_count: m.speed_sample_count ?? 0,
+    speedOutputTokens: m.speed_output_tokens ?? 0,
+    speed_output_tokens: m.speed_output_tokens ?? 0,
+    speedDurationSeconds: m.speed_duration_seconds ?? 0,
+    speed_duration_seconds: m.speed_duration_seconds ?? 0,
     input_tokens: m.input_tokens,
     output_tokens: m.output_tokens,
     cached_tokens: m.cached_tokens,
@@ -257,8 +307,16 @@ export function projectSingleUsagePeriod(
   });
   const byModel = p.by_model.map(projectModelRow);
   const byModelEffort = (p.by_model_effort ?? p.by_model).map(projectModelRow);
-  const medianOutputTps = p.median_output_tps ?? p.totals.median_output_tps ?? null;
+  const hasThinkingEffortVariants = byModelEffort.some((m) => Boolean(m.thinkingEffort));
+  const avgOutputTps =
+    p.avg_output_tps ??
+    p.totals.avg_output_tps ??
+    p.median_output_tps ??
+    p.totals.median_output_tps ??
+    null;
   const speedSampleCount = p.speed_sample_count ?? p.totals.speed_sample_count ?? 0;
+  const speedOutputTokens = p.speed_output_tokens ?? p.totals.speed_output_tokens ?? 0;
+  const speedDurationSeconds = p.speed_duration_seconds ?? p.totals.speed_duration_seconds ?? 0;
   const cacheDenom = p.totals.input_tokens + p.totals.cached_tokens + (p.totals.cache_write_tokens ?? 0);
   const cacheHitRate = cacheDenom > 0 ? Math.round((p.totals.cached_tokens / cacheDenom) * 1000) / 10 : 0;
   const lastScannedAt = (usage.availability === 'cached'
@@ -268,12 +326,15 @@ export function projectSingleUsagePeriod(
   const availableAccounts = usage.available_accounts ?? [];
   const selectedEnvironmentId = usage.selected_environment_id ?? 'all';
   const availableEnvironments = usage.available_environments ?? [];
-  const environmentBreakdown = p.environment_breakdown ?? usage.environment_breakdown;
+  const environmentBreakdown = isCustomRequest
+    ? usage.custom?.environment_breakdown
+    : (p.environment_breakdown ?? usage.environment_breakdown);
   const offlineSshHosts = environmentBreakdown?.offline_ssh_hosts ?? usage.environment_breakdown?.offline_ssh_hosts ?? [];
   const remoteSyncRevision = environmentsSnapshot?.remoteSyncRevision ?? usage.remote_sync_revision ?? 0;
   const environments = environmentsSnapshot?.environments ?? usage.environments;
   const environmentsRevision = environmentsSnapshot?.environmentsRevision ?? usage.environments_revision;
   const focusedEnvironmentId = environmentsSnapshot?.focusedEnvironmentId ?? usage.focused_environment_id;
+  const projectedDiagnostics = projectDatabaseDiagnostics(usage.database_diagnostics);
   const periodSummary = {
     ...usage,
     totalTokens: p.totals.total_tokens,
@@ -284,10 +345,18 @@ export function projectSingleUsagePeriod(
     requestCount: p.totals.request_count,
     estimatedUsd: p.estimated_usd,
     cacheHitRate,
-    medianOutputTps,
-    median_output_tps: medianOutputTps,
+    avgOutputTps,
+    avg_output_tps: avgOutputTps,
+    medianOutputTps: avgOutputTps,
+    median_output_tps: avgOutputTps,
     speedSampleCount,
     speed_sample_count: speedSampleCount,
+    speedOutputTokens,
+    speed_output_tokens: speedOutputTokens,
+    speedDurationSeconds,
+    speed_duration_seconds: speedDurationSeconds,
+    hasThinkingEffortVariants,
+    has_thinking_effort_variants: hasThinkingEffortVariants,
     total_tokens: p.totals.total_tokens,
     input_tokens: p.totals.input_tokens,
     output_tokens: p.totals.output_tokens,
@@ -307,7 +376,8 @@ export function projectSingleUsagePeriod(
     availability: usage.availability ?? 'complete',
     unknownTimeRecords: usage.unknown_time_records ?? 0,
     unknownTimeTokens: usage.unknown_time_tokens ?? 0,
-    databaseDiagnostics: usage.database_diagnostics ?? [],
+    databaseDiagnostics: projectedDiagnostics,
+    database_diagnostics: projectedDiagnostics,
     selectedAccountId,
     selected_account_id: selectedAccountId,
     availableAccounts,
@@ -319,7 +389,6 @@ export function projectSingleUsagePeriod(
     ...(environmentBreakdown ? { environmentBreakdown, environment_breakdown: environmentBreakdown } : {}),
     remoteSyncRevision,
     remote_sync_revision: remoteSyncRevision,
-    ...(environments !== undefined ? { environments } : {}),
     ...(environmentsRevision !== undefined ? { environmentsRevision } : {}),
     ...(focusedEnvironmentId !== undefined ? { focusedEnvironmentId } : {}),
     offlineSshHosts,
@@ -340,8 +409,10 @@ export function projectSingleUsagePeriod(
     custom_hourly,
     daily_trends,
     today_hourly,
+    ledger_snapshot: _ledgerSnapshot,
+    environments: _summaryEnvironments,
     ...selectedSummary
-  } = periodSummary;
+  } = periodSummary as typeof periodSummary & { ledger_snapshot?: unknown };
   const safeDailyTrends = Array.isArray(daily_trends) ? daily_trends : [];
   const safeTodayHourly = Array.isArray(today_hourly) ? today_hourly : [];
   const days = periodInput === 'today' ? 1 : periodInput === '7d' ? 7 : periodInput === '30d' ? 30 : null;
@@ -351,7 +422,7 @@ export function projectSingleUsagePeriod(
       : (days ? safeDailyTrends.slice(-days) : safeDailyTrends);
   const selectedHourly =
     periodInput === 'custom'
-      ? (custom_range?.isSingleDay && Array.isArray(custom_hourly) ? custom_hourly : [])
+      ? ((custom_range?.isSingleDay || custom_range?.useHourly) && Array.isArray(custom_hourly) ? custom_hourly : [])
       : (periodInput === 'today' ? safeTodayHourly : []);
   return {
     ok: true,
@@ -382,6 +453,8 @@ export function projectSingleUsagePeriod(
     models: byModel,
     byModelEffort,
     by_model_effort: byModelEffort,
+    hasThinkingEffortVariants,
+    has_thinking_effort_variants: hasThinkingEffortVariants,
     ...(periodInput === 'custom' && custom_range ? { customRange: custom_range, custom_range } : {}),
     dailyTrends: selectedTrends,
     todayHourly: selectedHourly,
@@ -507,7 +580,7 @@ export function mergeLiveQuotaWithSaved(
     quota_groups: mergedGroups,
     models: (hasLiveGroups || hasKnownLiveModels || !hasSavedModels) ? liveQuota.models : savedQuota.models,
     subscription_tier: mergeSubscriptionTier(liveQuota.subscription_tier, savedQuota.subscription_tier, {
-      allowFreeDowngrade: hasLiveGroups || liveComplete || !savedQuota.subscription_tier,
+      allowFreeDowngrade: (liveComplete && hasLiveGroups) || !savedQuota.subscription_tier,
     }),
   };
   if (mergedStaleGroups?.length) merged.stale_groups = mergedStaleGroups;
@@ -615,7 +688,17 @@ export function fuseAccountQuotaAcrossEnvironments(params: {
     bestObservedMs = localLiveObservedMs > 0 ? localLiveObservedMs : ((bestQuota?.last_updated ?? 0) * 1000);
     bestSourceEnvId = 'local';
   } else if (savedQuota) {
-    bestQuota = savedQuota;
+    bestQuota =
+      liveLocalQuota
+      && liveLocalUsable
+      && savedQuota.source === 'cloud'
+      && isFreeSubscriptionTier(savedQuota.subscription_tier)
+      && isPaidSubscriptionTier(liveLocalQuota.subscription_tier)
+        ? {
+            ...savedQuota,
+            subscription_tier: liveLocalQuota.subscription_tier,
+          }
+        : savedQuota;
     bestObservedMs = savedObservedMs;
     bestSourceEnvId = 'local';
   }
@@ -752,16 +835,70 @@ function buildProjectedQuotaPayload(
   };
 }
 
+const VOLATILE_QUOTA_SIGNATURE_KEYS = new Set([
+  'resetCountdown',
+  'reset_countdown',
+  'argonWeeklyResetCountdown',
+  'carbonWeeklyResetCountdown',
+]);
+
+function stripVolatileQuotaSignatureFields(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(item => stripVolatileQuotaSignatureFields(item));
+  }
+  const src = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(src).sort()) {
+    if (VOLATILE_QUOTA_SIGNATURE_KEYS.has(key)) continue;
+    out[key] = stripVolatileQuotaSignatureFields(src[key]);
+  }
+  return out;
+}
+
+function buildStableQuotaSignature(quota: Record<string, unknown> | null): unknown {
+  if (!quota) return null;
+  return stripVolatileQuotaSignatureFields({
+    subscription_tier: quota.subscription_tier ?? null,
+    last_updated: quota.last_updated ?? quota.quotaLastUpdated ?? null,
+    fiveHourRemaining: quota.fiveHourRemaining ?? null,
+    weeklyRemaining: quota.weeklyRemaining ?? null,
+    reset_time: quota.reset_time ?? null,
+    resetTime: quota.resetTime ?? null,
+    staleGroups: quota.staleGroups ?? null,
+    is_forbidden: quota.is_forbidden ?? null,
+    forbidden_reason: quota.forbidden_reason ?? null,
+    models: quota.models ?? null,
+    familyWindows: quota.familyWindows ?? null,
+    familyModelQuota: quota.familyModelQuota ?? null,
+    argonStatus: quota.argonStatus ?? null,
+    carbonStatus: quota.carbonStatus ?? null,
+    standaloneModels: quota.standaloneModels ?? null,
+    quotaGroups: quota.quotaGroups ?? quota.projectedQuotaGroups ?? null,
+    refreshState: quota.refreshState ?? null,
+    quotaWarnings: quota.quotaWarnings ?? null,
+    quotaWarningCodes: quota.quotaWarningCodes ?? null,
+  });
+}
+
 /**
  * 后端统一主机环境注册表（SSOT）：
  * 聚合本机、在线/近期离线 SSH 与历史归档 SSH 节点，保证 status / status.json / dashboard_summary / usage_summary 同源一致。
  */
 export class EnvironmentRegistry {
+  readonly instanceId = randomUUID();
   private revision = 0;
   private lastSignature = '';
 
   getRevision(): number {
     return this.revision;
+  }
+
+  matchesStatusRevision(revision: unknown, instanceId: unknown): boolean {
+    // Clients using the original numeric-only negotiation may still request deltas.
+    return revision === this.revision && (instanceId === undefined || instanceId === this.instanceId);
   }
 
   buildSnapshot(input: EnvironmentRegistryBuildInput): EnvironmentRegistrySnapshot {
@@ -1091,9 +1228,17 @@ export class EnvironmentRegistry {
         lastQuotaObservedAt: n.lastQuotaObservedAt,
         lastUsageSyncedAt: n.lastUsageSyncedAt,
         lastError: n.lastError,
-        quotaLastUpdated: (n.quota as Record<string, unknown> | null)?.last_updated ?? null,
-        fiveHour: (n.quota as Record<string, unknown> | null)?.fiveHourRemaining ?? null,
-        weekly: (n.quota as Record<string, unknown> | null)?.weeklyRemaining ?? null,
+        quota: buildStableQuotaSignature(n.quota),
+      })),
+      remoteSessionsPayload.map(({ payload }) => ({
+        remoteKey: payload.remoteKey ?? null,
+        environmentId: payload.environmentId ?? null,
+        targetId: payload.targetId ?? null,
+        state: payload.state ?? null,
+        matchedLocalAccountId: payload.matchedLocalAccountId ?? null,
+        observedAt: payload.observedAt ?? null,
+        disconnectedAt: payload.disconnectedAt ?? null,
+        quota: buildStableQuotaSignature(payload),
       })),
     ]);
     if (signature !== this.lastSignature) {

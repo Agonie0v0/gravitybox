@@ -27,6 +27,20 @@ fn emit_json<T: Serialize>(value: &T) {
     let _ = handle.flush();
 }
 
+fn emit_json_sensitive<T: Serialize>(value: &T) {
+    let line = serde_json::to_string(value).unwrap_or_else(|_| {
+        r#"{"ok":false,"code":"SERIALIZE_ERROR","error":"failed to serialize response"}"#
+            .to_string()
+    });
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let _ = handle.write_all(line.as_bytes());
+    let _ = handle.write_all(b"\n");
+    let _ = handle.flush();
+    let mut bytes = line.into_bytes();
+    util::zeroize_bytes(&mut bytes);
+}
+
 fn emit_error(err: &HelperError) {
     let line = err.to_json_line();
     let stdout = io::stdout();
@@ -57,7 +71,7 @@ fn parse_flag_value(
 fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
     if args.len() < 2 {
         return Err(HelperError::invalid_args(
-            "missing subcommand (expected one of: cred-read, cred-write, cred-delete, ls-inspect, port-owner, app-processes, process-tree, app-graceful-close, trash-move, pe-version, verify-pipe-server)",
+            "missing subcommand (expected one of: cred-read, cred-write, cred-delete, ls-inspect, port-owner, app-processes, proxy-inspect, process-tree, app-graceful-close, trash-move, pe-version, verify-pipe-server)",
         ));
     }
 
@@ -81,7 +95,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
             let service = service.ok_or_else(|| HelperError::invalid_args("missing --service"))?;
             let account = account.ok_or_else(|| HelperError::invalid_args("missing --account"))?;
             let resp = cred::cred_read(&service, &account)?;
-            emit_json(&resp);
+            emit_json_sensitive(&resp);
             Ok(())
         }
 
@@ -125,7 +139,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                 }
             }
             let resp = network::ls_inspect(exe_filter.as_deref())?;
-            emit_json(&resp);
+            emit_json_sensitive(&resp);
             Ok(())
         }
 
@@ -165,6 +179,27 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
             Ok(())
         }
 
+        "proxy-inspect" => {
+            let mut prefixes: Vec<String> = Vec::new();
+            while let Some(arg) = iter.next() {
+                if let Some(v) = parse_flag_value("--prefix", &arg, &mut iter)? {
+                    if !v.trim().is_empty() {
+                        prefixes.push(v);
+                    }
+                } else {
+                    return Err(HelperError::invalid_args(
+                        "unknown argument for proxy-inspect",
+                    ));
+                }
+            }
+            if prefixes.is_empty() {
+                return Err(HelperError::invalid_args("missing --prefix"));
+            }
+            let resp = process::proxy_inspect(&prefixes)?;
+            emit_json(&resp);
+            Ok(())
+        }
+
         "process-tree" => {
             if iter.peek().is_some() {
                 return Err(HelperError::invalid_args(
@@ -181,6 +216,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
             let mut timeout_ms: u64 = 8000;
             let mut confirm_background_exit = false;
             let mut grace_ms: u64 = 2500;
+            let mut include_detached_daemons = false;
             while let Some(arg) = iter.next() {
                 if let Some(v) = parse_flag_value("--prefix", &arg, &mut iter)? {
                     prefixes.push(v);
@@ -198,6 +234,12 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                     confirm_background_exit = true;
                 } else if arg == "--confirm-background-exit=false" {
                     confirm_background_exit = false;
+                } else if arg == "--include-detached-daemons"
+                    || arg == "--include-detached-daemons=true"
+                {
+                    include_detached_daemons = true;
+                } else if arg == "--include-detached-daemons=false" {
+                    include_detached_daemons = false;
                 } else {
                     return Err(HelperError::invalid_args(
                         "unknown argument for app-graceful-close",
@@ -211,6 +253,7 @@ fn dispatch(mut args: Vec<String>) -> Result<(), HelperError> {
                 timeout_ms,
                 confirm_background_exit,
                 grace_ms,
+                include_detached_daemons,
             };
             let resp = process::app_graceful_close(&prefixes, opts)?;
             emit_json(&resp);
