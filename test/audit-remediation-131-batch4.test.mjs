@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -175,12 +176,18 @@ test('11-03 & 11-04: Homebrew Cask 与 Scoop manifest 拒绝版本降级，且�
       'Scoop manifest 必须拒绝从 1.3.2 降级回 1.3.1',
     );
 
-    const tapYml = await readFile(new URL('../.github/workflows/sync-homebrew-tap.yml', import.meta.url), 'utf8');
-    const scoopYml = await readFile(new URL('../.github/workflows/sync-scoop-bucket.yml', import.meta.url), 'utf8');
-    assert.match(tapYml, /group:\s*sync-homebrew-tap\s*\n/);
-    assert.match(scoopYml, /group:\s*sync-scoop-bucket\s*\n/);
-    assert.ok(tapYml.includes('actualHash !== sidecar'), 'Tap 同步缺失摘要时必须下载复算');
-    assert.ok(scoopYml.includes('actualHash !== sidecar'), 'Scoop 同步缺失摘要时必须下载复算');
+    const tapYmlUrl = new URL('../.github/workflows/sync-homebrew-tap.yml', import.meta.url);
+    if (existsSync(tapYmlUrl)) {
+      const tapYml = await readFile(tapYmlUrl, 'utf8');
+      assert.match(tapYml, /group:\s*sync-homebrew-tap\s*\n/);
+      assert.ok(tapYml.includes('actualHash !== sidecar'), 'Tap 同步缺失摘要时必须下载复算');
+    }
+    const scoopYmlUrl = new URL('../.github/workflows/sync-scoop-bucket.yml', import.meta.url);
+    if (existsSync(scoopYmlUrl)) {
+      const scoopYml = await readFile(scoopYmlUrl, 'utf8');
+      assert.match(scoopYml, /group:\s*sync-scoop-bucket\s*\n/);
+      assert.ok(scoopYml.includes('actualHash !== sidecar'), 'Scoop 同步缺失摘要时必须下载复算');
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

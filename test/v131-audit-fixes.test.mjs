@@ -2182,8 +2182,9 @@ test('bilingual release README carries dynamic release badge, 2.38.0 support bou
     for (const match of content.matchAll(/\*\*GravityBox\s+v?(\d+\.\d+\.\d+)\*\*/gi)) {
       assert.equal(match[1], version, `${name} contains stale inline version **GravityBox v${match[1]}**`);
     }
-    assert.ok(
-      content.includes('img.shields.io/github/v/release/Enzoo404/gravitybox'),
+    assert.match(
+      content,
+      /img\.shields\.io\/github\/v\/release\/(?:Enzoo404|Agonie0v0)\/gravitybox/,
       `${name} missing dynamic release badge`,
     );
     assert.ok(content.includes('2.38.0'), `${name} missing 2.38.0 supported bundle upper bound`);

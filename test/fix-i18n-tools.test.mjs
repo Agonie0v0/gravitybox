@@ -435,9 +435,11 @@ test('IT-05 & IT-12 & IT-13: en.json / zh-Hans.json 100% 键与占位符对称�
   assert.equal(Object.hasOwn(en.backend, 'usage.unattributed_accounts'), false);
   assert.equal(Object.hasOwn(zh.backend, 'usage.unattributed_accounts'), false);
 
-  // 4) IT-13: HUD Token 大小写与提示一致性对齐
-  assert.equal(Object.hasOwn(en.app, 'weekly_attribution.card.title'), false);
-  assert.equal(Object.hasOwn(zh.app, 'weekly_attribution.card.title'), false);
+  // 4) IT-13: HUD Token 大小写与提示一致性对齐（本个人分支主动保留 48 条 weekly_attribution.* 双语键）
+  assert.equal(Object.hasOwn(en.app, 'weekly_attribution.card.title'), true);
+  assert.equal(Object.hasOwn(zh.app, 'weekly_attribution.card.title'), true);
+  assert.ok(typeof en.app['weekly_attribution.card.title'] === 'string' && en.app['weekly_attribution.card.title'].length > 0);
+  assert.ok(typeof zh.app['weekly_attribution.card.title'] === 'string' && zh.app['weekly_attribution.card.title'].length > 0);
   assert.equal(zh.hud.lblTtft, '首 Token 平均（TTFT）');
   assert.equal(HUD_I18N['zh-Hans'].lblTtft, '首 Token 平均（TTFT）');
   assert.deepEqual(HUD_I18N['zh-Hans'], zh.hud);

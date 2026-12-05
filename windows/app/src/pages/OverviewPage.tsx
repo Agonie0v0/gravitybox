@@ -35,7 +35,9 @@ import {
   sortModelsByUsage,
 } from '../lib/format';
 import {
+  indexWeeklyAttributionByPool,
   parseQuotaContract,
+  resolveWeeklyAttributionForAccount,
 } from '../lib/quota';
 import {
   normalizeSshEnvironment,
@@ -44,7 +46,7 @@ import {
   sshStateSortOrder,
 } from '../lib/ssh';
 import { MaintenanceModal } from '../sheets/MaintenanceModal';
-import type { DashboardSummaryReply } from '../lib/types';
+import type { AccountWeeklyAttribution, DashboardSummaryReply } from '../lib/types';
 
 export function OverviewPage() {
   const {
@@ -57,6 +59,8 @@ export function OverviewPage() {
     status,
     dashboard,
     accounts,
+    activeAccountId,
+    weeklyAttributionList,
     usageByPeriod,
     maintenanceScan,
     sshEnvironments,
@@ -190,6 +194,55 @@ export function OverviewPage() {
       ),
     [dashAccounts, locale, selectedSshHost],
   );
+
+  const knownWeeklyAttributions = useMemo<AccountWeeklyAttribution[]>(() => {
+    const combined: AccountWeeklyAttribution[] = [...weeklyAttributionList];
+    const pushIfNew = (attr?: AccountWeeklyAttribution | null) => {
+      if (!attr || !Array.isArray(attr.pools)) return;
+      const exists = combined.some(
+        (cur) =>
+          (attr.accountId && cur.accountId === attr.accountId) ||
+          (attr.email && cur.email.trim().toLowerCase() === attr.email.trim().toLowerCase()),
+      );
+      if (!exists) combined.push(attr);
+    };
+    for (const acc of accounts) {
+      pushIfNew(acc.weeklyAttribution);
+    }
+    pushIfNew(dashAccounts?.weeklyAttribution);
+    return combined;
+  }, [accounts, dashAccounts?.weeklyAttribution, weeklyAttributionList]);
+
+  const activeWeeklyAttributionByPool = useMemo(() => {
+    const attr = selectedSshHost
+      ? resolveWeeklyAttributionForAccount(
+          selectedSshHost.raw.weeklyAttribution as AccountWeeklyAttribution | null | undefined,
+          knownWeeklyAttributions,
+          {
+            accountId: selectedSshHost.matchedLocalAccountId,
+            email: selectedSshHost.email,
+          },
+        )
+      : resolveWeeklyAttributionForAccount(
+          dashAccounts?.weeklyAttribution,
+          knownWeeklyAttributions,
+          {
+            accountId: dashAccounts?.currentAccountId ?? dashAccounts?.id ?? activeAccountId,
+            email: dashAccounts?.activeEmail ?? dashAccounts?.email ?? status.activeAccountEmail,
+          },
+        );
+    return indexWeeklyAttributionByPool(attr);
+  }, [
+    activeAccountId,
+    dashAccounts?.activeEmail,
+    dashAccounts?.currentAccountId,
+    dashAccounts?.email,
+    dashAccounts?.id,
+    dashAccounts?.weeklyAttribution,
+    knownWeeklyAttributions,
+    selectedSshHost,
+    status.activeAccountEmail,
+  ]);
 
   const quotaUpdatedTs = selectedSshHost
     ? selectedSshHost.quotaLastUpdated
@@ -579,6 +632,7 @@ export function OverviewPage() {
             locale={locale}
             isDark={isDark}
             compact
+            weeklyAttributionByPool={activeWeeklyAttributionByPool}
           />
         ) : (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: '6px 0' }}>

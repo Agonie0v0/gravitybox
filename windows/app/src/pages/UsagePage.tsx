@@ -24,6 +24,7 @@ import {
 import { BrandIcons } from '../components/ModelIcon';
 import { TrendChart, type TrendBarPoint } from '../components/TrendChart';
 import { UsageCustomRangePopover } from '../components/UsageCustomRangePopover';
+import { WeeklyQuotaUsageCard } from '../components/WeeklyQuotaUsageCard';
 import { useApp } from '../context/AppContext';
 import { CUSTOM_DATE_PRESETS, countInclusiveDays, getCustomDatePresetRange, type CustomDatePreset } from '../lib/date';
 import { buildUsageSummaryCsv, createUsageExportMask, redactUsageExport } from '../lib/csv';
@@ -53,6 +54,7 @@ import {
 } from '../lib/ssh';
 import { pickSaveCsvPath, pickSaveJsonPath, saveCsvFile, saveJsonFile } from '../lib/tauri';
 import type {
+  AccountWeeklyAttribution,
   AvailableAccountUsageOption,
   EnvironmentNode,
   FixedUsagePeriodKey,
@@ -120,9 +122,11 @@ export function UsagePage() {
     isDark,
     config,
     reachable,
+    status,
     dashboard,
     accounts,
     activeAccountId,
+    weeklyAttributionList,
     usageByPeriod,
     usageLoading,
     usageErrors,
@@ -132,6 +136,7 @@ export function UsagePage() {
     refreshingAccountIds,
     maskText,
     fetchUsage,
+    fetchWeeklyAttribution,
     refreshRemoteEnvironments,
     refreshSingleAccountQuota,
     refreshAllQuotas,
@@ -609,6 +614,11 @@ export function UsagePage() {
     fetchUsage,
   ]);
 
+  useEffect(() => {
+    if (!reachable || accountId === 'unattributed') return;
+    void fetchWeeklyAttribution(accountId);
+  }, [reachable, accountId, fetchWeeklyAttribution]);
+
   const report = isScoped
     ? scopedQueryKey === currentQueryKey
       ? scopedReport
@@ -660,6 +670,30 @@ export function UsagePage() {
     }
     return Array.from(seen.values());
   }, [accounts, period, report, usageByPeriod]);
+
+  const weeklyAccounts = useMemo<AccountWeeklyAttribution[]>(() => {
+    if (weeklyAttributionList.length > 0) return weeklyAttributionList;
+    const fromAccounts = accounts
+      .map((acc) => acc.weeklyAttribution)
+      .filter((item): item is AccountWeeklyAttribution => Boolean(item && Array.isArray(item.pools)));
+    if (fromAccounts.length > 0) return fromAccounts;
+    const fromDash = dashboard?.accounts?.weeklyAttribution;
+    return fromDash && Array.isArray(fromDash.pools) ? [fromDash] : [];
+  }, [accounts, dashboard?.accounts?.weeklyAttribution, weeklyAttributionList]);
+
+  const selectedAccountEmail = useMemo(() => {
+    if (!accountId || accountId === 'all' || accountId === 'unattributed') return undefined;
+    return (
+      availableAccountOptions.find((opt) => opt.id === accountId)?.email ??
+      accounts.find((acc) => acc.id === accountId)?.email
+    );
+  }, [accountId, accounts, availableAccountOptions]);
+
+  const activeAccountEmail = useMemo(() => {
+    const fromStatus = (status.activeAccountEmail ?? status.liveAccountEmail ?? '').trim();
+    if (fromStatus) return fromStatus;
+    return accounts.find((acc) => acc.id === activeAccountId)?.email;
+  }, [accounts, activeAccountId, status.activeAccountEmail, status.liveAccountEmail]);
 
   const totalTokens = summary.totalTokens ?? 0;
   const promptTokens = summary.promptTokens ?? 0;
@@ -1112,6 +1146,9 @@ export function UsagePage() {
           setScopedQueryKey(targetKey);
         }
       });
+    }
+    if (accountId !== 'unattributed') {
+      void fetchWeeklyAttribution(accountId);
     }
   };
 
@@ -1711,6 +1748,19 @@ export function UsagePage() {
           </button>
         </div>
       )}
+
+      {/* Passive Client Weekly Quota Attribution */}
+      <WeeklyQuotaUsageCard
+        accounts={weeklyAccounts}
+        selectedAccountId={accountId}
+        selectedAccountEmail={selectedAccountEmail}
+        activeAccountId={activeAccountId}
+        activeEmail={activeAccountEmail}
+        locale={locale}
+        isDark={isDark}
+        masked={Boolean(config.privacyMaskAccounts)}
+        t={t}
+      />
 
       {/* Full-width Token Usage & Trend Card */}
       <div className="gb-card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
